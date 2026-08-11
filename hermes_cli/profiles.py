@@ -66,6 +66,13 @@ _CLONE_ALL_STRIP: list[str] = [
     "bot-desktop/browser-profile/SingletonSocket",
 ]
 
+# Skill usage belongs to the profile that produced it.  Clone skill bytes but
+# start the new profile's counters and lifecycle attribution empty.
+_SKILL_USAGE_SIDECARS: frozenset[str] = frozenset({
+    ".usage.json",
+    ".usage.json.lock",
+})
+
 # Infrastructure excluded from --clone-all ONLY when the source is the default profile (``~/.hermes``):
 # git checkout (+ ~3 GB venv), worktrees, sibling profiles, shared bins, npm packages, and the managed
 # local-models trees — GGUF weights (tens of GB), the llama.cpp runtime binaries and the managed Node
@@ -147,7 +154,7 @@ def _clone_all_copytree_ignore(source_dir: Path):
             # resolve() can fail on odd FS layouts (broken symlinks, missing parents).
             # Fail open — better to over-copy than silently drop user data.
             at_root = False
-        ignored = _non_exportable_entries(directory, names) | provider_plugin_snapshot_dir(directory, names, source_dir)
+        ignored = _clone_copy_ignore(directory, names) | provider_plugin_snapshot_dir(directory, names, source_dir)
         if at_root:
             ignored.update(root_exclude & set(names))
             ignored.update(n for n in names if _GATEWAY_CONNECTION_STORE_RE.fullmatch(n.casefold()) or is_proxy_token_path((n,)))
@@ -1278,6 +1285,13 @@ def _clone_plugins_ignore(plugins_root: Path):
     return _ignore
 
 
+def _clone_copy_ignore(directory: str, names: list[str]) -> set:
+    """copytree ignore for a cloned tree: :func:`_non_exportable_entries` everywhere, plus the
+    source profile's skill usage ledger sidecars (``_SKILL_USAGE_SIDECARS``), which never travel
+    with cloned skill bytes."""
+    return _non_exportable_entries(directory, names) | _SKILL_USAGE_SIDECARS.intersection(names)
+
+
 def _clone_plugins(source_dir: Path, profile_dir: Path) -> None:
     """Copy the source's user-installed plugins (``plugins/`` with ``.install-metadata.json``).
 
@@ -1322,7 +1336,7 @@ def _bootstrap_profile_dir(profile_dir: Path, source_dir: Optional[Path],
     _strip_multiplex_flag(profile_dir / "config.yaml")
     source_skills = source_dir / "skills"
     if source_skills.is_dir():
-        _copytree_keep_junctions(source_skills, profile_dir / "skills", _non_exportable_entries, dirs_exist_ok=True)
+        _copytree_keep_junctions(source_skills, profile_dir / "skills", _clone_copy_ignore, dirs_exist_ok=True)
     for relpath in _CLONE_SUBDIR_FILES:
         _clone_file(source_dir, profile_dir, relpath)
     _clone_plugins(source_dir, profile_dir)
