@@ -1793,6 +1793,28 @@ class TestLifecycleGuardNeverRaises:
         if os.name != "nt":
             assert self._scan("bash /dev/null") is True
 
+    def test_inline_python_with_directory_path_literal_not_blocked(self, tmp_path):
+        # Regression: a kanban worker, observed live (2026-08-12). A size
+        # -computing heredoc naming an existing directory as DATA was blocked
+        # with the gateway-restart error and burned two iteration budgets.
+        webp = tmp_path / "assets" / "gallery" / "webp"
+        webp.mkdir(parents=True)
+        command = (
+            "python3 - <<'PY'\n"
+            "import os\n"
+            f"webp = sum(os.path.getsize('{webp}/'+f) for f in os.listdir('{webp}'))\n"
+            "print(webp)\n"
+            "PY"
+        )
+        assert self._scan(command) is False
+
+    def test_script_inside_directory_still_scanned_and_blocked(self, tmp_path):
+        # The directory exemption must not leak to files UNDER the directory:
+        # a real referenced script containing a lifecycle command still blocks.
+        script = tmp_path / "restart.sh"
+        script.write_text("#!/bin/sh\nhermes gateway restart\n")
+        assert self._scan(f"bash {script}") is True
+
     def test_magic_prefix_binaries_skipped_without_full_read(self, tmp_path):
         """Executable magic (ELF/PE/Mach-O) short-circuits the read: the
         guard must not treat compiled binaries as scripts at all."""
