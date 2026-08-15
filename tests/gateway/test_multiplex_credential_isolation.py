@@ -66,6 +66,49 @@ class TestProfilePathResolutionUnderMultiplexScope:
         assert a_seen == prof_a / "skills"
         assert b_seen == prof_b / "skills"
 
+    def test_context_files_follow_profile_without_changing_execution_cwd(
+        self, tmp_path
+    ):
+        from agent.prompt_builder import build_context_files_prompt
+        from agent.runtime_cwd import (
+            reset_session_cwd,
+            resolve_agent_cwd,
+            resolve_context_cwd,
+            set_session_cwd,
+        )
+        from gateway.run import _profile_runtime_scope
+
+        execution_cwd = tmp_path / "shared-workdir"
+        execution_cwd.mkdir()
+        (execution_cwd / "AGENTS.md").write_text(
+            "ROOT_EXECUTION_MARKER", encoding="utf-8"
+        )
+
+        profile_names = ("default", "alpha", "beta", "gamma", "delta", "epsilon")
+        profiles = {}
+        for name in profile_names:
+            home = tmp_path / "profiles" / name
+            home.mkdir(parents=True)
+            marker = f"PROFILE_MARKER_{name.upper()}"
+            (home / "AGENTS.md").write_text(marker, encoding="utf-8")
+            profiles[name] = (home, marker)
+
+        for name, (home, marker) in profiles.items():
+            with _profile_runtime_scope(home):
+                # v1.1.0 resolves the execution cwd from the bound scope, not from os.environ, so
+                # the session pin stands in for the working directory the gateway chose.
+                token = set_session_cwd(str(execution_cwd))
+                try:
+                    prompt = build_context_files_prompt(cwd=resolve_context_cwd())
+                    assert resolve_agent_cwd() == execution_cwd
+                    assert marker in prompt
+                    assert "ROOT_EXECUTION_MARKER" not in prompt
+                    for other_name, (_, other_marker) in profiles.items():
+                        if other_name != name:
+                            assert other_marker not in prompt
+                finally:
+                    reset_session_cwd(token)
+
 
 def test_turn_scoped_dotenv_reload_does_not_pollute_process_env(tmp_path, monkeypatch):
     """A routed profile reload must stay inside its context-local scope.

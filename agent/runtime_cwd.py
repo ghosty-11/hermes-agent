@@ -4,7 +4,8 @@
 is bridged to it once at gateway/cron startup; the local CLI leaves it unset and relies on
 the launch dir). Reading it in one place keeps the system prompt, tool surfaces, and
 context-file discovery agreeing on where the agent lives. Multi-session gateways can pin a
-logical cwd via `_SESSION_CWD`.
+logical cwd via `_SESSION_CWD`; multiplex profile scopes pin instruction discovery separately
+via `_CONTEXT_FILE_CWD`, so profile instructions never follow the shared process cwd.
 """
 
 import logging
@@ -20,6 +21,7 @@ logger = logging.getLogger(__name__)
 _UNSET: Any = object()
 
 _SESSION_CWD: ContextVar = ContextVar("HERMES_SESSION_CWD", default=_UNSET)
+_CONTEXT_FILE_CWD: ContextVar = ContextVar("HERMES_CONTEXT_FILE_CWD", default=_UNSET)
 
 # The package/source root (<root>/agent/runtime_cwd.py). A backend launched from or
 # self-spawned into this tree (desktop default) must never let an os.getcwd() fallback
@@ -59,6 +61,26 @@ def scoped_session_cwd() -> str:
 def reset_session_cwd(token: Token) -> None:
     """Restore the logical cwd that was active before the matching ``set_session_cwd``."""
     _SESSION_CWD.reset(token)
+
+
+def set_context_file_cwd(cwd: str | None) -> Token:
+    """Pin context-file discovery without changing the agent execution cwd."""
+    return _CONTEXT_FILE_CWD.set((cwd or "").strip())
+
+
+def reset_context_file_cwd(token: Token) -> None:
+    """Restore the context-file discovery override for a nested runtime scope."""
+    _CONTEXT_FILE_CWD.reset(token)
+
+
+def _context_file_cwd_override() -> str:
+    value = _CONTEXT_FILE_CWD.get()
+    return "" if value is _UNSET else str(value).strip()
+
+
+def is_context_file_cwd_scoped() -> bool:
+    """Return whether instruction discovery has an independent context scope."""
+    return bool(_context_file_cwd_override())
 
 
 def scope_terminal_cwd() -> str:
@@ -126,7 +148,24 @@ def resolve_context_cwd(*, include_session_override: bool = True) -> Path | None
 
     Launch-artifact callers can skip the session override while still honoring the active profile's
     TERMINAL_CWD.
+
+    A multiplex profile scope's pinned directory (``set_context_file_cwd``) wins over both and stays
+    authoritative even when missing: None here means "fall back to the launch dir", which under
+    multiplex is the shared gateway launch directory and would restore the cross-profile leak the
+    scope exists to prevent. Discovery then simply finds nothing.
     """
+    context_override = _context_file_cwd_override()
+    if context_override:
+        p = Path(context_override).expanduser()
+        if not p.is_dir():
+            # Error level on purpose: the same directory is the profile's HERMES_HOME override, so
+            # a misconfigured route must be visible rather than merely degraded.
+            logger.error(
+                "configured context-file directory does not exist: %s — "
+                "instruction discovery will find nothing (not falling back to the execution cwd)",
+                context_override,
+            )
+        return p
     return _resolve_configured_cwd(
         override_is_final=True, include_session_override=include_session_override,
     )

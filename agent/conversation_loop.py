@@ -32,7 +32,11 @@ from agent.prompt_caching import (
     strip_anthropic_tool_cache_control,
 )
 from agent.repetition_guard import REPETITION_LOOP_INTERRUPTED, is_runaway_repetition
-from agent.runtime_cwd import resolve_agent_cwd
+from agent.runtime_cwd import (
+    is_context_file_cwd_scoped,
+    resolve_agent_cwd,
+    resolve_context_cwd,
+)
 from agent.surface_switch import (
     identity_line_value, note_inert_pinned_tools, runtime_host_value, stage_surface_switch_note,
 )
@@ -990,6 +994,21 @@ def _stored_prompt_matches_runtime(agent, prompt: str) -> bool:
     # prompt — so TERMINAL_CWD sessions are not falsely rejected.
     stored_cwd = runtime_host_value(prompt, "Current working directory")
     if stored_cwd and stored_cwd != str(resolve_agent_cwd()):
+        return False
+    # Context-file discovery is independently scoped in multiplex mode: a prompt built for
+    # another profile, or without a scope, must rebuild once rather than keep foreign
+    # instructions. Compared in BOTH directions (absent reads as ""), so an unscoped session
+    # with an unscoped prompt still matches and keeps its cached prefix.
+    # New prompts carry the marker in the identity trailer; prompts stored by the v1.0.8 fork
+    # carried it among the host lines, read only there so file prose can never pose as one.
+    stored_context_cwd = (
+        identity_line_value(prompt, "Context files directory")
+        or runtime_host_value(prompt, "Context files directory")
+    )
+    current_context_cwd = ""
+    if is_context_file_cwd_scoped() and getattr(agent, "skip_context_files", False) is not True:
+        current_context_cwd = str(resolve_context_cwd() or "")
+    if stored_context_cwd != current_context_cwd:
         return False
     from agent.user_device_prompt import stored_prompt_matches_device
     if not stored_prompt_matches_device(agent, prompt):  # the user's computer was turned on/off or changed

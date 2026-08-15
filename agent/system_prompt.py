@@ -28,7 +28,7 @@ from agent.prompt_builder import (
     TOOL_USE_ENFORCEMENT_GUIDANCE, TOOL_USE_ENFORCEMENT_MODELS, drain_truncation_warnings,
 )
 from agent import prompt_builder as _pb
-from agent.runtime_cwd import resolve_agent_cwd, resolve_context_cwd
+from agent.runtime_cwd import is_context_file_cwd_scoped, resolve_agent_cwd, resolve_context_cwd
 from agent.tool_snapshot import undo_tool_refresh
 from tools.skill_revocation import installed_notices, refresh_in_background
 from session_rules.media import spillover_names_in_text
@@ -618,6 +618,10 @@ def _timestamp_line(agent: Any) -> str:
         timestamp_line = f"Timezone: {', '.join(_bits)}" if _bits else ""
     trailer = (("Session ID", agent.session_id if agent.pass_session_id else None), ("Model", agent.model),
                ("Provider", agent.provider), ("Platform", agent.platform))
+    if is_context_file_cwd_scoped() and not getattr(agent, "skip_context_files", False):
+        # A multiplex profile scope: recorded so a stored prompt built for another profile, or
+        # without a scope, rebuilds once instead of keeping foreign instructions (conversation_loop).
+        trailer += (("Context files directory", str(resolve_context_cwd() or "")),)
     return timestamp_line + "".join(f"\n{label}: {value}" for label, value in trailer if value)
 
 

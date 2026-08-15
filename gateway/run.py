@@ -1668,9 +1668,14 @@ def _profile_runtime_scope(
     # ambient TERMINAL_* a prior turn set (first-writer-wins backend leak; #68559).
     tokens = bind_state(scope_for_profile(profile_home), secrets=prepared_secret_scope,
                         hydrate_secrets=hydrate_secrets, terminal_policy=prepared_terminal_scope)
+    # Instruction discovery (AGENTS.md etc.) follows the routed profile home, not the shared
+    # execution cwd; context-local like the bind above, so it reaches the agent worker.
+    from agent.runtime_cwd import reset_context_file_cwd, set_context_file_cwd
+    context_cwd_token = set_context_file_cwd(str(profile_home))
     try:
         yield
     finally:
+        reset_context_file_cwd(context_cwd_token)
         tokens.reset()
 
 
