@@ -1471,8 +1471,13 @@ def _render_skills_index(
         hidden_note += (f"\n(A copy of {', '.join(unloadable)} is not listed: it shares both its name and its path "
                         "with a different skill in the same skills directory tier (e.g. another external_dirs entry), "
                         "so skill_view cannot load it — rename one.)")
-    # Don't name web_search when the session has no web tools (dangling reference).
-    _basic_tools = "terminal" if available_tools is not None and "web_search" not in available_tools else "web_search or terminal"
+    # A public read-only surface must not advertise terminal or web tools it lacks.
+    _basic_tools = [name for name in ("web_search", "terminal")
+                    if available_tools is None or name in available_tools]
+    _basic_hint = (
+        f"Load the skill even if you could handle the task with basic tools like {' or '.join(_basic_tools)}. "
+        if _basic_tools else ""
+    )
     index_lines = []
     for category in sorted(skills_by_category):
         entries = skills_by_category[category]
@@ -1495,20 +1500,25 @@ def _render_skills_index(
             + "\n<available_skills>\n" + "\n".join(index_lines) + "\n</available_skills>"
             + hidden_note
         )
+    # Don't coach skill mutation when skill_manage isn't in the session's tools (dangling reference):
+    # read-only skills surfaces keep the load-with-skill_view guidance only. None = unrestricted.
+    _mutation_guidance = "" if available_tools is not None and "skill_manage" not in available_tools else (
+        "If a skill has issues, fix it with skill_manage(action='patch').\n"
+        "After difficult/iterative tasks, offer to save as a skill. If a skill you loaded was missing steps, "
+        "had wrong commands, or needed pitfalls you discovered, update it before finishing.\n"
+    )
     return (
         "## Skills\n"
         "Before replying, scan the skills below. If a skill matches or is even partially relevant to your "
         "task, you MUST load it with skill_view(name) and follow its instructions. Err on the side of "
         "loading — it is always better to have context you don't need than to miss critical steps, pitfalls, "
         "or established workflows. Skills contain specialized knowledge — API endpoints, tool-specific "
-        "commands, and proven workflows that outperform general-purpose approaches. Load the skill "
-        f"even if you think you could handle the task with basic tools like {_basic_tools}. "
+        "commands, and proven workflows that outperform general-purpose approaches. "
+        + _basic_hint +
         "Skills also encode the user's preferred approach, conventions, and quality standards for tasks like "
         "code review, planning, and testing — load them even for tasks you already know how to do, because "
         "the skill defines how it should be done here.\n"
-        "If a skill has issues, fix it with skill_manage(action='patch').\n"
-        "After difficult/iterative tasks, offer to save as a skill. If a skill you loaded was missing steps, "
-        "had wrong commands, or needed pitfalls you discovered, update it before finishing.\n"
+        + _mutation_guidance +
         "\n"
         "<available_skills>\n"
         + "\n".join(index_lines) + "\n"
