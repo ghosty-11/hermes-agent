@@ -13,7 +13,7 @@ from threading import Event, Thread
 import pytest
 
 from pm.operations import pm_writer_claim
-from tests.pm._fixtures import isolated_python as isolated_python
+from tests.pm._fixtures import isolated_python as isolated_python  # noqa: PLC0414 -- self-alias prevents fixture-parameter F811
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -47,7 +47,7 @@ def test_isolated_manager_worker_reaches_real_request_dispatch(tmp_path, monkeyp
             with child_spawn(env) as spawn:
                 result = subprocess.run(command, input=json.dumps(request) + "\n",
                                         env=env, capture_output=True, text=True,
-                                        timeout=40, **spawn)
+                                        timeout=40, check=False, **spawn)
             assert result.returncode == 0, result.stderr
             replies = [json.loads(line) for line in result.stdout.splitlines()]
             assert replies[-1]["id"] == request["id"]
@@ -134,7 +134,7 @@ assert extras._evaluate_in_runtime("sys_platform == 'linux'", {{"sys_platform": 
         assert not selection.exists(), "marker fallback published a manager generation under another writer"
     admitted = _child(child, env, timeout=40)
     assert admitted.returncode == 0, admitted.stderr
-    fact = json.loads(selection.read_text())
+    fact = json.loads(selection.read_text(encoding="utf-8-sig"))
     assert (selection.parent / fact["generation"] / "pm-runtime.json").is_file()
 
 
@@ -163,7 +163,7 @@ def test_sealed_install_claim_lives_in_writable_state_and_keeps_install_identity
 
 def _child(code: str, environment: dict[str, str], *, timeout: int = 20):
     return subprocess.run([sys.executable, "-I", "-S", "-c", code], env=environment,
-                          capture_output=True, text=True, timeout=timeout)
+                          capture_output=True, text=True, timeout=timeout, check=False)
 
 
 def _runtime_bootstrap_child(project: Path, *, cli: bool = False) -> str:
@@ -237,7 +237,7 @@ def test_runtime_selection_claim_covers_bootstrap_across_store_overrides(tmp_pat
     admitted = _child(_runtime_bootstrap_child(project),
                       {**env, "HERMES_RUNTIME_DIR": str(tmp_path / "store-b" / "tools")}, timeout=40)
     assert admitted.returncode == 0, admitted.stderr
-    fact = json.loads(selected.read_text())
+    fact = json.loads(selected.read_text(encoding="utf-8-sig"))
     assert (selected.parent / fact["generation"] / "pm-runtime.json").is_file()
     assert (selected.parent / fact["generation"] / "pyvenv.cfg").is_file()
 

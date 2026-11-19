@@ -25,7 +25,7 @@ def check_project_lock(
     expects a stale lock and says so itself, the red failure tail is noise.
     The error still carries uv's message.
     """
-    from pm.environment import managed_environment
+    from pm.environment import managed_environment  # noqa: TID251
     from pm.operations import _require_install_allowed
 
     if not offline:
@@ -46,7 +46,7 @@ def export_requirements(
     cache: Path | None = None, env: Mapping[str, str] | None = None, explicit: bool = False,
 ) -> None:
     """Export locked runtime requirements, preserving markers and direct URL pins."""
-    from pm.environment import managed_environment
+    from pm.environment import managed_environment  # noqa: TID251
     from pm.operations import _require_install_allowed
 
     _require_install_allowed(explicit)
@@ -77,7 +77,7 @@ def build_requirements_environment(
     uv.lock the requirements were exported from: its overrides apply to the
     install and the closing check.
     """
-    from pm.environment import _fresh_build, managed_environment
+    from pm.environment import _fresh_build, managed_environment  # noqa: TID251
     from pm.operations import _require_install_allowed, _requirements
 
     _require_install_allowed(explicit)
@@ -97,6 +97,31 @@ def build_requirements_environment(
     with _fresh_build(environment, sealed=sealed, lock=lock):
         environment.install_requirements(requirements, wheelhouse=wheelhouse, lock=lock)
     return environment.executable
+
+
+def build_offline_workspace_environment(*, out: Path, workspace: Path, source: Path,
+                                        python: Path, env: Mapping[str, str],
+                                        members: Sequence[Path], extras: Sequence[str],
+                                        seed_lock: Path | None) -> Path:
+    """Create the offline member-workspace environment from caller-owned inputs.
+
+    Every input is already admitted by the caller: the pinned *python*, its
+    composed offline *env*, the member plugin directories with their target
+    *extras*, and the *seed_lock* the caller resolved. No live selection is
+    read or written, nothing is activated, downloaded or dispatched to a
+    client, and an empty member list freezes the workspace to the source
+    lock. Returns the created environment's interpreter.
+    """
+    from pm.environment import managed_environment  # noqa: TID251
+    from pm.workspace import lock_and_sync
+
+    engine = managed_environment(out, python=python, env=env,
+                                 offline=True, explicit=True)
+    engine.create()
+    lock_and_sync(members, extras, root=workspace, source=source, seed_lock=seed_lock,
+                  frozen=not members, environment=engine)
+    engine.check(workspace / "uv.lock")
+    return engine.executable
 
 
 def prepare_tools(names: Sequence[str], *, out: Path, target: str,
@@ -258,7 +283,7 @@ def stage_tools(names: Sequence[str], *, source_store: Path, out: Path, target: 
 
 def prune_cache(cache: Path, *, ci: bool = False) -> None:
     """Prune unused cache entries; CI mode also discards downloaded wheels."""
-    from pm.environment import managed_environment
+    from pm.environment import managed_environment  # noqa: TID251
 
     cache = Path(cache).absolute()
     environment = managed_environment(cache, cache=cache, realize=False, output=sys.stderr)

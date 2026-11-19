@@ -18,7 +18,13 @@ import pytest
 
 from pm.package import InstallError
 from pm.pip_check import override_requirements, overridden_versions, unexpected_incompatibilities
-from tests.pm._fixtures import _run, _wheel
+from tests.pm._fixtures import (
+    _run,
+    _wheel,
+    build_worker as build_worker,  # noqa: PLC0414 -- the self-alias is load-bearing: it suppresses F811 for the pytest fixture parameter shadowing this import
+    client as client,  # noqa: PLC0414 -- the self-alias is load-bearing: it suppresses F811 for the pytest fixture parameter shadowing this import
+    isolated_python as isolated_python,  # noqa: PLC0414 -- the self-alias is load-bearing: it suppresses F811 for the pytest fixture parameter shadowing this import
+)
 
 REPO_LOCK = Path(__file__).resolve().parents[2] / "uv.lock"
 
@@ -118,6 +124,22 @@ def overridden_project(tmp_path):
     return _overridden_project(tmp_path, ["shared_dep"])
 
 
+@pytest.fixture
+def staged_pm_runtime(build_worker, monkeypatch):
+    """The offline build scenarios start from a real, already-staged PM runtime.
+
+    A cold offline build is refused by design (test_offline_install keeps that covered),
+    so asking for one first needs PM's own runtime resident: the module-scoped staged
+    interpreter runs the worker (``build_worker``, the installable_project pattern from
+    test_environment_build), and this caller resolves the same real host uv/Python pair
+    the worker injection provides. The builds below still run real offline uv against
+    the local wheels — only the cold-store bootstrap is pre-staged away.
+    """
+    uv = shutil.which("uv")
+    assert uv, "pip check builds require real uv"
+    monkeypatch.setattr("pm._uv._toolchain", lambda **kwargs: (Path(uv), Path(sys.executable)))
+
+
 def _overridden_project(tmp_path, overridden, extra_wheels=(), extra_dependencies=()):
     uv = shutil.which("uv")
     assert uv, "environment construction tests require uv on PATH"
@@ -151,7 +173,7 @@ def _overridden_project(tmp_path, overridden, extra_wheels=(), extra_dependencie
 
 @pytest.mark.allow_network  # a real build provisions the locked Python toolchain
 @pytest.mark.parametrize("color", [{}, {"FORCE_COLOR": "1", "CLICOLOR_FORCE": "1"}], ids=["plain", "forced-color"])
-def test_build_accepts_the_override_and_check_still_rejects_what_it_does_not_cover(overridden_project, tmp_path, color):
+def test_build_accepts_the_override_and_check_still_rejects_what_it_does_not_cover(overridden_project, staged_pm_runtime, tmp_path, color):
     from pm import build_environment
     from pm.environment import managed_environment
 
@@ -172,7 +194,7 @@ def test_build_accepts_the_override_and_check_still_rejects_what_it_does_not_cov
         environment.check()
     # A lock resolving a different version does not cover what is installed.
     stale = tmp_path / "stale.lock"
-    stale.write_text((source / "uv.lock").read_text(encoding="utf-8").replace(
+    stale.write_text((source / "uv.lock").read_text(encoding="utf-8-sig").replace(
         'name = "shared-dep"\nversion = "2.0"', 'name = "shared-dep"\nversion = "1.0"'), encoding="utf-8")
     assert overridden_versions(stale) == {"shared-dep": {"1.0"}}
     with pytest.raises(InstallError, match="dependency validation failed"):
@@ -190,7 +212,7 @@ def test_requirements_builds_from_an_overridden_lock_apply_its_overrides(overrid
     wheels = tmp_path / "wheels"
     exported = tmp_path / "requirements.txt"
     export_requirements(source, exported, cache=tmp_path / "cache", env=env, explicit=True)
-    requirements = exported.read_text(encoding="utf-8").splitlines()
+    requirements = exported.read_text(encoding="utf-8-sig").splitlines()
     assert "shared-dep==2.0" in requirements
 
     def build(out, **kwargs):
@@ -211,7 +233,7 @@ def test_requirements_builds_from_an_overridden_lock_apply_its_overrides(overrid
 
 
 @pytest.mark.allow_network  # a real build provisions the locked Python toolchain
-def test_streamed_check_still_sees_failures_ahead_of_a_long_expected_report(tmp_path):
+def test_streamed_check_still_sees_failures_ahead_of_a_long_expected_report(tmp_path, staged_pm_runtime):
     """Interactive builds stream uv output and keep only its tail. An unrelated failure
     reported before 2,000+ characters of override-covered lines must still fail the check."""
     from pm import build_environment

@@ -1,5 +1,6 @@
 """Hosted task diagnostics persist fixed reason codes, never exception bodies."""
 import logging
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +18,7 @@ db = runtime_fixtures.db
 def test_submit_error_log_contains_task_and_safe_reason_only(db, monkeypatch, caplog, reason):
     identity = _identity()
     _admit(db, identity, prompt='PRIVATE_BODY_SENTINEL')
+    admitted_at = time.time()  # fixed wall clock so the 0.4s lease cannot expire under load
     rpc = FakeSessionRPC()
     error = RuntimeStoreError(reason)
     error.args = ('PRIVATE_SECRET_SENTINEL PRIVATE_BODY_SENTINEL',)
@@ -25,7 +27,7 @@ def test_submit_error_log_contains_task_and_safe_reason_only(db, monkeypatch, ca
         raise error
 
     monkeypatch.setattr(rpc, 'submit', refuse)
-    runtime = _runtime(db, rpc)
+    runtime = _runtime(db, rpc, clock=lambda: admitted_at)
     with caplog.at_level(logging.WARNING, logger='tui_gateway.hosted_room_driver'):
         runtime._process_room(BINDING)
         runtime._record_error('worker cycle failed: PRIVATE_SECRET_SENTINEL')
@@ -45,6 +47,7 @@ def test_legal_long_wait_can_complete_without_stop_or_resubmit(db, monkeypatch, 
     monkeypatch.setattr(driver, 'time', SimpleNamespace(monotonic=lambda: elapsed[0]))
     identity = _identity()
     _admit(db, identity)
+    admitted_at = time.time()  # fixed wall clock so the 0.4s lease cannot expire under load
     rpc = FakeSessionRPC(auto_complete=False)
     sid = rpc.add_session()
     if waiting_for_approval:
@@ -52,7 +55,8 @@ def test_legal_long_wait_can_complete_without_stop_or_resubmit(db, monkeypatch, 
             'request_id': 'approval-1', 'command': 'read-only fixture', 'choices': ['once', 'deny']}
     actions = []
     runtime = _runtime(db, rpc, turn_timeout_seconds=7200,
-                       pending_action=lambda room, member, action: actions.append(action))
+                       pending_action=lambda room, member, action: actions.append(action),
+                       clock=lambda: admitted_at)
     monkeypatch.setattr(runtime._wake, 'wait', lambda timeout: None)
 
     def progress():

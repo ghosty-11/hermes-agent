@@ -92,7 +92,7 @@ class TestRunJobScript:
         from cron.scheduler_script import _run_job_script
 
         script = cron_env / "scripts" / "test.py"
-        script.write_text('print("hello from script")\n')
+        script.write_text('print("hello from script")\n', encoding="utf-8")
 
         success, output = _run_job_script(str(script))
         assert success is True
@@ -103,7 +103,7 @@ class TestRunJobScript:
         (lambda d: "python3", "absolute or ~-prefixed"),
         (lambda d: str(d / "missing" / "python3"), "not found"),
         (lambda d: str(d), "not a file"),
-        (lambda d: (d / "python3").write_text("") or str(d / "python3"), "not executable"),
+        (lambda d: (d / "python3").write_text("", encoding="utf-8") or str(d / "python3"), "not executable"),
         (lambda d: "/bin/bash", "must be a Python executable"),
         (lambda d: (d / "python").symlink_to("/bin/bash") or str(d / "python"),
          "must be a Python executable"),
@@ -120,7 +120,7 @@ class TestRunJobScript:
         from cron.scheduler_script import _run_job_script
 
         script = cron_env / "scripts" / "job.py"
-        script.write_text('print("ran")\n')
+        script.write_text('print("ran")\n', encoding="utf-8")
 
         success, output = _run_job_script(str(script), interpreter=make_interpreter(tmp_path))
         assert success is False
@@ -151,7 +151,7 @@ class TestRunJobScript:
         from cron.scheduler_script import _run_job_script
 
         script = cron_env / "scripts" / "relative.py"
-        script.write_text('print("relative works")\n')
+        script.write_text('print("relative works")\n', encoding="utf-8")
 
         success, output = _run_job_script("relative.py")
         assert success is True
@@ -202,7 +202,7 @@ class TestRunJobScript:
         from cron.scheduler_script import _run_job_script
 
         script = cron_env / "scripts" / "probe.py"
-        script.write_text('print("ok")\n')
+        script.write_text('print("ok")\n', encoding="utf-8")
 
         venv = tmp_path / "venv"
         venv_scripts = venv / "Scripts"
@@ -290,7 +290,7 @@ class TestRunJobScript:
         )
         # Run the bootstrap with the current interpreter (stands in for the
         # base python.exe on Windows; the semantics are interpreter-agnostic).
-        result = subprocess.run(argv, capture_output=True, text=True, check=False)
+        result = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == "42"
 
@@ -317,7 +317,7 @@ class TestRunJobScript:
         argv = _windows_cron_bootstrap_argv(
             sys.executable, {"VIRTUAL_ENV": str(venv)}, str(script)
         )
-        result = subprocess.run(argv, capture_output=True, text=True, check=False)
+        result = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == "sibling ok"
 
@@ -588,7 +588,7 @@ class TestPosixManagedDependencyLayer:
         _activate_committed_dependency_layer(tmp_path, monkeypatch, generation="corrupt")
 
         script = cron_env / "scripts" / "corrupt_facts_probe.py"
-        script.write_text('print("unreachable")\n')
+        script.write_text('print("unreachable")\n', encoding="utf-8")
 
         success, output = _run_job_script(str(script))
 
@@ -608,13 +608,13 @@ class TestPosixManagedDependencyLayer:
             tmp_path, monkeypatch, generation="missing")
 
         script = cron_env / "scripts" / "managed_child_probe.py"
-        script.write_text("import os\nimport sys\nprint(os.path.realpath(sys.executable))\n")
+        script.write_text("import os\nimport sys\nprint(os.path.realpath(sys.executable))\n", encoding="utf-8")
         success, output = _run_job_script(str(script))
         assert success is True, output
         assert output == os.path.realpath(str(fixture.store_python))
 
         dep_script = cron_env / "scripts" / "no_layer_probe.py"
-        dep_script.write_text("import cron_runtime_dependency_sentinel\n")
+        dep_script.write_text("import cron_runtime_dependency_sentinel\n", encoding="utf-8")
         success, output = _run_job_script(str(dep_script))
         assert success is False
         assert "ModuleNotFoundError" in output
@@ -627,7 +627,7 @@ class TestPosixManagedDependencyLayer:
         _activate_committed_dependency_layer(tmp_path, monkeypatch)
 
         script = cron_env / "scripts" / "still_bash.sh"
-        script.write_text('echo "bash=${BASH_VERSION:-missing}"\n')
+        script.write_text('echo "bash=${BASH_VERSION:-missing}"\n', encoding="utf-8")
 
         success, output = _run_job_script(str(script))
 
@@ -643,7 +643,7 @@ class TestPosixManagedDependencyLayer:
 
         _activate_committed_dependency_layer(tmp_path, monkeypatch)
 
-        blocked_var = sorted(_HERMES_PROVIDER_ENV_BLOCKLIST)[0]
+        blocked_var = min(_HERMES_PROVIDER_ENV_BLOCKLIST)
         monkeypatch.setenv(blocked_var, "must_not_leak")
 
         script = cron_env / "scripts" / "overlay_env_probe.py"
@@ -665,7 +665,7 @@ class TestBuildJobPromptWithScript:
         from cron.scheduler import _build_job_prompt
 
         script = cron_env / "scripts" / "data.py"
-        script.write_text('print("new PR: #123 fix typo")\n')
+        script.write_text('print("new PR: #123 fix typo")\n', encoding="utf-8")
 
         job = {
             "prompt": "Report any notable changes.",
@@ -705,7 +705,7 @@ class TestCronjobToolScript:
         monkeypatch.setenv("HERMES_INTERACTIVE", "1")
         from tools.cronjob_tools import cronjob
 
-        (cron_env / "scripts" / "some_script.py").write_text("print('hi')\n")
+        (cron_env / "scripts" / "some_script.py").write_text("print('hi')\n", encoding="utf-8")
         create_result = json.loads(cronjob(
             action="create",
             schedule="every 1h",
@@ -726,7 +726,7 @@ class TestCronjobToolScript:
         monkeypatch.setenv("HERMES_INTERACTIVE", "1")
         from tools.cronjob_tools import cronjob
 
-        (cron_env / "scripts" / "data_collector.py").write_text("print('hi')\n")
+        (cron_env / "scripts" / "data_collector.py").write_text("print('hi')\n", encoding="utf-8")
         cronjob(
             action="create",
             schedule="every 1h",
@@ -754,7 +754,7 @@ class TestScriptPathContainment:
 
         # Create a script outside the scripts dir
         outside_script = cron_env / "outside.py"
-        outside_script.write_text('print("should not run")\n')
+        outside_script.write_text('print("should not run")\n', encoding="utf-8")
 
         success, output = _run_job_script(str(outside_script))
         assert success is False
@@ -790,7 +790,7 @@ class TestScriptPathContainment:
         from cron.scheduler_script import _run_job_script
 
         script = cron_env / "scripts" / "good.py"
-        script.write_text('print("ok")\n')
+        script.write_text('print("ok")\n', encoding="utf-8")
 
         success, output = _run_job_script("good.py")
         assert success is True
@@ -803,7 +803,7 @@ class TestScriptPathContainment:
         subdir = cron_env / "scripts" / "monitors"
         subdir.mkdir()
         script = subdir / "check.py"
-        script.write_text('print("sub ok")\n')
+        script.write_text('print("sub ok")\n', encoding="utf-8")
 
         success, output = _run_job_script("monitors/check.py")
         assert success is True
@@ -820,7 +820,7 @@ class TestScriptPathContainment:
 
         # Create a script outside the scripts dir
         outside = tmp_path / "outside_evil.py"
-        outside.write_text('print("escaped")\n')
+        outside.write_text('print("escaped")\n', encoding="utf-8")
 
         # Create a symlink inside scripts/ pointing outside
         link = cron_env / "scripts" / "sneaky.py"
@@ -1034,7 +1034,7 @@ class TestScriptTimeoutTreeKill:
         gpid = None
         while time.monotonic() < deadline and gpid is None:
             try:
-                gpid = int(pid_file.read_text().strip())
+                gpid = int(pid_file.read_text(encoding="utf-8-sig").strip())
             except (FileNotFoundError, ValueError):
                 time.sleep(0.05)
         assert gpid is not None, "spawner never wrote the grandchild pid"

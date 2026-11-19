@@ -27,7 +27,7 @@ def owner_run(tmp_path, monkeypatch):
     token = session_cron._execution.set((owner, "owner-session", job["id"], execution_id))
     monkeypatch.setattr(scheduler, "_hermes_home", tmp_path)
     monkeypatch.setattr(scheduler, "_reload_dotenv_and_publish_delivery_target", lambda *_: None)
-    monkeypatch.setattr(scheduler, "_resolve_cron_agent_setup", lambda *_: scheduler._CronAgentSetup(
+    monkeypatch.setattr(scheduler, "_resolve_cron_agent_setup", lambda *_, **__: scheduler._CronAgentSetup(
         model="test", runtime={"provider": "test"}))
     with patch("run_agent.AIAgent") as agent_cls:
         agent_cls.return_value.run_conversation.return_value = {"final_response": "ok"}

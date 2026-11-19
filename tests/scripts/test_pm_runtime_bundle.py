@@ -9,6 +9,18 @@ import sys
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def per_test_install_identity(tmp_path, monkeypatch):
+    """This module's real PM operations claim their own install identity.
+
+    Unset, ``install_root()`` is the shared checkout and its ``.git`` writer-claim
+    lock collides with every parallel pytest process holding a claim. A test-local
+    ``HERMES_INSTALL_ROOT`` without ``.git`` keeps exclusive non-blocking semantics
+    while scoping the claims to this test (see tests/pm/conftest.py).
+    """
+    monkeypatch.setenv("HERMES_INSTALL_ROOT", str(tmp_path / "install-identity"))
+
+
 def _exercise_relocated_pm_runtime(tmp_path, monkeypatch):
     from scripts.bundles import native
 
@@ -45,12 +57,12 @@ def _exercise_relocated_pm_runtime(tmp_path, monkeypatch):
     assert cache.is_dir()
     assert not (tmp_path / "home/cache/uv").exists()
     stage(root, python, repo, offline=True, cache=cache)
-    (root / "manifest.json").write_text(json.dumps({"repo": "hermes-agent"}))
+    (root / "manifest.json").write_text(json.dumps({"repo": "hermes-agent"}), encoding="utf-8")
     assert not (repo / ".venv").exists()
     moved = tmp_path / "installed elsewhere"
     root.rename(moved)
     runtime = moved / "pm-runtime"
-    manifest = json.loads((runtime / "pm-runtime.json").read_text())
+    manifest = json.loads((runtime / "pm-runtime.json").read_text(encoding="utf-8-sig"))
     base = runtime / manifest["python"]
     site = runtime / manifest["sitePackages"]
     assert base.is_file() and site.is_dir()
@@ -80,7 +92,7 @@ print(json.dumps(YAML(typ='safe').load('isolated: true')))
                                      check=False, **spawn)
     assert checked.returncode == 0, checked.stderr
     assert "no pm sync receipt" in checked.stdout
-    assert str(root) not in (runtime / "pyvenv.cfg").read_text()
+    assert str(root) not in (runtime / "pyvenv.cfg").read_text(encoding="utf-8-sig")
     for link in (runtime / "bin").glob("python*"):
         if link.is_symlink():
             assert not os.path.isabs(os.readlink(link))

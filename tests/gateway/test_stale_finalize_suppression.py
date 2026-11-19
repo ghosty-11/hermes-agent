@@ -144,7 +144,6 @@ def _make_runner(adapter):
     runner._fallback_model = None
     runner._session_db = None
     runner._running_agents = {}
-    runner._session_run_generation = {}
     runner.session_store = SimpleNamespace(_entries={}, _save=lambda: None)
     runner.hooks = SimpleNamespace(loaded_hooks=False)
     runner.config = SimpleNamespace(
@@ -392,8 +391,8 @@ class TestDeliveredFinalMatches:
         from plugins.platforms.telegram.adapter import TelegramAdapter
 
         telegram = TelegramAdapter(PlatformConfig(enabled=True, token="test-token", extra={}))
-        timeout = telegram._classify_send_exception(
-            TimeoutError("Timed out"), ((), (), TimeoutError))
+        from plugins.platforms.telegram.telegram_send_errors import classify_send_exception
+        timeout = classify_send_exception(telegram, TimeoutError("Timed out"))
         adapter = FinalizeCaptureAdapter()
         attempts = []
 

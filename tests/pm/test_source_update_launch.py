@@ -122,9 +122,9 @@ def test_source_python_pin_update_survives_real_gc(source_launch, tmp_path, monk
     # after replacement: the source-update owner must refresh this same command.
     _launchers.ensure_install_launchers(root, root / ".hermes" / "bin")
     command = _launchers.installation_command(root, module="source_probe")
-    (site_packages(selected_venv(root)) / "selected_probe.py").write_text("VALUE = 'A'\n")
+    (site_packages(selected_venv(root)) / "selected_probe.py").write_text("VALUE = 'A'\n", encoding="utf-8")
     child_env = {**os.environ, "HERMES_DISABLE_LAZY_INSTALLS": "1"}
-    before = subprocess.run(command, env=child_env, capture_output=True, text=True, timeout=30, check=False)
+    before = subprocess.run(command, env=child_env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False)
     assert before.returncode == 0, before.stderr
     assert json.loads(before.stdout)["executable"] == str(old_python)
 
@@ -146,7 +146,7 @@ def test_source_python_pin_update_survives_real_gc(source_launch, tmp_path, monk
     if update == "launch":
         assert venv_sync.prepare_launch(root, []) == new_python
         # The heal finished the whole tail, with update wording, through the checkout's own completion.
-        calls = [json.loads(line) for line in (tmp_path / "completion-calls").read_text().splitlines()]
+        calls = [json.loads(line) for line in (tmp_path / "completion-calls").read_text(encoding="utf-8-sig").splitlines()]
         assert calls == [["--source", str(root), "--finish-update"]]
     elif update == "sync":
         # This is the PM sync -> launcher publication sequence now split across
@@ -166,16 +166,16 @@ def test_source_python_pin_update_survives_real_gc(source_launch, tmp_path, monk
         monkeypatch.setattr(cli, "resolve_package", lambda *a, **k: Resolved("python", "A", "semver", "B"))
         monkeypatch.setattr(cli, "_pin_artifacts", lambda *a: {})
         monkeypatch.setattr(importlib.import_module("pm.install"), "sync_venv", pm.sync_venv)
-        assert cli.cmd_update(SimpleNamespace(names=["python"], target=None, skip_target=[], check=False, uv=False, npm=False, termux=False)) == 0
+        assert cli.cmd_update(SimpleNamespace(names=["python"], target=None, skip_target=[], check=False, uv=False, pnpm=False, termux=False)) == 0
         assert Lockfile(paths.lockfile_path()).version("python") == "B"
     assert pm.venv_is_current(project_root=root)
     assert selected_venv(root) != previous
-    (site_packages(selected_venv(root)) / "selected_probe.py").write_text("VALUE = 'B'\n")
+    (site_packages(selected_venv(root)) / "selected_probe.py").write_text("VALUE = 'B'\n", encoding="utf-8")
     monkeypatch.setattr(paths, "repo_root", lambda: root)
     assert cmd_gc(None) == 0
     assert not old_python.exists(), "real PM GC did not remove the superseded Python"
     assert new_python.is_file()
-    after = subprocess.run(command, env=child_env, capture_output=True, text=True, timeout=30, check=False)
+    after = subprocess.run(command, env=child_env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False)
     assert after.returncode == 0, after.stderr
     assert json.loads(after.stdout) == {"executable": str(new_python), "value": "B"}
 
@@ -209,7 +209,7 @@ def test_source_publication_leaves_external_install_launchers_alone(source_launc
     launcher.parent.mkdir(parents=True)
     launcher.write_text("externally owned launcher\n", encoding="utf-8")
     assert venv_sync.sync(root)["ok"]
-    assert launcher.read_text(encoding="utf-8") == "externally owned launcher\n"
+    assert launcher.read_text(encoding="utf-8-sig") == "externally owned launcher\n"
 
 
 def _fact(root):
@@ -350,7 +350,7 @@ def test_process_spawned_by_the_update_commits_dependencies_but_not_the_tail(sou
         with child_spawn(environment) as spawn:
             result = subprocess.run([sys.executable, "-I", "-B", "-c", script],
                                     env=environment, capture_output=True, text=True,
-                                    timeout=60, **spawn)
+                                    timeout=60, check=False, **spawn)
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == [str(store_python)] * 2
     assert committed_venv(root) == Path(_fact(root)["environment"])
@@ -379,12 +379,12 @@ def test_failed_real_sync_preserves_previous_selection_and_retries(source_launch
         with pytest.raises(InstallError, match="uv sync exited"):
             venv_sync.prepare_launch(root, [])
         failed, = _receipts(tmp_path) - receipts
-        assert json.loads(failed.read_text(encoding="utf-8"))["outcome"] == "failed"
+        assert json.loads(failed.read_text(encoding="utf-8-sig"))["outcome"] == "failed"
         assert runtime_facts_path(root).read_bytes() == facts_bytes
         assert _fact(root) == previous
         assert set((install_state_dir(root) / "environments").iterdir()) == generations
         assert not pm.venv_is_current(project_root=root)
-        assert all(marker.read_text(encoding="utf-8") == "legacy pending install" for marker in markers)
+        assert all(marker.read_text(encoding="utf-8-sig") == "legacy pending install" for marker in markers)
 
     lock.write_bytes(valid_lock + b"\n# corrected source update\n")
     assert venv_sync.prepare_launch(root, []) == store_python
@@ -403,7 +403,7 @@ def test_source_update_that_removes_a_recorded_extra_still_syncs(source_launch):
     assert _fact(root)["extras"] == ["all", "launch-extra"]
 
     pyproject = root / "pyproject.toml"
-    pyproject.write_text(pyproject.read_text(encoding="utf-8").replace("launch-extra = []\n", ""),
+    pyproject.write_text(pyproject.read_text(encoding="utf-8-sig").replace("launch-extra = []\n", ""),
                          encoding="utf-8")
     pm.lock_project(root, offline=True, explicit=True)
     assert not pm.venv_is_current(project_root=root)
@@ -513,7 +513,7 @@ def test_real_bootstrap_reexecs_before_app_imports(source_launch, tmp_path, isol
     assert not activated_old.exists(), "old dependencies activated before source-update completion"
     assert _fact(root)["extras"] == ["all"]
     receipt, = _receipts(tmp_path) - before_receipts
-    assert json.loads(receipt.read_text(encoding="utf-8"))["outcome"] == "ok"
+    assert json.loads(receipt.read_text(encoding="utf-8-sig"))["outcome"] == "ok"
     assert not (root / ".update-incomplete").exists()
     assert not (root / ".lazy-refresh-incomplete").exists()
 
@@ -645,11 +645,11 @@ def test_failed_tail_attempt_is_counted_and_success_clears_it(source_launch, tmp
     arm_completion(root)
     # The tail script the fixture records calls with — make it fail, then succeed.
     calls = (root / "hermes_cli" / "source_completion.py")
-    original = calls.read_text(encoding="utf-8")
+    original = calls.read_text(encoding="utf-8-sig")
     calls.write_text("import sys\nsys.exit(3)\n", encoding="utf-8")
     with pytest.raises(RuntimeError, match="source update completion failed"):
         venv_sync.prepare_launch(root, [])
-    assert _completion_attempts_path(root).read_text(encoding="utf-8").strip() == "1"
+    assert _completion_attempts_path(root).read_text(encoding="utf-8-sig").strip() == "1"
     assert completion_pending_path(root).is_file(), "a failed attempt must keep the obligation"
 
     calls.write_text(original, encoding="utf-8")

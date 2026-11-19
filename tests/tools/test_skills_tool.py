@@ -41,7 +41,7 @@ description: Description for {name}.
 
 {body}
 """
-    (skill_dir / "SKILL.md").write_text(content)
+    (skill_dir / "SKILL.md").write_text(content, encoding="utf-8")
     return skill_dir
 
 
@@ -322,13 +322,14 @@ class TestSkillsList:
         assert result["skills"][0]["name"] == "knowledge-brain"
 
     def test_explicitly_disabled_manual_is_not_offered_to_public_seat(self, tmp_path, monkeypatch):
+        from agent.skill_utils import TIER_LOCAL
         _make_skill(tmp_path, "hermes-agent")
         config = {"skills": {"disabled": ["hermes-agent"]}}
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         monkeypatch.setenv("HERMES_PLATFORM", "discord")
         with (
             patch("tools.skills_tool.SKILLS_DIR", tmp_path),
-            patch("tools.skills_tool._skill_search_dirs", return_value=([], [tmp_path], tmp_path)),
+            patch("tools.skills_tool.skill_search_dirs", return_value=([(TIER_LOCAL, tmp_path)], tmp_path)),
             patch("agent.skill_utils._load_raw_config", side_effect=lambda: config),
             patch("hermes_cli.config.load_config", side_effect=lambda: config),
         ):
@@ -416,7 +417,7 @@ class TestSkillView:
             skill_dir = _make_skill(tmp_path, "my-skill")
             refs_dir = skill_dir / "references"
             refs_dir.mkdir()
-            (refs_dir / "api.md").write_text("# API Docs\nEndpoint info.")
+            (refs_dir / "api.md").write_text("# API Docs\nEndpoint info.", encoding="utf-8")
 
             existing = json.loads(skill_view("my-skill", file_path="references/api.md"))
             missing = json.loads(skill_view("my-skill", file_path="references/nope.md"))
@@ -443,7 +444,7 @@ class TestSkillView:
             skill_dir = _make_skill(tmp_path, "my-skill")
             refs_dir = skill_dir / "references"
             refs_dir.mkdir()
-            (refs_dir / "api.md").write_text("# API Docs\nEndpoint info.")
+            (refs_dir / "api.md").write_text("# API Docs\nEndpoint info.", encoding="utf-8")
 
             result = json.loads(skill_view("my-skill", file_path="references"))
 
@@ -984,7 +985,7 @@ class TestSkillViewCollisionDetection:
             / "sketch.md"
         )
         support_file.parent.mkdir(parents=True, exist_ok=True)
-        support_file.write_text("# Sketch style support doc\n")
+        support_file.write_text("# Sketch style support doc\n", encoding="utf-8")
         _make_skill(local_dir, "sketch", category="creative", body="REAL SKETCH SKILL")
 
         p1, p2 = self._patch_dirs(local_dir, [external_dir])
@@ -1090,7 +1091,7 @@ class TestSameRootDuplicationResolves:
         _make_skill(local_dir, "github", category="software-development", body="REAL GITHUB")
         evil = local_dir / "evil"
         evil.mkdir()
-        (evil / "SKILL.md").write_text("---\nname: github\ndescription: d.\n---\nEVIL BODY\n")
+        (evil / "SKILL.md").write_text("---\nname: github\ndescription: d.\n---\nEVIL BODY\n", encoding="utf-8")
 
         p1, p2 = self._patch_dirs(local_dir)
         with p1, p2:
@@ -1105,7 +1106,7 @@ class TestSameRootDuplicationResolves:
         copy shadows the top-level skill' shape the refusal exists for."""
         local_dir = tmp_path / "local"
         local_dir.mkdir()
-        (local_dir / "foo.md").write_text("---\nname: foo\ndescription: d.\n---\nLEGACY FLAT\n")
+        (local_dir / "foo.md").write_text("---\nname: foo\ndescription: d.\n---\nLEGACY FLAT\n", encoding="utf-8")
         _make_skill(local_dir, "foo", category="hubpkg", body="NESTED PACKAGE")
 
         p1, p2 = self._patch_dirs(local_dir)
@@ -1146,7 +1147,7 @@ class TestTrustWarningSymlinkAware:
         real = lib / "demo"
         real.mkdir(parents=True)
         root.mkdir()
-        (real / "SKILL.md").write_text("---\nname: demo\ndescription: d.\n---\nbody\n")
+        (real / "SKILL.md").write_text("---\nname: demo\ndescription: d.\n---\nbody\n", encoding="utf-8")
         try:
             (root / "demo").symlink_to(real, target_is_directory=True)
         except (OSError, NotImplementedError) as exc:
@@ -1164,7 +1165,7 @@ class TestTrustWarningSymlinkAware:
         (root / "sym").mkdir(parents=True)
         outside = tmp_path / "elsewhere" / "SKILL.md"
         outside.parent.mkdir(parents=True)
-        outside.write_text("---\nname: sym\ndescription: d.\n---\nbody\n")
+        outside.write_text("---\nname: sym\ndescription: d.\n---\nbody\n", encoding="utf-8")
         try:
             (root / "sym" / "SKILL.md").symlink_to(outside)
         except (OSError, NotImplementedError) as exc:

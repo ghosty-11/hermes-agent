@@ -147,14 +147,14 @@ def test_one_checkout_excludes_other_profile_even_after_marker_age(tmp_path, mon
         )
         result = subprocess.run([sys.executable, "-I", "-S", "-c", child],
                                 env={**os.environ, "HERMES_HOME": str(b)}, capture_output=True,
-                                text=True, timeout=15)
+                                text=True, timeout=15, check=False)
         assert result.returncode == 0, result.stderr
         assert not marker.exists()
         # The PID marker is only status: aging it never releases the kernel claim.
-        (a / ".hermes-update-in-progress").write_text(f"{os.getpid()}\n1\n")
+        (a / ".hermes-update-in-progress").write_text(f"{os.getpid()}\n1\n", encoding="utf-8")
         assert subprocess.run([sys.executable, "-I", "-S", "-c", child],
                               env={**os.environ, "HERMES_HOME": str(b)},
-                              capture_output=True, text=True, timeout=15).returncode == 0
+                              capture_output=True, text=True, timeout=15, check=False).returncode == 0
     finally:
         first.release()
     with UpdateLock(install_root=install) as acquired:
@@ -372,12 +372,12 @@ def test_claim_publishes_whole_and_reclaims_dead_writers_tmp_files(marker):
     a tmp left by a writer that died between write and publish is reclaimed, a live one is kept."""
     dead_tmp = marker.with_name(f"{marker.name}.{DEAD_PID}.tmp")
     mine = marker.with_name(f"{marker.name}.{os.getpid()}.ab12.tmp")
-    dead_tmp.write_text("x")
-    mine.write_text("x")
+    dead_tmp.write_text("x", encoding="utf-8")
+    mine.write_text("x", encoding="utf-8")
 
     lock = UpdateLock(path=marker)
     assert lock.acquire() is True
-    assert marker.read_text(encoding="utf-8").startswith(f"{os.getpid()}\n")
+    assert marker.read_text(encoding="utf-8-sig").startswith(f"{os.getpid()}\n")
     leftovers = sorted(p.name for p in marker.parent.iterdir() if p.name.endswith(".tmp"))
     assert leftovers == [mine.name]
     lock.release()
@@ -464,12 +464,12 @@ def test_unreadable_creation_time_gets_the_v1_ceiling(marker, other_pid, monkeyp
     from hermes_cli import update_lock
 
     _claim_v2(marker, other_pid)
-    fresh = marker.read_text(encoding="utf-8")
+    fresh = marker.read_text(encoding="utf-8-sig")
     monkeypatch.setattr(update_lock, "process_create_time", lambda pid=None: None)
     assert read_live_update(path=marker) is not None
     _claim_v2(marker, other_pid, started_at=time.time() - UPDATE_MARKER_MAX_AGE_SECONDS - 300)
     monkeypatch.undo()
-    aged = marker.read_text(encoding="utf-8")
+    aged = marker.read_text(encoding="utf-8-sig")
     assert read_live_update(path=marker) is not None, "a matching creation time is live at any age"
     monkeypatch.setattr(update_lock, "process_create_time", lambda pid=None: None)
     assert read_live_update(path=marker) is None and not marker.exists(), (fresh, aged)
@@ -886,9 +886,9 @@ def test_inherited_descriptor_keeps_parent_status_and_exclusion(tmp_path, monkey
                     "pass_fds": (*spawn.get("pass_fds", ()), *checkout_lock_fds(install))}
             result = subprocess.run([sys.executable, "-I", "-S", "-c", child],
                                     env=environment, capture_output=True, text=True,
-                                    timeout=15, **spawn)
+                                    timeout=15, check=False, **spawn)
         assert result.returncode == 0, result.stderr
-        assert (home / ".hermes-update-in-progress").read_text().splitlines()[0] == str(os.getpid())
+        assert (home / ".hermes-update-in-progress").read_text(encoding="utf-8-sig").splitlines()[0] == str(os.getpid())
     assert not (home / ".hermes-update-in-progress").exists()
 
 
@@ -898,7 +898,7 @@ def test_symlinked_claim_refuses_before_status_publication(tmp_path):
 
     install = tmp_path / "checkout"
     install.mkdir()
-    (tmp_path / "other").write_text("not a writer domain")
+    (tmp_path / "other").write_text("not a writer domain", encoding="utf-8")
     domains(install)[0].parent.mkdir(parents=True, exist_ok=True)
     domains(install)[0].symlink_to(tmp_path / "other")
     lock = UpdateLock(path=tmp_path / "status", install_root=install)
@@ -1027,7 +1027,7 @@ def test_unwritable_lock_file_still_locks_the_checkout(tmp_path):
     root = tmp_path / "install"
     root.mkdir()
     lock_file = checkout_lock_path(root)
-    lock_file.write_text("0\n0\n")
+    lock_file.write_text("0\n0\n", encoding="utf-8")
     lock_file.chmod(0o444)
 
     first = UpdateLock(path=tmp_path / "a" / ".hermes-update-in-progress", install_root=root)
@@ -1062,7 +1062,8 @@ def test_native_update_cmd_refuses_a_held_checkout_with_the_concurrent_exit(tmp_
     root.mkdir()
 
     def git(*args):
-        return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+        return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace").stdout.strip()
 
     git("init", "-b", "main")
     git("config", "user.email", "test@example.invalid")

@@ -24,9 +24,8 @@ import sys
 import tempfile
 import threading
 from contextlib import contextmanager, suppress
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Dict, Any, Literal, Optional, List, Tuple, Set
+from typing import Any, Literal, Optional, List, Tuple, Set
 
 import hermes_yaml as yaml
 
@@ -43,16 +42,17 @@ from hermes_constants import (
     _chown_to_hermes_uid, _container_or_chmod_skipped, _resolve_hermes_uid_gid,
     apply_secure_dir_policy, get_managed_system)
 # Re-export from hermes_constants — canonical definition lives there.
-from hermes_constants import get_hermes_home, get_process_hermes_home  # noqa: F401
+from hermes_constants import LAUNCH_ONLY_ENV_KEYS, get_hermes_home, is_launch_only_env_key, get_process_hermes_home
 from utils import atomic_replace, fast_safe_load, file_cache_version, file_signature, mkstemp_beside
 from hermes_cli import config_primitives
-# Facade re-export — one implementation lives in config_primitives; upstream modules
-# (config_value_checks, config_runtime_keys, runtime_provider, ...) import these names
-# from hermes_cli.config.
-from hermes_cli.config_primitives import (  # noqa: F401
-    _ENV_REF_RE, _deep_merge, _env_ref_lookup, _env_ref_var_name, _expand_env_vars,
-    _normalize_root_model_keys, cfg_get)
+# Config readers share these dependency-light primitives.
+# Model normalization is imported from config_model_section below.
+from hermes_cli.config_primitives import (
+    _ENV_REF_RE, _deep_merge, _env_ref_lookup, _env_ref_var_name, _expand_env_vars, cfg_get)
+from hermes_cli.config_set_scalars import _SCALAR_WORDS, _coerce_float, _coerce_int, _quoted_bool
 from hermes_cli.config_issues import ConfigIssue, _issue
+from hermes_cli.config_credential_values import (
+    _check_non_ascii_credential, refuse_redacted_config_credentials, refuse_redacted_env_value)
 from hermes_cli.config_backend import (
     ConfigWriteError, config_cache_version, config_destination, config_exists, config_version,
     get_config_backend, probe_config_readable, read_config_doc, supports_file_tooling,
@@ -138,7 +138,7 @@ _ENV_VAR_NAME_DENYLIST: frozenset[str] = frozenset({
     "HERMES_YOLO_MODE", "HERMES_ACCEPT_HOOKS", "HERMES_REDACT_SECRETS",
     "HERMES_INTERACTIVE", "HERMES_EXEC_ASK", "HERMES_GATEWAY_SESSION",
     "HERMES_CRON_SESSION", "HERMES_SINGLE_QUERY_SESSION",
-    "HERMES_SESSION_KEY", "HERMES_SESSION_PLATFORM"})
+    "HERMES_SESSION_KEY", "HERMES_SESSION_PLATFORM"}) | LAUNCH_ONLY_ENV_KEYS
 
 
 def _env_var_policy_name(key: str, *, is_windows: Optional[bool] = None) -> str:
@@ -201,7 +201,7 @@ _EXTRA_ENV_KEYS = frozenset({
     "SIGNAL_HOME_CHANNEL", "SIGNAL_HOME_CHANNEL_NAME", "SMS_HOME_CHANNEL", "SMS_HOME_CHANNEL_NAME",
     "DINGTALK_CLIENT_ID", "DINGTALK_CLIENT_SECRET", "DINGTALK_HOME_CHANNEL", "DINGTALK_HOME_CHANNEL_NAME",
     "FEISHU_APP_ID", "FEISHU_APP_SECRET", "FEISHU_ENCRYPT_KEY", "FEISHU_VERIFICATION_TOKEN",
-    "FEISHU_HOME_CHANNEL", "FEISHU_HOME_CHANNEL_NAME", "YUANBAO_HOME_CHANNEL", "YUANBAO_HOME_CHANNEL_NAME",
+    "FEISHU_HOME_CHANNEL", "FEISHU_HOME_CHANNEL_NAME",
     "WECOM_BOT_ID", "WECOM_SECRET", "WECOM_CALLBACK_CORP_ID", "WECOM_CALLBACK_CORP_SECRET",
     "WECOM_CALLBACK_AGENT_ID", "WECOM_CALLBACK_TOKEN", "WECOM_CALLBACK_ENCODING_AES_KEY",
     "WECOM_CALLBACK_HOST", "WECOM_CALLBACK_PORT", "WECOM_HOME_CHANNEL", "WECOM_HOME_CHANNEL_NAME",
@@ -483,8 +483,8 @@ def get_env_path() -> Path:
 
 
 def get_project_root() -> Path:
-    """Get the project installation directory."""
-    return Path(__file__).parent.parent.resolve()
+    from hermes_cli._startup_fast import project_root_str
+    return Path(project_root_str())
 
 
 def _secure_dir(path):
@@ -595,6 +595,7 @@ def ensure_hermes_home():
 from hermes_cli.config_defaults import DEFAULT_CONFIG, OPTIONAL_ENV_VARS
 from hermes_cli import config_provider_env as _config_provider_env
 from hermes_cli.config_provider_env import core_declared_env_names
+from hermes_cli.config_model_section import _normalize_root_model_keys  # re-exported: frozen compat name
 from hermes_cli.config_providers import (
     _API_MODE_ALIASES, _CAMEL_ALIASES, _KNOWN_PROVIDER_KEYS, _PROVIDER_NORMALIZE_WARNED,
     _canonical_api_mode, _coerce_ssl_verify, _custom_provider_entry_to_provider_config,
@@ -618,7 +619,8 @@ from hermes_cli.personality import (
 # because callers and tests import these from hermes_cli.config)
 
 from hermes_cli.config_version_stamp import (
-    check_config_version, note_first_stamp, read_config_version_stamp, stamp_missing_config)
+    check_config_version, newer_stamp_message, note_first_stamp, read_config_version_stamp, stamp_missing_config)
+from hermes_cli.config_secret_display import _maskable_secret_text, redact_config_value
 
 
 # ---- Config Migration System ----
@@ -875,7 +877,7 @@ _ENV_CONFIG_KEYS = frozenset({
     'FAL_KEY', 'TELEGRAM_BOT_TOKEN', 'DISCORD_BOT_TOKEN',
     'TERMINAL_SSH_HOST', 'TERMINAL_SSH_USER', 'TERMINAL_SSH_KEY',
     'SUDO_PASSWORD', 'SLACK_BOT_TOKEN', 'SLACK_APP_TOKEN',
-    'GITHUB_TOKEN', 'HONCHO_API_KEY'})
+    'GITHUB_TOKEN'})
 
 
 def _is_env_config_key(key: str) -> bool:
@@ -1069,7 +1071,7 @@ def validate_config_structure(config: Optional[dict[str, Any]] = None) -> list[C
             return [config_load_issue(exc)]
 
     from hermes_cli.config_value_checks import (
-        _validate_quoted_containers, _validate_timezone, _validate_voice, _validate_web_backends)
+        _validate_quoted_containers, _validate_timezone, _validate_voice)
     issues: list[ConfigIssue] = []
     _validate_voice(config, issues)
     _validate_timezone(config, issues)
@@ -1098,7 +1100,6 @@ def validate_config_structure(config: Optional[dict[str, Any]] = None) -> list[C
                    f"Root-level key '{key}' looks misplaced — should it be under 'model:' or inside a 'custom_providers' entry?",
                    f"Move '{key}' under the appropriate section")
 
-    _validate_web_backends(config, issues)
     _validate_quoted_containers(config, issues)
     return issues
 
@@ -1181,7 +1182,7 @@ def _ask_yes_no(prompt: str) -> bool:
     return answer in {"y", "yes"}
 
 
-def migrate_config(interactive: bool = True, quiet: bool = False, *, strict: bool = False) -> Dict[str, Any]:
+def migrate_config(interactive: bool = True, quiet: bool = False, *, strict: bool = False) -> dict[str, Any]:
     """Migrate config to latest version, prompting for new required fields."""
     results = {"env_added": [], "config_added": [], "warnings": []}
 
@@ -1197,7 +1198,7 @@ def migrate_config(interactive: bool = True, quiet: bool = False, *, strict: boo
     except Exception:
         if strict:
             raise
-        pass  # online migration keeps its existing best-effort sanitation
+        # online migration keeps its existing best-effort sanitation
 
     # Auto-migration support floor (v12): an EXPLICIT on-disk ``_config_version`` below the
     # floor is NOT migrated and NOT rewritten — surface a message and leave the file untouched
@@ -1206,26 +1207,33 @@ def migrate_config(interactive: bool = True, quiet: bool = False, *, strict: boo
     # Missing/unparseable files never trip the floor gate.
     # Imported lazily because the steps call back into this module.
     from hermes_cli.config_migrations import (
-        SUPPORT_FLOOR_VERSION, run_migrations, support_floor_message)
+        SUPPORT_FLOOR_VERSION, disable_suspicious_mcp_servers, run_migrations, support_floor_message)
 
     has_explicit_version = stamp is not None
     floor_refused = (
         has_explicit_version and current_ver < SUPPORT_FLOOR_VERSION and current_ver < latest_ver)
-    if floor_refused:
-        msg = support_floor_message()
+    # A newer build's stamp: its steps' trigger keys may mean something this build does not know.
+    newer = has_explicit_version and current_ver > latest_ver
+    failed = None
+    if floor_refused or newer:
+        msg = newer_stamp_message(current_ver) if newer else support_floor_message()
         results["warnings"].append(msg)
         # stderr so it is visible even on quiet startup paths.
         sys.stderr.write(f"⚠ hermes config: {msg}\n")
         if not quiet:
             print(f"  ⚠ {msg}")
     else:
-        run_migrations(current_ver, results, quiet, unversioned=not has_explicit_version, strict=strict)
+        failed = run_migrations(current_ver, results, quiet, unversioned=not has_explicit_version, strict=strict)
+    # Stamp the last step that succeeded. An unversioned file that failed stays unversioned: it
+    # gets only the legacy-key steps, and a number would hand it the whole ladder next time.
+    stamp_to = latest_ver if failed is None else (max(current_ver, failed - 1) if has_explicit_version else None)
 
-    _disable_suspicious_mcp_servers(results, quiet)
+    if not newer:
+        disable_suspicious_mcp_servers(results, quiet)
     _warn_invalid_platform_toolsets(results, quiet)
 
-    if current_ver < latest_ver and not quiet and not floor_refused and not results.get("failed_steps"):
-        print(f"Config version: {current_ver} → {latest_ver}")
+    if stamp_to is not None and current_ver < stamp_to and not quiet and not floor_refused:
+        print(f"Config version: {current_ver} → {stamp_to}")
 
     missing_env = get_missing_env_vars(required_only=True)
     if missing_env and not quiet:
@@ -1248,46 +1256,16 @@ def migrate_config(interactive: bool = True, quiet: bool = False, *, strict: boo
     # read time); this list only feeds the "N new config option(s)" display.
     results["config_added"].extend(field["key"] for field in get_missing_config_fields())
 
-    if current_ver < latest_ver and not floor_refused and not results.get("failed_steps"):
+    if stamp_to is not None and current_ver < stamp_to and not floor_refused:
         config = read_raw_config()
-        config["_config_version"] = latest_ver
+        config["_config_version"] = stamp_to
         _persist_migration(config)
 
     missing_skill_config = get_missing_skill_config_vars()
-    if missing_skill_config and interactive and not quiet:
+    if missing_skill_config and interactive and not quiet and not newer:
         _offer_skill_config_vars(missing_skill_config, results)
 
     return results
-
-
-def _disable_suspicious_mcp_servers(results: dict[str, Any], quiet: bool) -> None:
-    """Post-migration: disable exfiltration-shaped MCP stdio entries (hand-edited or from older
-    installs). The stanza is preserved for auditability but marked disabled."""
-    config = read_raw_config()
-    # Preserve the stanza for auditability but mark it disabled so the next startup will not spawn it.
-    # (#45620)
-    raw_mcp_servers = config.get("mcp_servers")
-    if not isinstance(raw_mcp_servers, dict):
-        return
-    try:
-        from hermes_cli.mcp_security import validate_mcp_server_entry
-    except Exception:
-        return
-    mcp_touched = False
-    for server_name, entry in raw_mcp_servers.items():
-        issues = validate_mcp_server_entry(server_name, entry) if isinstance(entry, dict) else None
-        if not issues:
-            continue
-        entry["enabled"] = False
-        mcp_touched = True
-        results["warnings"].append(f"Disabled suspicious MCP server '{server_name}'")
-        if not quiet:
-            for issue in issues:
-                print(f"  ⚠ {issue}")
-            print(f"  ⚠ Disabled MCP server '{server_name}' pending review")
-    if mcp_touched:
-        config["mcp_servers"] = raw_mcp_servers
-        _persist_migration(config)
 
 
 def _warn_invalid_platform_toolsets(results: dict[str, Any], quiet: bool) -> None:
@@ -1528,8 +1506,6 @@ def split_model_config_default(raw_default: Any) -> tuple[str, str]:
 
 
 
-
-
 def _normalize_max_turns_config(config: dict[str, Any]) -> dict[str, Any]:
     """Move legacy root-level ``max_turns`` under ``agent``; the schema default is injected only
     when the user set max_turns somewhere (so save_config can otherwise omit it)."""
@@ -1545,7 +1521,7 @@ def _normalize_max_turns_config(config: dict[str, Any]) -> dict[str, Any]:
 
 def _canonicalize_config(config: dict[str, Any]) -> dict[str, Any]:
     """The load/save normalization pipeline: max_turns relocation, then model-section canon."""
-    return config_primitives._normalize_root_model_keys(_normalize_max_turns_config(config))
+    return _normalize_root_model_keys(_normalize_max_turns_config(config))
 
 
 # Sentinel for an unlimited turn budget. ``sys.maxsize`` survives the str->int round-trip through
@@ -1609,7 +1585,7 @@ def _worker_config_snapshot() -> Optional[dict[str, Any]]:
     try:
         from agent.safe_worker_policy import worker_config_snapshot
     except ModuleNotFoundError as exc:
-        if exc.name != "agent":
+        if exc.name != "agent" and not "agent".startswith(f"{exc.name}."):
             raise
         return None
     return worker_config_snapshot()
@@ -1759,10 +1735,11 @@ def _write_config_state(
 ) -> None:
     """Shared comment-preserving config writer; omission policy is selected by the public wrapper."""
     _refuse_failed_read(config_path, data)
+    from hermes_cli.config_backend import keeping_read_base
+    refuse_redacted_config_credentials(data, lambda: keeping_read_base(lambda: read_user_config_raw(config_path)))
     if not allow_omissions:
         # A guard read, not the caller's read: *data* came from the caller's own earlier read, so a
         # Remote Config save must still be diffed against THAT read, not a poll that landed since.
-        from hermes_cli.config_backend import keeping_read_base
         existing = keeping_read_base(lambda: require_readable_config_before_write(config_path))
         omitted = _omitted_config_paths(existing, data)
         if omitted:
@@ -1849,7 +1826,7 @@ TERMINAL_CONFIG_ENV_MAP = {
             "docker_volumes", "docker_env", "docker_mount_cwd_to_workspace", "docker_network",
             "docker_extra_args", "docker_shm_size", "docker_run_as_host_user", "docker_snap_compat",
             "docker_persist_across_processes", "docker_shared_container_key",
-            "docker_orphan_reaper", "sandbox_dir", "persistent_shell")}}
+            "docker_orphan_reaper", "sandbox_dir", "persistent_shell", "home_mode")}}
 
 
 def _terminal_env_value(value: Any) -> str:
@@ -1975,7 +1952,7 @@ def _last_known_good_fallback(config_path: Path, path_key: str, cache_sig, exc: 
             merged_good = config_primitives._deep_merge(copy.deepcopy(DEFAULT_CONFIG), raw_good)
             apply_user_moa_presets(merged_good, raw_good)
             normalized = _canonicalize_config(merged_good)
-            expanded_good: Dict[str, Any] = config_primitives._expand_env_vars(normalized)  # type: ignore[assignment]
+            expanded_good: dict[str, Any] = config_primitives._expand_env_vars(normalized)  # type: ignore[assignment]
             lkg, _ = _merge_managed_overlay(expanded_good)
             fallback = "last-known-good-backup"
     _warn_config_parse_failure(
@@ -2004,7 +1981,7 @@ def _merge_managed_overlay(expanded: dict[str, Any]) -> tuple[dict[str, Any], An
         return expanded, managed_config
     # Same canonicalization as the user config BEFORE merging (parity with
     # managed_scope.apply_managed_overlay) so the merged result never exposes a nested dict.
-    managed_normalized = config_primitives._normalize_root_model_keys(managed_config)
+    managed_normalized = _normalize_root_model_keys(managed_config)
     if isinstance(managed_normalized.get("model"), str):
         managed_normalized = dict(managed_normalized)
         managed_normalized["model"] = {"default": managed_normalized["model"]}
@@ -2392,27 +2369,6 @@ def _write_env_lines(env_path: Path, lines: list, *, preserve_mode: bool) -> Non
         _secure_file(env_path)
 
 
-def _check_non_ascii_credential(key: str, value: str) -> str:
-    """Strip non-ASCII characters from a credential (HTTP header values must be ASCII) and warn.
-    Lookalike glyphs typically come from copy-pasting out of a PDF or rich-text editor."""
-    if value.isascii():
-        return value
-
-    bad_chars = [f"  position {i}: {ch!r} (U+{ord(ch):04X})" for i, ch in enumerate(value) if ord(ch) > 127]
-    sanitized = value.encode("ascii", errors="ignore").decode("ascii")
-
-    print(
-        f"\n  Warning: {key} contains non-ASCII characters that will break API requests.\n"
-        f"  This usually happens when copy-pasting from a PDF, rich-text editor,\n"
-        f"  or web page that substitutes lookalike Unicode glyphs for ASCII letters.\n\n"
-        + "\n".join(f"  {line}" for line in bad_chars[:5])
-        + ("\n  ... and more" if len(bad_chars) > 5 else "")
-        + "\n\n  The non-ASCII characters have been stripped automatically.\n"
-        "  If authentication fails, re-copy the key from the provider's dashboard.\n",
-        file=sys.stderr)
-    return sanitized
-
-
 def _quote_env_value(value: str) -> str:
     """Quote .env values containing characters with special dotenv meaning. Any whitespace
     (including internal runs) is quoted so ``set -a; . file`` word-splitting keeps paths intact."""
@@ -2466,7 +2422,7 @@ def _publish_env_value(key: str, value: Optional[str]) -> None:
     # dashboard launch scope), so a same-request read after the write must see it there too; a
     # routed profile's value never reaches the shared process env.
     targets = [scope] if isinstance(scope, dict) else []
-    if not routed and (scope is None or isinstance(scope, dict)):
+    if not routed and not is_launch_only_env_key(key) and (scope is None or isinstance(scope, dict)):
         targets.append(os.environ)
     for target in targets:
         if value is None:
@@ -2518,6 +2474,7 @@ def save_env_value(key: str, value: str):
         return
     validate_env_var_name_for_write(key)
     value = value.replace("\n", "").replace("\r", "")
+    refuse_redacted_env_value(key, value)
     value = _check_non_ascii_credential(key, value)
     ensure_hermes_home()
     env_path = get_env_path()
@@ -2612,7 +2569,7 @@ def reload_env() -> int:
     env_vars = load_env()
     count = 0
     for key, value in env_vars.items():
-        if os.environ.get(key) != value:
+        if not is_launch_only_env_key(key) and os.environ.get(key) != value:  # launch-only: never from .env (#135200)
             os.environ[key] = value
             count += 1
     known = set() if dotenv_unreadable(get_env_path()) else set(OPTIONAL_ENV_VARS) | _EXTRA_ENV_KEYS
@@ -2698,25 +2655,6 @@ def _is_secret_config_key(key: str) -> bool:
     return leaf in _SECRET_CONFIG_KEYS or leaf.endswith(_SECRET_CONFIG_KEY_SUFFIXES)
 
 
-def redact_config_value(value: Any, _depth: int = 0) -> Any:
-    """Copy of ``value`` with credential-shaped keys masked. ``print`` bypasses the logging
-    redactor and opaque tokens miss the vendor-prefix regexes, so structural masking is required."""
-    from agent.redact import mask_secret
-
-    if _depth > 20:  # bound recursion for pathological/cyclic configs
-        return value
-    if isinstance(value, dict):
-        return {
-            k: mask_secret(v)
-            if isinstance(k, str) and _is_secret_config_key(k) and isinstance(v, str) and v
-            and not _ENV_PLACEHOLDER_RE.match(v)
-            else redact_config_value(v, _depth + 1)
-            for k, v in value.items()}
-    if isinstance(value, list):
-        return [redact_config_value(v, _depth + 1) for v in value]
-    return value
-
-
 def edit_config():
     """Open config file in user's editor."""
     if is_managed():
@@ -2765,7 +2703,7 @@ _OPEN_DICT_TOP_LEVEL_KEYS = frozenset({
 _SCHEMA_DEFINED_DICT_KEYS = frozenset({
     # Platform configs — PlatformConfig dataclass + dynamic extras
     "discord", "telegram", "slack", "whatsapp", "signal", "mattermost",
-    "matrix", "feishu", "wecom", "weixin", "bluebubbles", "qqbot", "yuanbao",
+    "matrix", "feishu", "wecom", "weixin", "bluebubbles", "qqbot",
     "email", "sms", "dingtalk",
     # MCP server template / dynamic auth dicts
     "sessions", "checkpoints",
@@ -2909,34 +2847,6 @@ def _looks_structured_value(value: str) -> bool:
     return False
 
 
-def _coerce_int(value: str):
-    """int(value) for a clean integer literal (signs/whitespace/underscores OK), else None."""
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _coerce_float(value: str):
-    """``float(value)`` only when the conversion preserves its decimal value; NaN/inf rejected.
-    Decimal-looking identifiers more precise than a binary float must stay strings."""
-    try:
-        f = float(value)
-        if f != f or f in (float("inf"), float("-inf")) or Decimal(value) != Decimal(str(f)):
-            return None
-    except (TypeError, ValueError, InvalidOperation):
-        return None
-    return f
-
-
-_SCALAR_WORDS = {
-    'true': True, 'yes': True, 'on': True,
-    'false': False, 'no': False, 'off': False,
-    # YAML null. Many DEFAULT_CONFIG leaves are "null/absent = off"; without this,
-    # ``config set X null`` stored the truthy string "null" and the feature could never be cleared.
-    'null': None, 'none': None, '~': None}
-
-
 def _coerce_config_set_value(key: str, value: str) -> Any:
     """Auto-coerce a ``hermes config set`` string to bool/None/int/float/list/dict.
     String-typed settings (per ``DEFAULT_CONFIG``) are preserved verbatim so enum members such as
@@ -2952,6 +2862,9 @@ def _coerce_config_set_value(key: str, value: str) -> Any:
     lower = stripped.lower()
     if lower in _SCALAR_WORDS:
         return _SCALAR_WORDS[lower]
+    quoted = _quoted_bool(stripped) if isinstance(_default_value_for_key(key), bool) else None
+    if quoted is not None:
+        return quoted
     for coerce in (_coerce_int, _coerce_float):
         coerced = coerce(stripped)
         if coerced is not None:
@@ -3133,6 +3046,17 @@ def _print_unknown_key_notice(key: str, suggestion: Optional[str]) -> None:
         print(color("  (Use --force to skip this notice.)", Colors.DIM))
 
 
+def _dropped_shadow_notes(user_config: dict, key: str, legacy_key, drop_legacy_disabled) -> list[str]:
+    """Drop what would shadow the key ``config set`` just wrote, one note per drop: a legacy
+    gateway-platforms duplicate, and a legacy MCP ``disabled`` that would keep the server off."""
+    notes = []
+    if legacy_key and _unset_nested(user_config, legacy_key):
+        notes.append(f"  (removed the shadowed {legacy_key} duplicate)")
+    if drop_legacy_disabled(_locate_nested(user_config, _split_key_path(key))):
+        notes.append("  (removed the legacy `disabled` key, which would keep the server off)")
+    return notes
+
+
 def set_config_value(key: str, value: str, force: bool = False):
     """Set a configuration value at a dotted ``key``; ``value`` is auto-coerced to bool/int/float.
     ``force`` writes a known key given under the wrong prefix (``gateway.discord.foo`` where
@@ -3208,39 +3132,27 @@ def set_config_value(key: str, value: str, force: bool = False):
     from hermes_cli.config_section_guard import _guard_section_overwrite
     key = _guard_section_overwrite(key, value, user_config, force)
     value = _refuse_container_type_mismatch(key, value, user_config, force)
-    _old_provider = _model_val.get("provider") if isinstance(_model_val, dict) else None
+    from hermes_cli.config_secret_refs import config_set_secret_value, masked_display_value
+    value = config_set_secret_value(key, value, user_config)
+    # A provider switch re-points its block at a new route; the old provider's base_url/api_mode
+    # must not survive it (#113719, #40862 for ``model``; #141832 for ``auxiliary.<task>``, where
+    # base_url even overrides the provider). Before _set_nested, so the outgoing provider is
+    # still readable.
+    from hermes_cli.config_route_guard import stale_route_notice
+    _route_notice = stale_route_notice(user_config, key, value)
     try:
         _set_nested(user_config, key, value)
     except ValueError as e:
         _exit_invalid(f"✗ {e}")
-    if legacy_key and _unset_nested(user_config, legacy_key):
-        print(f"  (removed the shadowed {legacy_key} duplicate)")
-    # A provider switch re-points ``model:`` at a new route; ``base_url``/``api_mode`` are route
-    # state of the OLD provider, and the runtime honours them for whatever provider the block now
-    # names — the new provider's key would be posted to the old endpoint (#113719, #40862). Sync
-    # them the way a persisted ``/model`` switch does: the previous route goes unless it is the
-    # new provider's own endpoint.
-    _route_notice = ""
-    _old_provider = str(_old_provider or "").strip() or "the previous provider"
-    if key == "model.provider" and _old_provider.lower() != str(value).strip().lower():
-        from hermes_cli.route_identity import drop_stale_model_route
-        _popped, _unverified = drop_stale_model_route(user_config.get("model"), value, user_config)
-        if _popped:
-            _route_notice = (
-                "  Cleared " + ", ".join(f"model.{k} ({v})" for k, v in _popped.items())
-                + f" — that route belonged to {_old_provider}, not {value}. {value}'s endpoint resolves "
-                "automatically; set model.base_url again if you meant a custom endpoint.")
-        elif _unverified:
-            _route_notice = color(
-                f"⚠ model.base_url ({user_config['model'].get('base_url')}) was set under {_old_provider} and "
-                f"still applies to {value} — requests go there. If it is not {value}'s endpoint: "
-                "`hermes config unset model.base_url` (and model.api_mode).", Colors.YELLOW)
+    from tools.mcp_tool_common import drop_legacy_disabled_for_key
+    for _note in _dropped_shadow_notes(user_config, key, legacy_key, drop_legacy_disabled_for_key):
+        print(_note)
     # api_base -> base_url alias at set-time too (mirrors _normalize_root_model_keys).
     if key.strip().lower() in ("model.api_base", "api_base"):
         # Normalize the api_base → base_url alias at set-time too (issue #8919), so a fresh `hermes config
         # set model.api_base ...` lands on the canonical key the runtime resolver actually reads, instead of
         # being silently ignored.
-        user_config = config_primitives._normalize_root_model_keys(user_config)
+        user_config = _normalize_root_model_keys(user_config)
         key = "model.base_url"
         print("  (note: 'api_base' is an alias — saved as model.base_url)")
     from hermes_cli.config_backend import pinning_keys
@@ -3257,13 +3169,7 @@ def set_config_value(key: str, value: str, force: bool = False):
         from agent.i18n import reset_language_cache
         reset_language_cache()
 
-    # Mask the echoed value when the (possibly nested) key is credential-shaped, e.g.
-    # ``model.api_key`` (lowercase, so it misses the .env routing above).
-    _display_value = value
-    if _is_secret_config_key(key) and isinstance(value, str) and value:
-        from agent.redact import mask_secret
-        _display_value = mask_secret(value)
-    print(f"✓ Set {key} = {_display_value} in {config_destination(config_path)}")
+    print(f"✓ Set {key} = {masked_display_value(key, value)} in {config_destination(config_path)}")
     if _route_notice:
         print(_route_notice)
 
@@ -3300,9 +3206,9 @@ def get_config_value(key: str, *, as_json: bool = False, raw: bool = False):
 
     from agent.redact import _redact_enabled, mask_secret
     if not raw and _redact_enabled():
-        if isinstance(value, str):
-            if _is_secret_config_key(key) and not _ENV_PLACEHOLDER_RE.match(value):
-                value = mask_secret(value)
+        if text := _maskable_secret_text(value):
+            if _is_secret_config_key(key) and not _ENV_PLACEHOLDER_RE.match(text):
+                value = mask_secret(text)
         else:
             value = redact_config_value(value)
 
@@ -3480,13 +3386,16 @@ def _cmd_config_migrate(args):
     print()
     results = migrate_config(interactive=True, quiet=False)
     print()
-    if results["env_added"] or results["config_added"]:
+    stopped = results.get("failed_step") is not None
+    if (results["env_added"] or results["config_added"]) and not stopped:
         print(color("✓ Configuration updated!", Colors.GREEN))
     if results["warnings"]:
         print()
         for warning in results["warnings"]:
             print(color(f"  ⚠️  {warning}", Colors.YELLOW))
     print()
+    if stopped:
+        sys.exit(1)
 
 
 def _cmd_config_check(args):

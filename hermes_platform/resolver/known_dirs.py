@@ -1,8 +1,8 @@
 """Directories where tools install outside PATH, grouped by the ecosystem that owns them.
 
-Every table in Hermes lives here. A directory literal outside this module fails the ratchet in
-`tests/test_managed_runtime_resolution.py`. Each table is empty on an OS where the ecosystem
-does not install there, so callers compose tables without OS branches.
+Tool-directory tables live here. Native code-health rule HX018 checks new discovery tables
+outside the canonical resolver. Each table is empty on an OS where the ecosystem does not
+install there, so callers compose tables without OS branches.
 """
 
 from __future__ import annotations

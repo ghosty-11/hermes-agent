@@ -10,7 +10,9 @@ from hermes_cli.update_local import prepare_local_source, apply_local_source, re
 
 def git(root, *args, check=True):
     proc = subprocess.run(["git", "-C", str(root), *args], text=True, capture_output=True,
-                          env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"})
+                          encoding="utf-8", errors="replace",
+                          env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"},
+                          check=False)
     if check:
         assert proc.returncode == 0, proc.stderr
     return proc.stdout.strip() if check else proc
@@ -23,12 +25,12 @@ def repositories(tmp_path):
     git(installed, "init", "-b", "main")
     git(installed, "config", "user.name", "Fixture")
     git(installed, "config", "user.email", "fixture@example.invalid")
-    (installed / "version.txt").write_text("before")
+    (installed / "version.txt").write_text("before", encoding="utf-8")
     git(installed, "add", ".")
     git(installed, "commit", "-m", "base")
     source = tmp_path / "reviewed"
     git(installed, "worktree", "add", "-b", "reviewed", str(source))
-    (source / "version.txt").write_text("after")
+    (source / "version.txt").write_text("after", encoding="utf-8")
     git(source, "add", ".")
     git(source, "commit", "-m", "reviewed target")
     target = git(source, "rev-parse", "HEAD")
@@ -44,7 +46,7 @@ def test_linked_worktree_exact_commit_without_tracking_ref_change(repositories):
     assert git(installed, "rev-parse", "HEAD") == before
     apply_local_source(installed, source, target)
     assert git(installed, "rev-parse", "HEAD") == target
-    assert (installed / "version.txt").read_text() == "after"
+    assert (installed / "version.txt").read_text(encoding="utf-8-sig") == "after"
     assert git(installed, "for-each-ref", "--format=%(refname)", "refs/remotes") == ""
 
 
@@ -53,9 +55,9 @@ def test_refuses_invalid_inputs_before_checkout(repositories, damage):
     installed, source, target = repositories
     before = git(installed, "rev-parse", "HEAD")
     if damage == "dirty_source":
-        (source / "untracked").write_text("not reviewed")
+        (source / "untracked").write_text("not reviewed", encoding="utf-8")
     elif damage == "dirty_install":
-        (installed / "version.txt").write_text("local edits")
+        (installed / "version.txt").write_text("local edits", encoding="utf-8")
     else:
         target = "a" * 40
     with pytest.raises((RuntimeError, ValueError)):
@@ -91,6 +93,9 @@ def test_local_admission_keeps_a_ledgerless_legacy_venv_selection(tmp_path, monk
     source.mkdir()
     site = installed / "venv" / "lib" / "python3.11" / "site-packages"
     (site / "fal_client").mkdir(parents=True)
+    metadata = site / "hermes_agent-0.0.0.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text("Name: hermes-agent\nVersion: 0.0.0\n", encoding="utf-8")
     monkeypatch.setattr(main_install_repair, "configured_update_extras",
                         lambda *_a, **_k: ["mcp"])
     record = json.dumps({"schema": 1, "packages": {"venv": {"extras": ["telegram"]}}})
@@ -98,7 +103,7 @@ def test_local_admission_keeps_a_ledgerless_legacy_venv_selection(tmp_path, monk
              "store": store_root(installed) / "facts.json"}.get(ledger)
     if facts is not None:
         facts.parent.mkdir(parents=True, exist_ok=True)
-        facts.write_text(record)
+        facts.write_text(record, encoding="utf-8")
 
     extras, _ = local_update_preflight.admitted_extras(source, installed, ["pdf"])
 
@@ -115,10 +120,10 @@ def test_local_git_never_starts_repository_maintenance(repositories, tmp_path):
     writer, holds inherited descriptors and keeps writing the repository."""
     from hermes_cli.update_local import local_git
 
-    installed, source, target = repositories
+    _installed, source, target = repositories
     receiver = tmp_path / "receiver"
     git(tmp_path, "init", "-q", str(receiver))
-    (receiver / "seed.txt").write_text("seed")
+    (receiver / "seed.txt").write_text("seed", encoding="utf-8")
     git(receiver, "add", ".")
     git(receiver, "-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-qm", "seed")
     git(receiver, "repack", "-adq")
@@ -156,16 +161,16 @@ def test_workspace_link_closure_leaves_product_subtrees_to_their_image(tmp_path,
         path.mkdir()
     git(install, "init", "-q")
     (install / "ui-tui").mkdir()
-    (install / "ui-tui" / "package.json").write_text("{}")
+    (install / "ui-tui" / "package.json").write_text("{}", encoding="utf-8")
     git(install, "add", ".")
     git(install, "-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-qm", "ws")
     (install / "node_modules" / "@hermes").mkdir(parents=True)
     (install / "node_modules" / "@hermes" / "ui-tui").symlink_to("../../ui-tui")
     (install / "ui-tui" / "node_modules" / "undici").mkdir(parents=True)
-    (install / "ui-tui" / "node_modules" / "undici" / "README.md").write_text("dep")
+    (install / "ui-tui" / "node_modules" / "undici" / "README.md").write_text("dep", encoding="utf-8")
     if untracked == "source":
         (install / "ui-tui" / "src").mkdir()
-        (install / "ui-tui" / "src" / "scratch.ts").write_text("untracked")
+        (install / "ui-tui" / "src" / "scratch.ts").write_text("untracked", encoding="utf-8")
     products = tuple(install / name for name in PRODUCTS)
     if untracked == "product":
         dependency_closure([], products, install, [home], tmp_path / "store",
@@ -187,7 +192,7 @@ def test_dependency_closure_skips_bytecode_the_image_excludes(tmp_path):
     git(install, "init", "-q")
     site = state / "pm-runtime" / "generations" / "g1" / "lib" / "site-packages"
     (site / "__pycache__").mkdir(parents=True)
-    (site / "mod.py").write_text("VALUE = 1\n")
+    (site / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
     (site / "__pycache__" / "mod.cpython-314.pyc").write_bytes(b"\x00" * 16)
     (install / "node_modules").mkdir()
     (install / "node_modules" / "runtime").symlink_to(site)

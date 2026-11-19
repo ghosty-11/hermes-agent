@@ -29,11 +29,20 @@ encoding='utf-8' (never emit a BOM ourselves).
 
 Suppress an intentional use (e.g. tests or platform-gated code) with:
     os.kill(pid, 0)  # windows-footgun: ok — only called on POSIX
+
+Platform scope: POSIX-only rules (os.setsid/killpg/fork/getuid, POSIX signals,
+signal-handler setup, module-level POSIX-only imports) are also excused on
+lines an AST pass proves never execute on Windows — collected test bodies a
+literal platforms() gate keeps off Windows, branches of a statically-known
+os.name/sys.platform conditional, and the remainder of a function behind an
+entry ``if os.name != 'posix': raise``-style guard. Encoding, path and shebang
+policy applies on every host and is never excused by platform scope.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import re
 import subprocess
@@ -43,6 +52,9 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.append(str(REPO_ROOT))
+from hermes_agent.compat.paths import current_path, original_path
+from scripts.ci.list_os_marked_tests import specs_exclude_windows
 
 SUPPRESS_MARKER = re.compile(r"#\s*windows-footgun\s*:\s*ok\b", re.IGNORECASE)
 
@@ -138,6 +150,13 @@ class Footgun:
     # the regex can't fully distinguish (e.g. open() where mode may contain
     # "b" for binary, or the line may have `encoding=` elsewhere).
     post_filter: Callable[..., Any] | None = None
+    # POSIX-only rules opt in to the platform-scope pass: matches on lines an
+    # AST proves Windows-unreachable (collected test bodies a platforms()
+    # gate keeps off Windows, known os.name/sys.platform conditional branches,
+    # the body after an entry conditional-raise guard) are excused. Codec,
+    # path and shebang rules never set this — their policy applies on every
+    # host, whatever the surrounding control flow.
+    platform_scoped: bool = False
 
 
 FOOTGUNS: list[Footgun] = [
@@ -166,20 +185,10 @@ FOOTGUNS: list[Footgun] = [
             "reads: open(path, 'r', encoding='utf-8-sig')  writes: "
             "open(path, 'w', encoding='utf-8')"
         ),
-        # Filter: only flag if mode is missing-or-text AND the line doesn't
-        # already pass encoding=. Skip binary mode (contains "b").
-        post_filter=lambda m, line: (
-            "b" not in (m.group("mode") or "")
-            and "encoding=" not in line
-            and "encoding =" not in line
-            # Skip `def open(` and `async def open(` (method definitions)
-            and not line.lstrip().startswith("def ")
-            and not line.lstrip().startswith("async def ")
-            # Skip open(path, **kwargs) patterns — encoding may be in the dict.
-            # Too expensive to trace; require the author to set encoding in
-            # the dict and trust them (or they can add a # windows-footgun: ok).
-            and "**" not in line
-        ),
+        # Filter: only flag when the call itself runs in text mode and passes
+        # no encoding= OF ITS OWN — a nested call's encoding= (open(p.read_text(
+        # encoding='utf-8-sig'), 'w')) no longer hides the outer violation.
+        post_filter=lambda m, line: _open_call_needs_encoding(m, line),
     ),
     Footgun(
         name="os.fdopen() without encoding= on text mode",
@@ -201,12 +210,11 @@ FOOTGUNS: list[Footgun] = [
             "reads: os.fdopen(fd, 'r', encoding='utf-8-sig')  writes: "
             "os.fdopen(fd, 'w', encoding='utf-8')  binary: mode 'rb'/'wb'"
         ),
-        post_filter=lambda m, line: (
-            "b" not in (m.group("mode") or "")
-            and "encoding=" not in line
-            and "encoding =" not in line
-            and "**" not in line
-        ),
+        # Filter: text mode and missing encoding= are decided from the call's
+        # own balanced arguments — a nested first argument can neither donate
+        # a phantom mode nor hide a real binary one, and a mode= keyword
+        # counts wherever it sits.
+        post_filter=lambda m, line: _fdopen_call_needs_encoding(m, line),
     ),
     Footgun(
         name="os.kill(pid, 0)",
@@ -222,6 +230,7 @@ FOOTGUNS: list[Footgun] = [
             "Or gateway.status._pid_exists(pid) for the hermes wrapper "
             "with a stdlib fallback."
         ),
+        platform_scoped=True,
     ),
     Footgun(
         name="bare os.setsid",
@@ -237,6 +246,7 @@ FOOTGUNS: list[Footgun] = [
             "else:\n"
             "    kwargs['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP"
         ),
+        platform_scoped=True,
     ),
     Footgun(
         name="bare os.killpg",
@@ -248,6 +258,7 @@ FOOTGUNS: list[Footgun] = [
             "  for c in p.children(recursive=True): c.kill()\n"
             "  p.kill()"
         ),
+        platform_scoped=True,
     ),
     Footgun(
         name="bare os.getuid / os.geteuid / os.getgid",
@@ -260,6 +271,7 @@ FOOTGUNS: list[Footgun] = [
             "Use getpass.getuser() for the username, or gate with "
             "hasattr(os, 'getuid')."
         ),
+        platform_scoped=True,
     ),
     Footgun(
         name="bare os.fork",
@@ -269,6 +281,7 @@ FOOTGUNS: list[Footgun] = [
             "Use subprocess.Popen for daemonization, or guard with "
             "hasattr(os, 'fork') and a Windows fallback path."
         ),
+        platform_scoped=True,
     ),
     Footgun(
         name="bare signal.SIGKILL",
@@ -278,6 +291,7 @@ FOOTGUNS: list[Footgun] = [
             "AttributeError at import time."
         ),
         fix="Use getattr(signal, 'SIGKILL', signal.SIGTERM).",
+        platform_scoped=True,
     ),
     Footgun(
         name="bare signal.SIGHUP / SIGUSR1 / SIGUSR2 / SIGALRM / SIGCHLD / SIGPIPE / SIGQUIT",
@@ -292,6 +306,7 @@ FOOTGUNS: list[Footgun] = [
             "Use getattr(signal, 'SIGXXX', None) and check for None "
             "before using, or gate the whole block behind a platform check."
         ),
+        platform_scoped=True,
     ),
     Footgun(
         name="subprocess shebang script invocation",
@@ -356,6 +371,7 @@ FOOTGUNS: list[Footgun] = [
             "except NotImplementedError:\n"
             "    pass  # Windows asyncio doesn't support signal handlers"
         ),
+        platform_scoped=True,
     ),
     Footgun(
         name="subprocess text=True without explicit encoding=",
@@ -408,11 +424,11 @@ FOOTGUNS: list[Footgun] = [
     ),
     Footgun(
         name="bare Path.read_text()/write_text() without encoding=",
-        # Match ``.read_text(`` / ``.write_text(`` when the same line does
-        # not pass ``encoding=``. Multi-line calls where encoding= sits on
-        # a later line are handled by the post_filter's lookahead-free
-        # heuristic accepting a small false-negative rate — the AST guard
-        # test in tests/gateway/test_gateway_utf8_encoding.py catches the
+        # Match ``.read_text(`` / ``.write_text(``; the post_filter then asks
+        # the call's own balanced arguments for an ``encoding=``. Calls that
+        # continue onto a later line fall back to a line-level heuristic that
+        # accepts a small false-negative rate — the AST guard test in
+        # tests/gateway/test_gateway_utf8_encoding.py catches the
         # gateway/adapters exactly, and this rule catches the common
         # single-line form everywhere else.
         pattern=re.compile(r"\.(read_text|write_text)\s*\("),
@@ -424,19 +440,11 @@ FOOTGUNS: list[Footgun] = [
             "See issue #37423 and the #71014 / read_text campaign."
         ),
         fix='path.read_text(encoding="utf-8-sig") / path.write_text(data, encoding="utf-8")',
-        post_filter=lambda m, line: (
-            "encoding=" not in line
-            and "encoding =" not in line
-            and not _looks_like_string_literal(line, m)
-            # Skip calls that continue onto the next line — if the call's
-            # own closing paren isn't on this line, encoding= may follow
-            # on a later line. Balance parens from the call opener instead
-            # of requiring the line to END with ``)`` so chained forms like
-            # ``read_text()[:4000]`` / ``read_text().splitlines()`` are
-            # still caught. AST-level enforcement for multi-line calls
-            # lives in the gateway guard test.
-            and _call_closes_on_line(line, m.end())
-        ),
+        # Ownership: encoding= is read from the call's own balanced arguments
+        # — a nested call's encoding= (write_text(p.read_text(encoding=...)))
+        # no longer hides the outer call's missing one. The legacy line-level
+        # fallback covers calls that continue onto the next line.
+        post_filter=lambda m, line: _text_call_needs_encoding(m, line),
     ),
     Footgun(
         name="read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')",
@@ -467,7 +475,8 @@ FOOTGUNS: list[Footgun] = [
         # Literal /proc/ and /sys/ paths are kernel pseudo-files: Linux
         # generates them, no Windows tool can BOM them, and they do not
         # exist on Windows at all, so plain utf-8 is the honest encoding.
-        post_filter=lambda m, line: _is_read_shaped(line) and not _KERNEL_PSEUDO_FILE.search(line),
+        post_filter=lambda m, line: _match_is_read_shaped(m, line)
+        and not _KERNEL_PSEUDO_FILE.search(line),
     ),
     Footgun(
         name="write with encoding='utf-8-sig' (emits a BOM)",
@@ -487,7 +496,7 @@ FOOTGUNS: list[Footgun] = [
             "path.write_text(data, encoding='utf-8') / "
             "open(path, 'w', encoding='utf-8')"
         ),
-        post_filter=lambda m, line: _is_write_shaped(line),
+        post_filter=lambda m, line: _match_is_write_shaped(m, line),
     ),
     Footgun(
         name="module-level import of a POSIX-only stdlib module",
@@ -509,6 +518,7 @@ FOOTGUNS: list[Footgun] = [
             "except ImportError:\n"
             "    fcntl = None  # and take the Windows path when None"
         ),
+        platform_scoped=True,
     ),
 ]
 
@@ -525,7 +535,7 @@ def should_scan_file(path: Path) -> bool:
             return False
     # Skip self and docs that intentionally mention the patterns
     rel = path.relative_to(REPO_ROOT).as_posix()
-    if rel in EXCLUDED_FILES:
+    if original_path(rel) in EXCLUDED_FILES:
         return False
     # Only scan text files (rough heuristic — .py, .md, .sh, .ps1, .yaml, etc.)
     if path.suffix in {".py", ".pyw", ".pyi"}:
@@ -669,6 +679,268 @@ def _looks_like_string_literal(line: str, match: re.Match) -> bool:
         i += 1
     return in_s or in_d
 
+# --- Multiline context for the text=True rule ----------------------------------
+#
+# ``text=True`` can open a call whose explicit ``encoding=`` only appears on
+# a continuation line:
+#     subprocess.run([...], text=True,
+#                    encoding='utf-8', errors='replace')
+# The same-line post_filter cannot see that, so scan_file additionally asks
+# a per-file AST map: the ast.Call that OWNS the matched ``text`` keyword and
+# also passes an explicit ``encoding`` keyword anywhere proves the match was
+# already encoded. Binding is by the keyword's own (line, utf-8 byte column)
+# span — never by a nested or neighboring call's encoding — and an
+# unparseable or otherwise unsupported AST keeps the conservative line
+# diagnostics instead of granting silence.
+
+_TEXT_TRUE_RULE_NAME = "subprocess text=True without explicit encoding="
+
+
+def _text_true_encoding_map(text: str) -> dict[tuple[int, int, int, int], bool] | None:
+    """(lineno, col_offset, end_lineno, end_col_offset) of every ``text=True``
+    keyword -> whether its owning ast.Call also passes an explicit
+    ``encoding`` keyword. None when *text* has no usable AST."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    spans: dict[tuple[int, int, int, int], bool] = {}
+    try:
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            encoded = any(kw.arg == "encoding" for kw in node.keywords)
+            for kw in node.keywords:
+                if kw.arg == "text" and getattr(kw.value, "value", None) is True:
+                    spans[(kw.lineno, kw.col_offset, kw.end_lineno, kw.end_col_offset)] = encoded
+    except (AttributeError, TypeError):
+        return None  # position attrs missing — unsupported AST, stay conservative
+    return spans
+
+
+def _match_call_proves_encoding(
+    spans: dict[tuple[int, int, int, int], bool] | None,
+    line_no: int,
+    line: str,
+    match: re.Match,
+    code_offset: int | None,
+) -> bool:
+    """True when *spans* prove the call owning THIS ``text=True`` match passes
+    an explicit encoding= keyword (possibly on another line of the call).
+
+    The regex match lives in the scanned code slice; *code_offset* is that
+    slice's offset within the raw line — None when the slice was rearranged
+    (a single-line docstring folded out of it), which makes the column
+    unbindable and the finding stands. ast columns are UTF-8 BYTE offsets,
+    so the match column is converted before comparing."""
+    if spans is None or code_offset is None:
+        return False
+    match_col = code_offset + match.start()
+    if match_col >= len(line):
+        return False
+    byte_col = len(line[:match_col].encode("utf-8"))
+    for (lo, col0, hi, col1), encoded in spans.items():
+        if lo != line_no or byte_col < col0:
+            continue
+        if hi == lo and byte_col >= col1:
+            continue
+        return encoded
+    return False
+
+
+# --- Platform-scope pass -------------------------------------------------------
+#
+# The line scanner cannot see control flow, so POSIX-only rules used to fire
+# on code that provably never executes on Windows:
+#
+#   * collected test bodies a literal platforms() gate keeps off Windows
+#     (the item's own decorator, its Test-class decorator, or the module's
+#     pytestmark — resolved with the CI lister's spec table);
+#   * branches of an os.name/sys.platform conditional whose Windows truth is
+#     statically known, and the remainder of a function whose first
+#     executable statement is a conditional ``raise`` of that shape.
+#
+# Both produce lexical line spans, computed once per file from one AST parse.
+# Malformed or unparseable files get no spans and every line stays checked —
+# the fallback is the scanner below, never an empty success — and only
+# ``platform_scoped`` rules consult the spans: codec, path and shebang policy
+# applies on every host.
+
+_WINDOWS_OS_NAME = "nt"
+_WINDOWS_SYS_PLATFORM = "win32"
+
+
+def _platforms_specs(decorator_list: list[ast.expr]) -> set[str]:
+    """Literal specs from the native ``pytest.mark.platforms`` API.
+
+    Unverified aliases and unrelated decorators cannot prove that pytest
+    will skip a collected body. Architecture filters only narrow the OS gate.
+    """
+    specs: set[str] = set()
+    for dec in decorator_list:
+        if not (isinstance(dec, ast.Call)
+                and isinstance(dec.func, ast.Attribute)
+                and dec.func.attr == "platforms"
+                and isinstance(dec.func.value, ast.Attribute)
+                and dec.func.value.attr == "mark"
+                and isinstance(dec.func.value.value, ast.Name)
+                and dec.func.value.value.id == "pytest"):
+            continue
+        if not all(isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                   for arg in dec.args):
+            return set()
+        if any(kw.arg not in ("arch", "arch_negate") for kw in dec.keywords):
+            return set()
+        specs.update(arg.value.strip().lower() for arg in dec.args)
+    return specs
+
+
+def _module_pytestmark_specs(tree: ast.Module) -> set[str]:
+    """Resolve the last literal module assignment, as pytest does after import.
+
+    Unsupported writes or conditional mutations invalidate the prior proof.
+    Function and class bodies do not assign the module's marker at import.
+    """
+    specs: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if not any(isinstance(target, ast.Name) and target.id == "pytestmark"
+                       for target in targets):
+                continue
+            if isinstance(node, ast.AugAssign) or node.value is None:
+                specs = set()
+                continue
+            value = node.value
+            marks = value.elts if isinstance(value, (ast.List, ast.Tuple, ast.Set)) else [value]
+            specs = _platforms_specs(list(marks))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name == "pytestmark":
+                specs = set()
+        elif any(isinstance(child, ast.Name) and child.id == "pytestmark"
+                 for child in ast.walk(node)):
+            specs = set()
+    return specs
+
+
+def _collected_test_module(path: Path) -> bool:
+    """A module pytest collects by its default file pattern (test_*.py)."""
+    return path.name.startswith("test_") and path.name.endswith(".py")
+
+
+def _marked_test_body_spans(tree: ast.Module, module_specs: set[str]) -> set[tuple[int, int]]:
+    """(first_line, last_line) spans of collected test bodies gated off Windows.
+
+    Bodies only: decorators and default-argument expressions evaluate on
+    every host at collection time and stay checked, as do module statements
+    (a module pytestmark cannot excuse a module-level import) and helpers —
+    a platforms-decorated non-test function is not a collected item.
+    Methods count only inside Test-named classes, mirroring pytest's
+    collection; class marks apply to the methods they enclose.
+    """
+    spans: set[tuple[int, int]] = set()
+
+    def visit(node: ast.AST, class_specs: set[str], collectible: bool) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                visit(child, class_specs | _platforms_specs(child.decorator_list),
+                      collectible and child.name.startswith("Test"))
+            elif (isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                  and collectible and child.name.startswith("test_") and child.body):
+                specs = _platforms_specs(child.decorator_list) | class_specs | module_specs
+                if specs_exclude_windows(specs):
+                    spans.add((child.body[0].lineno, child.body[-1].end_lineno))
+            # Nothing nested inside a function body is collected; stop there.
+
+    visit(tree, set(), True)
+    return spans
+
+
+def _windows_test_truth(test: ast.expr) -> bool | None:
+    """The statically-known truth of *test* on Windows, or None if unknown.
+
+    Only os.name / sys.platform equality against a string constant, either
+    operand order: those are constant on every Windows host ("nt" and
+    "win32"). Everything else — ``in`` sets, calls, platform.system() —
+    stays unknown so callers keep checking the code.
+    """
+    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or len(test.comparators) != 1:
+        return None
+    op = test.ops[0]
+    if not isinstance(op, (ast.Eq, ast.NotEq)):
+        return None
+    for probe, const in ((test.left, test.comparators[0]), (test.comparators[0], test.left)):
+        if not (isinstance(probe, ast.Attribute) and isinstance(probe.value, ast.Name)
+                and isinstance(const, ast.Constant) and isinstance(const.value, str)):
+            continue
+        if probe.value.id == "os" and probe.attr == "name":
+            expected = _WINDOWS_OS_NAME
+        elif probe.value.id == "sys" and probe.attr == "platform":
+            expected = _WINDOWS_SYS_PLATFORM
+        else:
+            continue
+        equal = const.value == expected
+        return equal if isinstance(op, ast.Eq) else not equal
+    return None
+
+
+def _conditional_spans(tree: ast.Module) -> set[tuple[int, int]]:
+    """Line spans that provably never execute on Windows.
+
+    Two shapes, both decided by ``_windows_test_truth``:
+      * every ``if`` whose Windows truth is known contributes the branch
+        that does not run there — the else-side of a Windows-true test, the
+        then-side of a Windows-false one (elif chains nest as orelse, so
+        they compose). Real conditional imports inside such a branch are
+        covered like any other statement;
+      * a function whose first executable statement (after any docstring)
+        is ``if <Windows-true test>: raise ...`` contributes the rest of
+        its body — the entry-guard precondition shape used by
+        pm/process_scope._quiescent and the rollback FIFO helper.
+    """
+    spans: set[tuple[int, int]] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If):
+            truth = _windows_test_truth(node.test)
+            if truth is None:
+                continue
+            for stmt in (node.orelse if truth else node.body):
+                spans.add((stmt.lineno, stmt.end_lineno))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = node.body
+            if (body and isinstance(body[0], ast.Expr)
+                    and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)):
+                body = body[1:]
+            if not body or not isinstance(body[0], ast.If):
+                continue
+            guard = body[0]
+            if (_windows_test_truth(guard.test) is True and guard.body
+                    and isinstance(guard.body[0], ast.Raise)):
+                for stmt in body[1:]:
+                    spans.add((stmt.lineno, stmt.end_lineno))
+    return spans
+
+
+def _platform_safe_lines(path: Path, text: str) -> frozenset[int]:
+    """Line numbers of *text* an AST pass proves Windows-unreachable.
+
+    Computed once per file by scan_file. Unparseable files return an empty
+    set — the line scanner keeps checking every line; scope is never
+    granted on a parse failure.
+    """
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return frozenset()
+    spans = _conditional_spans(tree)
+    if _collected_test_module(path):
+        spans |= _marked_test_body_spans(tree, _module_pytestmark_specs(tree))
+    lines: set[int] = set()
+    for start, end in spans:
+        lines.update(range(start, end + 1))
+    return frozenset(lines)
+
 
 # Mode-extraction for file-opening calls, so the encoding-direction rules
 # can tell a read from a write. Three shapes, first match wins:
@@ -697,6 +969,326 @@ def _extract_mode(line: str) -> str | None:
         if m:
             return m.group(1)
     return None
+
+
+# --- Call ownership for the encoding rules -------------------------------------
+#
+# One line can open several calls:
+#     Path('out').write_text(Path('in').read_text(encoding='utf-8-sig'),
+#                            encoding='utf-8')
+# and an encoding= belongs to exactly one of them — the INNERMOST call whose
+# parentheses enclose it. The scanners below are single-line and
+# quote-aware (the same class of heuristic as _find_unquoted_hash): a call
+# is visible only when it opens and closes on the same line, so a call that
+# continues onto the next line falls back to the whole-line heuristics
+# above, which stay conservative (skip when unprovable).
+
+
+def _callee_before(line: str, open_idx: int) -> str:
+    """The dotted callee text immediately before the ``(`` at *open_idx*."""
+    j = open_idx
+    while j > 0 and line[j - 1] in " \t":
+        j -= 1
+    end = j
+    while j > 0 and (line[j - 1].isalnum() or line[j - 1] in "_."):
+        j -= 1
+    return line[j:end]
+
+
+def _line_calls(line: str) -> list[tuple[int, int, str]]:
+    """(open_idx, close_idx, callee) for every call opening AND closing on
+    this line, ignoring parentheses inside string literals and after a ``#``."""
+    calls: list[tuple[int, int, str]] = []
+    stack: list[int] = []
+    in_s = in_d = False
+    i, n = 0, len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and (in_s or in_d):
+            i += 2
+            continue
+        if not in_d and ch == "'":
+            in_s = not in_s
+        elif not in_s and ch == '"':
+            in_d = not in_d
+        elif not in_s and not in_d:
+            if ch == "#":
+                break
+            if ch == "(":
+                stack.append(i)
+            elif ch == ")" and stack:
+                open_idx = stack.pop()
+                calls.append((open_idx, i, _callee_before(line, open_idx)))
+        i += 1
+    return calls
+
+
+def _split_call_args(args: str) -> list[str]:
+    """Comma-separated top-level segments of one call's argument text —
+    nested calls stay whole, so ``int('0')`` is one segment."""
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    in_s = in_d = False
+    i, n = 0, len(args)
+    while i < n:
+        ch = args[i]
+        if ch == "\\" and (in_s or in_d):
+            i += 2
+            continue
+        if not in_d and ch == "'":
+            in_s = not in_s
+        elif not in_s and ch == '"':
+            in_d = not in_d
+        elif not in_s and not in_d:
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                parts.append(args[start:i])
+                start = i + 1
+        i += 1
+    parts.append(args[start:])
+    return parts
+
+
+def _call_has_kwarg(args: str, name: str) -> bool:
+    """True when *name* is passed as a keyword of THIS call (a nested
+    call's keyword does not count: it lives inside one whole segment)."""
+    return any(re.match(rf"\s*{name}\s*=", seg) for seg in _split_call_args(args))
+
+
+def _call_mode(args: str, *, mode_is_second: bool) -> str | None:
+    """The call's literal file mode: a mode= keyword wherever it sits, else
+    the positional slot builtins keep (second) or Path.open drops (first).
+
+    A segment keeps its parentheses and quotes, so a nested call cannot
+    donate a phantom mode; a non-literal slot is not a mode at all.
+    """
+    positional: list[str] = []
+    for seg in _split_call_args(args):
+        kw = re.fullmatch(r"\s*mode\s*=\s*(['\"])(.*?)\1\s*", seg)
+        if kw:
+            return kw.group(2)
+        if "**" not in seg and not re.match(r"\s*[A-Za-z_]\w*\s*=", seg):
+            positional.append(seg)
+    index = 1 if mode_is_second else 0
+    if len(positional) > index:
+        literal = re.fullmatch(r"\s*(['\"])(.*?)\1\s*", positional[index])
+        if literal:
+            return literal.group(2)
+    return None
+
+
+def _call_io_shape(callee: str, args: str) -> str | None:
+    """'read', 'write', or None (binary/unclassified) for a file-opening call."""
+    stripped = callee.strip()
+    # A LEADING dot is a method call whose receiver was a complex expression
+    # — parenthesized, indexed or a call: `(base / 'cfg').open('a', ...)`,
+    # `Path('x').open('w', ...)`. `_callee_before` stops the callee walk at
+    # the receiver's closing bracket, so that dot arrives HERE and must
+    # survive: stripping it relabels Path.open as builtins open, reads the
+    # mode from the second positional slot Path.open doesn't have, and ends
+    # up classifying an append or a BOM write as a read. An INTERIOR dot
+    # (`os.fdopen`) is a module attribute, not a method — fdopen keeps the
+    # builtin slot.
+    method = stripped.startswith(".")
+    core = stripped.strip(".")
+    last = core.split(".")[-1].strip() if core else ""
+    if last == "read_text":
+        return "read"
+    if last == "write_text":
+        return "write"
+    builtin = last == "fdopen" or (last == "open" and not method and "." not in core)
+    if not builtin and last != "open":
+        return None
+    mode = _call_mode(args, mode_is_second=builtin)
+    if mode is None:
+        # open()/fdopen() with the mode omitted default to 'r'; a mode-less
+        # `.open()` method has an unknown receiver and stays unclassified
+        # (the Path.open("a") lesson recorded above).
+        return "read" if builtin else None
+    if "b" in mode:
+        return None
+    return "write" if any(c in mode for c in "wax+") else "read"
+
+
+def _encoding_owner(line: str, pos: int) -> tuple[str | None, bool]:
+    """(shape, found) of the innermost call enclosing *pos* on this line."""
+    best_open = -1
+    best: tuple[str, str] | None = None
+    for open_idx, close_idx, callee in _line_calls(line):
+        if open_idx < pos < close_idx and open_idx > best_open:
+            best_open = open_idx
+            best = (callee, line[open_idx + 1:close_idx])
+    if best is None:
+        return None, False
+    callee, args = best
+    return _call_io_shape(callee, args), True
+
+
+def _match_is_read_shaped(match: re.Match, line: str) -> bool:
+    """Read-shape of the call that OWNS this encoding kwarg.
+
+    Falls back to the whole-line heuristic only when no call closes around
+    the kwarg on this line (one continued on the next line); an owned but
+    unclassifiable call — binary mode, an unknown callee, a mode-less
+    method .open — is not a read. That is the ownership fix: a plain
+    utf-8 that belongs to a WRITE no longer flags the read rule.
+    """
+    shape, found = _encoding_owner(line, match.start())
+    if not found:
+        return _is_read_shaped(line)
+    return shape == "read"
+
+
+def _match_is_write_shaped(match: re.Match, line: str) -> bool:
+    """Write-shape of the call that owns this encoding kwarg (see above)."""
+    shape, found = _encoding_owner(line, match.start())
+    if not found:
+        return _is_write_shaped(line)
+    return shape == "write"
+
+
+def _owned_call(line: str, match_start: int, callee_last: str, *, builtin: bool | None = None):
+    """The first call after *match_start* whose callee tail is *callee_last*
+    — for rules whose regex begins on the callee itself. ``builtin=True``
+    matches plain-name calls only (builtins open/fdopen), ``False`` method
+    calls — dotted callees, including the leading-dot form a complex
+    receiver produces (see _call_io_shape) — ``None`` either."""
+    for open_idx, close_idx, callee in sorted(_line_calls(line)):
+        if open_idx <= match_start:
+            continue
+        method = callee.strip().startswith(".")
+        core = callee.strip().strip(".")
+        last = core.split(".")[-1].strip() if core else ""
+        if last != callee_last:
+            continue
+        if builtin is True and (method or "." in core):
+            continue
+        if builtin is False and not (method or "." in core):
+            continue
+        return open_idx, close_idx, callee
+    return None
+
+
+def _matched_call_args(line: str, match: re.Match) -> str | None:
+    """Balanced argument text of the call whose callee *match* starts on —
+    for calls the quote-aware ``_line_calls`` deliberately skipped because a
+    HOST string literal wraps them (generated child code inside an f-string:
+    ``f"with os.fdopen(os.open({g!r}, os.O_RDWR), 'rb') as stream:"``).
+
+    The walk anchors at the match's own ``(`` — between the callee and that
+    paren the pattern permits no other parenthesis — then tracks parentheses
+    and the generated code's INNER quotes, so the host's outer quote (which
+    opened before the match) can no longer hide the call. Returns None when
+    no balanced close sits on this line; the caller keeps its conservative
+    fallback then.
+    """
+    open_idx = line.find("(", match.start())
+    if open_idx == -1:
+        return None
+    depth = 0
+    in_s = in_d = False
+    i, n = open_idx, len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and (in_s or in_d) and i + 1 < n:
+            i += 2
+            continue
+        if not in_d and ch == "'":
+            in_s = not in_s
+        elif not in_s and ch == '"':
+            in_d = not in_d
+        elif not in_s and not in_d:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return line[open_idx + 1:i]
+        i += 1
+    return None
+
+
+def _open_call_needs_encoding(match: re.Match, line: str) -> bool:
+    """True when the matched builtin ``open()`` runs in text mode with no
+    encoding= of its own (a nested call's encoding= no longer hides it)."""
+    # Skip `def open(` and `async def open(` (method definitions)
+    if line.lstrip().startswith(("def ", "async def ")):
+        return False
+    call = _owned_call(line, match.start(), "open", builtin=True)
+    if call is None:
+        # Call not closed on this line — keep the legacy conservative check.
+        return (
+            "b" not in (match.group("mode") or "")
+            and "encoding=" not in line
+            and "encoding =" not in line
+            and "**" not in line
+        )
+    open_idx, close_idx, _callee = call
+    args = line[open_idx + 1:close_idx]
+    if "**" in args:
+        return False  # encoding may ride in **kwargs; trust the author
+    if _call_has_kwarg(args, "encoding"):
+        return False
+    mode = _call_mode(args, mode_is_second=True)
+    return mode is None or not any(c in mode for c in "b")
+
+
+def _fdopen_call_needs_encoding(match: re.Match, line: str) -> bool:
+    """True when the matched ``os.fdopen()`` runs in text mode with no
+    encoding= of its own.
+
+    Mode and encoding come from the call's own balanced arguments, so a
+    nested first argument (os.fdopen(int('0'), 'rb', buffering=0)) can
+    neither donate a phantom mode nor hide the real binary one, and a
+    mode= keyword counts wherever it sits. A call hidden inside a host
+    string literal — generated child code — is re-anchored at the match
+    itself and read the same way: generated binary 'rb' stays binary,
+    generated text 'r' still requires encoding=. Text modes still
+    require encoding=.
+    """
+    call = _owned_call(line, match.start(), "fdopen")
+    if call is not None:
+        open_idx, close_idx, _callee = call
+        args = line[open_idx + 1:close_idx]
+    else:
+        args = _matched_call_args(line, match)
+        if args is None:
+            # Call not closed on this line — keep the legacy conservative check.
+            return (
+                "b" not in (match.group("mode") or "")
+                and "encoding=" not in line
+                and "encoding =" not in line
+                and "**" not in line
+            )
+    if "**" in args:
+        return False
+    if _call_has_kwarg(args, "encoding"):
+        return False
+    mode = _call_mode(args, mode_is_second=True)
+    return mode is None or not any(c in mode for c in "b")
+
+
+def _text_call_needs_encoding(match: re.Match, line: str) -> bool:
+    """True when the matched ``.read_text()``/``.write_text()`` call closes
+    on this line and passes no encoding= of its own."""
+    if _looks_like_string_literal(line, match):
+        return False
+    call = _owned_call(line, match.start(), match.group(1))
+    if call is None:
+        return (
+            "encoding=" not in line
+            and "encoding =" not in line
+            and _call_closes_on_line(line, match.end())
+        )
+    open_idx, close_idx, _callee = call
+    args = line[open_idx + 1:close_idx]
+    if "**" in args:
+        return False
+    return not _call_has_kwarg(args, "encoding")
 
 
 # A string literal (plain or f-string) that starts with /proc/ or /sys/.
@@ -748,6 +1340,44 @@ def _is_write_shaped(line: str) -> bool:
     return False
 
 
+def _scannable_lines(text: str) -> Iterable[tuple[int, str, str, int | None]]:
+    """Yield lexical code with its raw line and AST-bindable column offset."""
+    # Keep raw columns: codec keywords must bind to their owning AST call,
+    # even when code follows a closing docstring on the same physical line.
+    in_triple: str | None = None
+    for i, line in enumerate(text.splitlines(), start=1):
+        scan_offset: int | None = 0
+        code_for_scan = line
+        if in_triple:
+            if in_triple in line:
+                after = line.split(in_triple, 1)[1]
+                in_triple = None
+                code_for_scan = after
+                scan_offset = len(line) - len(after)
+            else:
+                continue
+        for delim in ('"""', "'''"):
+            if delim in code_for_scan:
+                count = code_for_scan.count(delim)
+                if count % 2 == 1:
+                    before = code_for_scan.split(delim, 1)[0]
+                    code_for_scan = before
+                    in_triple = delim
+                    break
+                else:
+                    parts = code_for_scan.split(delim)
+                    code_for_scan = "".join(parts[::2])
+                    scan_offset = None
+                    break
+        if SUPPRESS_MARKER.search(line):
+            continue
+        if any(hint in line for hint in GUARD_HINTS):
+            continue
+        code = _strip_code(code_for_scan)
+        if code.strip():
+            yield i, line, code, scan_offset
+
+
 def scan_file(path: Path, footguns: list[Footgun]) -> list[tuple[int, str, Footgun]]:
     """Return a list of (line_number, line, footgun) for unsuppressed matches."""
     try:
@@ -755,72 +1385,53 @@ def scan_file(path: Path, footguns: list[Footgun]) -> list[tuple[int, str, Footg
     except OSError:
         return []
     matches: list[tuple[int, str, Footgun]] = []
+    # Windows-unreachable line numbers, computed lazily ONCE per file by the
+    # first platform_scoped rule that needs them.
+    platform_safe: frozenset[int] | None = None
+    # ``text=True`` rule context, lazily built ONCE per file: maps each
+    # ``text=True`` keyword span to whether its owning call passes an
+    # explicit ``encoding=`` keyword anywhere in the call. The cell separates
+    # "not built yet" from None ("no usable AST — keep line diagnostics").
+    text_map_cell: list[dict[tuple[int, int, int, int], bool] | None] = []
 
-    # Track whether we're inside a triple-quoted string (docstring/raw block).
-    # Simple state machine — handles both ''' and """, toggled by the FIRST
-    # triple-quote we see; we don't try to handle nested or f-string cases.
-    in_triple: str | None = None  # None, "'''", or '"""'
+    def text_true_map() -> dict[tuple[int, int, int, int], bool] | None:
+        if not text_map_cell:
+            text_map_cell.append(_text_true_encoding_map(text))
+        return text_map_cell[0]
 
-    for i, line in enumerate(text.splitlines(), start=1):
-        # Update triple-quote state based on this line's occurrences.
-        code_for_scan = line
-        if in_triple:
-            # We're inside a docstring — skip the whole line's scan.
-            # Check if it closes here.
-            if in_triple in line:
-                # Find the closing delimiter; anything after it is real code.
-                after = line.split(in_triple, 1)[1]
-                in_triple = None
-                code_for_scan = after
-            else:
-                continue
-        # Now check for docstring-open in the (possibly after-triple) portion.
-        # Scan for the first unescaped '''/""" in the current code_for_scan.
-        for delim in ('"""', "'''"):
-            if delim in code_for_scan:
-                # Count occurrences — even count means single-line docstring,
-                # odd means we've entered a multi-line one.
-                count = code_for_scan.count(delim)
-                if count % 2 == 1:
-                    # Odd — we're now inside the triple-quoted block.
-                    # Scan only the part BEFORE the opening delimiter.
-                    before = code_for_scan.split(delim, 1)[0]
-                    code_for_scan = before
-                    in_triple = delim
-                    break
-                else:
-                    # Even — entire docstring fits on one line. Strip it
-                    # from the scan text to avoid matching on prose.
-                    parts = code_for_scan.split(delim)
-                    # Keep the "outside" parts (every other chunk, starting
-                    # with index 0) as code, drop the "inside" parts.
-                    code_for_scan = "".join(parts[::2])
-                    break
-
-        if SUPPRESS_MARKER.search(line):
-            continue
-        # Skip if the line has an obvious guard — e.g. hasattr/getattr/
-        # shutil.which or a platform check. False negatives are acceptable;
-        # the inline suppression marker is the authoritative override.
-        if any(hint in line for hint in GUARD_HINTS):
-            continue
-        code = _strip_code(code_for_scan)
-        if not code.strip():
-            continue
+    for i, line, code, scan_offset in _scannable_lines(text):
         for fg in footguns:
             if fg.path_allowlist and any(s in str(path) for s in fg.path_allowlist):
                 continue
-            match = fg.pattern.search(code)
-            if not match:
-                continue
-            if fg.post_filter is not None:
-                try:
-                    if not fg.post_filter(match, line):
-                        continue
-                except (IndexError, AttributeError):
-                    # Post-filter assumed a named group that isn't there — skip.
+            if fg.platform_scoped:
+                # One AST pass per file: platform-only rules are excused on
+                # lines proven Windows-unreachable (see the platform-scope
+                # note above). Every other rule scans the line as-is.
+                if platform_safe is None:
+                    platform_safe = _platform_safe_lines(path, text)
+                if i in platform_safe:
                     continue
-            matches.append((i, line.rstrip(), fg))
+            for match in fg.pattern.finditer(code):
+                # Every match on the line gets its chance: when one call on
+                # the line owns a valid encoding= and another doesn't, the
+                # first (rejected) match must not hide the real violation.
+                # Still at most one finding per rule per line.
+                if fg.post_filter is not None:
+                    try:
+                        if not fg.post_filter(match, line):
+                            continue
+                    except (IndexError, AttributeError):
+                        # Post-filter assumed a named group that isn't there — skip.
+                        continue
+                if fg.name == _TEXT_TRUE_RULE_NAME and _match_call_proves_encoding(
+                    text_true_map(), i, line, match, scan_offset
+                ):
+                    # The AST proves the call owning this text=True passes an
+                    # explicit encoding= somewhere in the call — a continuation
+                    # line the same-line post_filter cannot see.
+                    continue
+                matches.append((i, line.rstrip(), fg))
+                break
     return matches
 
 
@@ -907,14 +1518,8 @@ def main(argv: list[str]) -> int:
     if args.all:
         # Scan main Python packages + scripts
         roots = [
-            REPO_ROOT / "hermes_cli",
-            REPO_ROOT / "gateway",
-            REPO_ROOT / "tools",
-            REPO_ROOT / "cron",
-            REPO_ROOT / "agent",
-            REPO_ROOT / "plugins",
-            REPO_ROOT / "scripts",
-            REPO_ROOT / "acp_adapter",
+            REPO_ROOT / current_path(top)
+            for top in ("hermes_cli", "gateway", "tools", "cron", "agent", "plugins", "scripts", "acp_adapter")
         ]
         roots = [r for r in roots if r.exists()]
     elif args.diff:

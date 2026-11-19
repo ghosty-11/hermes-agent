@@ -62,13 +62,13 @@ async def test_skipped_interim_edit_leaves_visible_prefix_untouched():
     consumer._flood_strikes = 1
     consumer._stream_ledger = "The answer"
 
-    assert await consumer._edit_existing("The answer▌", finalize=False, is_turn_final=False)
+    assert await consumer._edit_existing("The answer▌", finalize=False, is_turn_final=False, raw_text="The answer▌")
     assert consumer._last_sent_text == "The answer▌"
     assert consumer._flood_strikes == 0
     consumer._flood_strikes = 1
 
     assert adapter._chat_outbound_slot_remaining("c1") > 0  # slot held: next interim edit is skipped
-    assert await consumer._edit_existing("The answer is 42▌", finalize=False, is_turn_final=False)
+    assert await consumer._edit_existing("The answer is 42▌", finalize=False, is_turn_final=False, raw_text="The answer is 42▌")
     assert adapter._bot.edit_message_text.await_count == 1
     assert consumer._last_sent_text == "The answer▌"  # screen still shows the older preview
     assert consumer._flood_strikes == 1
@@ -77,7 +77,7 @@ async def test_skipped_interim_edit_leaves_visible_prefix_untouched():
 
     adapter.edit_message = AsyncMock(return_value=SendResult(
         success=False, error="Flood control exceeded. Retry in 9 seconds", retry_after=9))
-    assert not await consumer._edit_existing("The answer is 42", finalize=True, is_turn_final=True)
+    assert not await consumer._edit_existing("The answer is 42", finalize=True, is_turn_final=True, raw_text="The answer is 42")
     assert not getattr(consumer, "_final_content_delivered", False)
     assert consumer._fallback_prefix == "The answer"  # fallback re-sends " is 42", not nothing
 

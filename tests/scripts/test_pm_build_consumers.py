@@ -19,6 +19,18 @@ def local_toolchain(tmp_path, monkeypatch):
     monkeypatch.setattr("pm._uv._toolchain", lambda **kwargs: (Path(uv), Path(sys.executable)))
 
 
+@pytest.fixture(autouse=True)
+def per_test_install_identity(tmp_path, monkeypatch):
+    """This module's real PM operations claim their own install identity.
+
+    Unset, ``install_root()`` is the shared checkout and its ``.git`` writer-claim
+    lock collides with every parallel pytest process holding a claim. A test-local
+    ``HERMES_INSTALL_ROOT`` without ``.git`` keeps exclusive non-blocking semantics
+    while scoping the claims to this test (see tests/pm/conftest.py).
+    """
+    monkeypatch.setenv("HERMES_INSTALL_ROOT", str(tmp_path / "install-identity"))
+
+
 def test_ci_setup_exports_python_first_and_no_installer_policy(tmp_path, monkeypatch, local_toolchain):
     """The CI toolchain exports PM's Python (a command environment) as HERMES_PYTHON and never
     leaks installer policy (``UV_*``). uv itself IS placed on PATH — after the interpreter —
@@ -28,7 +40,7 @@ def test_ci_setup_exports_python_first_and_no_installer_policy(tmp_path, monkeyp
     from types import SimpleNamespace
     from scripts.ci import setup_toolchain
 
-    monkeypatch.setattr(setup_toolchain, "packages", lambda toolchain, extra=None: ["python", "uv"])
+    monkeypatch.setattr(setup_toolchain, "packages", lambda toolchain, extra=None, lock=None: ["just", "python", "uv"])
     manager = importlib.import_module("pm.install")
     ensured = []
     monkeypatch.setattr(manager, "ensure", lambda name, **kwargs: ensured.append((name, kwargs["explicit"])))
@@ -41,8 +53,11 @@ def test_ci_setup_exports_python_first_and_no_installer_policy(tmp_path, monkeyp
 
     uv_binary = Path(shutil.which("uv"))
 
+    just_binary = tmp_path / "just-entry" / "just"
+
     def package(name):
-        return SimpleNamespace(binary=lambda *args: uv_binary if name == "uv" else Path(sys.executable))
+        binaries = {"uv": uv_binary, "just": just_binary}
+        return SimpleNamespace(binary=lambda *args: binaries.get(name, Path(sys.executable)))
 
     monkeypatch.setattr(manager, "env_for", environment)
     monkeypatch.setattr("pm.registry.get_package", package)
@@ -51,14 +66,15 @@ def test_ci_setup_exports_python_first_and_no_installer_policy(tmp_path, monkeyp
     for name, path in files.items():
         monkeypatch.setenv(name, str(path))
     setup_toolchain.install(SimpleNamespace(toolchain="python", packages=[], home=tmp_path / "ci"))
-    assert ensured == [("uv", True)]  # ensure already walks uv's Python dependency.
-    assert composed == [("python",)]
-    outputs = dict(line.split("=", 1) for line in files["GITHUB_OUTPUT"].read_text(encoding="utf-8").splitlines())
-    exported = dict(line.split("=", 1) for line in files["GITHUB_ENV"].read_text(encoding="utf-8").splitlines())
+    assert ensured == [("uv", True), ("just", True)]  # ensure already walks uv's Python dependency.
+    assert composed == [("just", "python")]
+    outputs = dict(line.split("=", 1) for line in files["GITHUB_OUTPUT"].read_text(encoding="utf-8-sig").splitlines())
+    exported = dict(line.split("=", 1) for line in files["GITHUB_ENV"].read_text(encoding="utf-8-sig").splitlines())
     assert outputs["uv-path"] == str(uv_binary)
+    assert outputs["just-path"] == str(just_binary)
     assert not any(name.startswith("UV_") for name in exported)
     assert exported["HERMES_PYTHON"] == outputs["python-path"]
-    path_entries = files["GITHUB_PATH"].read_text(encoding="utf-8").replace("\\", "/").splitlines()
+    path_entries = files["GITHUB_PATH"].read_text(encoding="utf-8-sig").replace("\\", "/").splitlines()
     python_dir = Path(outputs["python-path"]).parent.as_posix()
     assert python_dir in path_entries
     # GITHUB_PATH lines are prepended one by one, so the last line wins: python must be written after uv.
@@ -88,11 +104,11 @@ def test_ci_packages_exports_python_and_preserves_real_child_exit(tmp_path, monk
     monkeypatch.setenv("GITHUB_ENV", str(exports))
     monkeypatch.setenv("GITHUB_PATH", str(path))
     assert python_packages.main(["ci-probe==1.0"]) == 0
-    values = dict(line.split("=", 1) for line in exports.read_text(encoding="utf-8").splitlines())
+    values = dict(line.split("=", 1) for line in exports.read_text(encoding="utf-8-sig").splitlines())
     assert values["HERMES_PYTHON"] == str(python)
     assert values["VIRTUAL_ENV"] == str(python.parent.parent)
     assert not any(name.startswith("UV_") for name in values)
-    assert path.read_text(encoding="utf-8").strip() == str(python.parent)
+    assert path.read_text(encoding="utf-8-sig").strip() == str(python.parent)
     assert python_packages.main([
         "ci-probe==1.0", "--", "-I", "-c", "import ci_probe; raise SystemExit(37)",
     ]) == 37

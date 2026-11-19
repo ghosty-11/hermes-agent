@@ -1,6 +1,5 @@
 """Behavioral regressions for the strict native avatar /v1/runs protocol."""
 
-import asyncio
 import base64
 import io
 import json
@@ -16,6 +15,7 @@ from PIL import Image
 
 from gateway.platforms import api_server_strict_runs as strict_mod
 from gateway.platforms.api_server import _openai_error
+from tests.waiting import async_wait_until
 
 from .test_api_server_runs import _create_runs_app, _make_adapter
 
@@ -95,13 +95,15 @@ def _gateway_route(adapter):
 
 
 async def _wait_for_settlement(cli, run_id):
-    for _ in range(80):
+    """A worker handoff is not bounded by a fixed number of client polls."""
+    async def terminal_status():
         response = await cli.get(f"/v1/runs/{run_id}")
         status = await response.json()
-        if status.get("status") in TERMINAL:
-            return status
-        await asyncio.sleep(0.01)
-    pytest.fail("strict run did not settle")
+        return status if status.get("status") in TERMINAL else None
+
+    return await async_wait_until(
+        terminal_status, what=f"strict run {run_id} terminal status"
+    )
 
 
 async def _events(cli, run_id):
@@ -144,7 +146,7 @@ async def test_strict_run_accepts_discriminated_input_and_locks_requested_route(
         return {"final_response": "done"}
 
     agent.run_conversation.side_effect = run
-    status, _events_, create = await _submit_and_settle(
+    status, _events, create = await _submit_and_settle(
         adapter, agent,
         body={"input": strict_input, **options, "session_id": "avatar-session"},
     )
@@ -241,7 +243,7 @@ async def test_strict_bare_custom_identity_not_owned_by_config_is_escalated():
     strict_input, options = _strict_input()
     agent = _agent(provider="custom")
 
-    status, _events_, _create = await _submit_and_settle(
+    status, _events, _create = await _submit_and_settle(
         adapter, agent,
         body={"input": strict_input, **options, "session_id": "avatar-session"},
     )
@@ -324,7 +326,7 @@ async def test_strict_required_image_refuses_without_native_vision_capability():
     strict_input, options = _strict_input(content=content, tool_policy="none", require_image_input=True)
     agent = _agent(vision=False)
 
-    status, _events_, _create = await _submit_and_settle(
+    status, _events, _create = await _submit_and_settle(
         adapter, agent,
         body={"input": strict_input, **options, "session_id": "avatar-session"},
     )
@@ -428,7 +430,7 @@ async def test_strict_image_run_preserves_image_and_forces_no_tools():
         return {"final_response": "seen"}
 
     agent.run_conversation.side_effect = run
-    status, _events_, create = await _submit_and_settle(
+    status, _events, create = await _submit_and_settle(
         adapter, agent,
         body={"input": strict_input, **options, "session_id": "avatar-session"},
     )
@@ -578,7 +580,7 @@ async def test_strict_lock_is_confirmed_on_effective_session_before_inference():
         return {"final_response": "done"}
 
     agent.run_conversation.side_effect = run
-    status, _events_, _create = await _submit_and_settle(
+    status, _events, _create = await _submit_and_settle(
         adapter, agent,
         body={"input": strict_input, **options, "session_id": "avatar-session"},
     )
@@ -602,7 +604,7 @@ async def test_strict_run_without_confirmable_lock_refuses_before_inference():
     strict_input, options = _strict_input()
     agent = _agent()
 
-    status, _events_, _create = await _submit_and_settle(
+    status, _events, _create = await _submit_and_settle(
         adapter, agent,
         body={"input": strict_input, **options, "session_id": "never-created"},
     )

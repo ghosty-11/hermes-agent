@@ -27,7 +27,7 @@ import base64
 import binascii
 import json
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Optional
 from urllib.parse import urlsplit, urlunsplit
 
 # Shared constants (avatar-cloud contract). Golden vectors live in
@@ -100,7 +100,7 @@ def _clean_id(value: Any, *, max_len: int = 200) -> str:
     return text
 
 
-def parse_strict_input(raw_input: Any) -> Dict[str, Any]:
+def parse_strict_input(raw_input: Any) -> dict[str, Any]:
     """Validate the strict input object exactly; return parsed fields.
 
     Rejects malformed/unknown shapes before any reservation or agent work.
@@ -121,8 +121,8 @@ def parse_strict_input(raw_input: Any) -> Dict[str, Any]:
             "Strict run input requires a non-empty content array.",
         )
 
-    text_parts: List[Dict[str, Any]] = []
-    image_parts: List[Dict[str, Any]] = []
+    text_parts: list[dict[str, Any]] = []
+    image_parts: list[dict[str, Any]] = []
     for index, part in enumerate(content):
         if not isinstance(part, dict):
             raise _reject(
@@ -190,7 +190,7 @@ def parse_strict_input(raw_input: Any) -> Dict[str, Any]:
     }
 
 
-def parse_strict_body(body: Dict[str, Any]) -> Dict[str, Any]:
+def parse_strict_body(body: dict[str, Any]) -> dict[str, Any]:
     """Validate the strict request body around the input object.
 
     Requires an explicit model/provider pair, an exactly-boolean
@@ -267,7 +267,7 @@ def parse_strict_body(body: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def validate_strict_image_data_url(url_value: str) -> Dict[str, Any]:
+def validate_strict_image_data_url(url_value: str) -> dict[str, Any]:
     """Validate one strict screen image and return its normalized metadata.
 
     Data URLs only; declared PNG/JPEG only; bounded decoded bytes, bounded
@@ -335,7 +335,7 @@ def validate_strict_image_data_url(url_value: str) -> Dict[str, Any]:
 _PIL_FORMAT_FOR_MIME = {"image/png": "PNG", "image/jpeg": "JPEG"}
 
 
-def _decodes_as_valid_frame(raw: bytes, mime: str, dimensions: Tuple[int, int]) -> bool:
+def _decodes_as_valid_frame(raw: bytes, mime: str, dimensions: tuple[int, int]) -> bool:
     """Fully decode *raw* with Pillow and confirm it is the declared frame.
 
     Runs only after the byte/pixel bounds, so the decode is bounded work.
@@ -370,7 +370,7 @@ def _sniff_image_mime(raw: bytes) -> Optional[str]:
     return None
 
 
-def _image_dimensions(raw: bytes, mime: str) -> Optional[Tuple[int, int]]:
+def _image_dimensions(raw: bytes, mime: str) -> Optional[tuple[int, int]]:
     """Read pixel dimensions from PNG IHDR / JPEG SOFn headers.
 
     Deterministic header parsing so the pixel bound is enforced BEFORE any
@@ -453,7 +453,7 @@ def confirm_strict_runtime(
     tool_policy: str,
     require_image_input: bool,
     has_image: bool,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Confirm the CONSTRUCTED runtime against the requested pair.
 
     ``actual_*`` come from the built agent and its client — never from the
@@ -501,8 +501,8 @@ def strict_session_lock_conflict(
     *,
     requested_model: str,
     requested_provider: str,
-    persisted_lock: Optional[Dict[str, Any]],
-    session_model_override: Optional[Dict[str, Any]],
+    persisted_lock: Optional[dict[str, Any]],
+    session_model_override: Optional[dict[str, Any]],
 ) -> Optional[str]:
     """Return a conflict reason when an EXPLICIT lock disagrees with the request.
 
@@ -511,7 +511,7 @@ def strict_session_lock_conflict(
     A historical last-used model on the session row is NOT a lock and never
     conflicts.
     """
-    def _differs(entry: Optional[Dict[str, Any]]) -> bool:
+    def _differs(entry: Optional[dict[str, Any]]) -> bool:
         if not isinstance(entry, dict):
             return False
         model = _clean_id(entry.get("model"))
@@ -537,7 +537,7 @@ def strict_session_lock_conflict(
     return None
 
 
-def parse_persisted_browser_lock(model_config: Any) -> Optional[Dict[str, Any]]:
+def parse_persisted_browser_lock(model_config: Any) -> Optional[dict[str, Any]]:
     """Extract the confirmed ``browser_model_lock`` from a session model_config."""
     if isinstance(model_config, str) and model_config.strip():
         try:

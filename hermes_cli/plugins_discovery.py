@@ -13,7 +13,7 @@ import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Optional
 
 from hermes_constants import get_hermes_home
 from hermes_cli.config_primitives import cfg_get
@@ -84,9 +84,9 @@ class _StrictDistribution(importlib.metadata.PathDistribution):
 
 
 def discover_entrypoint_manifests(*, strict: bool = False,
-                                  selected_paths: tuple[Path, ...] | None = None) -> List["PluginManifest"]:
+                                  selected_paths: tuple[Path, ...] | None = None) -> list[PluginManifest]:
     """Enumerate entry points from distribution metadata; strict never executes a finder."""
-    manifests: List[PluginManifest] = []
+    manifests: list[PluginManifest] = []
     try:
         if strict:
             if selected_paths is None:
@@ -181,14 +181,14 @@ def is_skipped_plugin_dir(name: str) -> bool:
 
 
 def scan_directory(
-    path: Path, source: str, *, skip_names: Optional[Set[str]] = None, prefix: str = "", depth: int = 0,
+    path: Path, source: str, *, skip_names: Optional[set[str]] = None, prefix: str = "", depth: int = 0,
     strict: bool = False,
-) -> List[PluginManifest]:
+) -> list[PluginManifest]:
     """Read manifests under *path*: flat ``<root>/<name>/plugin.yaml`` (key ``name``) or category
     ``<root>/<cat>/<name>/plugin.yaml`` (key ``cat/name``; a manifest-less directory recurses one level, depth
     capped at two). *skip_names* ignores top-level names; portable ``plugin.json`` packages are accepted
     alongside YAML manifests."""
-    manifests: List[PluginManifest] = []
+    manifests: list[PluginManifest] = []
     if strict:
         from hermes_cli.config_paths import strict_directory_present
         if not strict_directory_present(path):
@@ -267,14 +267,14 @@ def bundled_plugins_dir(source_root: Path | None = None) -> Path:
     return _origin.get_bundled_plugins_dir()
 
 
-def collect_directory_manifests(*, strict: bool = False, source_root: Path | None = None) -> List[PluginManifest]:
+def collect_directory_manifests(*, strict: bool = False, source_root: Path | None = None) -> list[PluginManifest]:
     """Read manifests in runtime precedence order, bound to the requested source tree."""
     from utils import env_var_enabled
     if not strict:
         from hermes_cli import plugins as _origin
-    manifests: List[PluginManifest] = []
+    manifests: list[PluginManifest] = []
 
-    def _scan(label: str, directory: Path, source: str, skip_names: Optional[Set[str]] = None) -> None:
+    def _scan(label: str, directory: Path, source: str, skip_names: Optional[set[str]] = None) -> None:
         found = scan_directory(directory, source, skip_names=skip_names, strict=strict)
         logger.debug("  %s: %d manifest(s)", label, len(found))
         manifests.extend(found)
@@ -345,7 +345,7 @@ def plugins_in_both_lists() -> list[str]:
 
 
 def gate_manifest(
-    manifest: PluginManifest, disabled: Set[str], enabled: Optional[Set[str]], *,
+    manifest: PluginManifest, disabled: set[str], enabled: Optional[set[str]], *,
     strict: bool = False,
 ) -> ManifestGate:
     """Decide how one winning manifest is handled. Gate order matters: legacy relay refusal, explicit disable,

@@ -12,6 +12,8 @@ import threading
 
 import pytest
 
+from tests.waiting import wait_until
+
 
 @pytest.fixture()
 def ticker_env(tmp_path, monkeypatch):
@@ -237,3 +239,35 @@ def test_gated_out_fail_open_tick_leaves_the_gateway_store_status_alone(tmp_path
     assert ticked == []
     assert True not in beats  # at most the startup liveness beat, never a success
     assert cleared == []
+
+
+class TestDesktopCronTicker:
+    """The dashboard backend fires cron jobs itself only when desktop-spawned."""
+
+    def _client(self):
+        try:
+            from starlette.testclient import TestClient
+        except ImportError:
+            pytest.skip("fastapi/starlette not installed")
+        from hermes_cli.web_server import app
+
+        return TestClient(app)
+
+    def test_ticker_runs_when_desktop(self, monkeypatch, _isolate_hermes_home):
+        import cron.scheduler as sched
+
+        prior = set(threading.enumerate())
+        called = threading.Event()
+        monkeypatch.setattr(sched, "tick", lambda *a, **k: called.set())
+        monkeypatch.setenv("HERMES_DESKTOP", "1")
+        monkeypatch.setenv("HERMES_DASHBOARD_SESSION_TOKEN", "desktop-spawn-token")
+
+        try:
+            with self._client():
+                # Shared 10s observation deadline, not a production timeout.
+                wait_until(called.is_set, what="expected cron tick under a Desktop-owned backend")
+        finally:
+            for thread in set(threading.enumerate()) - prior:
+                if thread.name == "desktop-cron-ticker":
+                    thread.join(5.0)
+                    assert not thread.is_alive()

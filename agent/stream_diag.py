@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +33,7 @@ def stream_diag_init() -> dict[str, Any]:
     }
 
 
-def usage_summary(usage: Any) -> Optional[Dict[str, Any]]:
+def usage_summary(usage: Any) -> Optional[dict[str, Any]]:
     """Flatten a provider usage object to plain ints, or ``None``.
 
     Providers disagree on whether usage is a pydantic model, a dataclass or
@@ -63,7 +63,7 @@ def usage_summary(usage: Any) -> Optional[Dict[str, Any]]:
     }
 
 
-def stream_diag_note_chunk(diag: Dict[str, Any], now: float) -> None:
+def stream_diag_note_chunk(diag: dict[str, Any], now: float) -> None:
     """Record one provider chunk's arrival on *diag*.
 
     Counts EVERY provider chunk, including empty-``choices`` usage and
@@ -91,7 +91,7 @@ def stream_diag_note_chunk(diag: Dict[str, Any], now: float) -> None:
         pass
 
 
-def stream_diag_snapshot(diag: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+def stream_diag_snapshot(diag: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
     """Return a flat, JSON-safe completion record for *diag*, or ``None``.
 
     Shipped on the ``on_stream_end`` observer payload so a telemetry plugin
@@ -122,7 +122,7 @@ def stream_diag_snapshot(diag: Optional[Dict[str, Any]]) -> Optional[Dict[str, A
         return None
 
 
-def stream_diag_capture_response(agent: Any, diag: Dict[str, Any], http_response: Any) -> None:
+def stream_diag_capture_response(agent: Any, diag: dict[str, Any], http_response: Any) -> None:
     """Snapshot headers + HTTP status at stream open (so they survive a drop before the first chunk). Best-effort."""
     if http_response is None or not isinstance(diag, dict):
         return
@@ -325,11 +325,11 @@ __all__ = [
     "buffer_connect_exhausted_notice",
     "connect_exhausted_notice",
     "emit_stream_drop",
-    "stream_diag_note_chunk",
-    "usage_summary",
-    "stream_diag_snapshot",
     "flatten_exception_chain",
     "log_stream_retry",
     "stream_diag_capture_response",
     "stream_diag_init",
+    "stream_diag_note_chunk",
+    "stream_diag_snapshot",
+    "usage_summary",
 ]

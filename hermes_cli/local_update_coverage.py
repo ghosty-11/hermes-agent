@@ -186,7 +186,7 @@ def state_exclusions(runtime: dict, install: Path) -> tuple[Path, ...]:
 
 
 def dependency_coverage(homes: list[Path], install: Path, products: tuple[Path, ...],
-                        runtime: dict, resources: set[Path]) -> "CoverageInventory":
+                        runtime: dict, resources: set[Path]) -> CoverageInventory:
     """Use the same image filters as capture, including transitive exclusions."""
     roots = [home for home in homes if not any(
         home != other and home.is_relative_to(other) for other in homes)]

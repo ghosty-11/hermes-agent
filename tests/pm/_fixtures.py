@@ -20,6 +20,15 @@ import zipfile
 import pytest
 
 
+def windows_account(sid: str) -> str:
+    """How ``icacls`` names a well-known *sid* on this machine: ``BUILTIN\\Users`` is
+    ``VORDEFINIERT\\Benutzer`` on German Windows, so ACL assertions compare against this."""
+    import win32security
+
+    name, domain, _ = win32security.LookupAccountSid(None, win32security.ConvertStringSidToSid(sid))
+    return f"{domain}\\{name}"
+
+
 def _wheel(directory: Path, name: str, version: str = "1.0", requirements=(), extra=None) -> Path:
     """Build a wheel whose bytes depend only on its arguments.
 
@@ -82,7 +91,7 @@ def stage_host_python(python: Path) -> Path:
 
 
 def _run(command, *, cwd: Path, env: dict) -> str:
-    result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True, timeout=60, check=False)
+    result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, check=False)
     assert result.returncode == 0, result.stderr
     return result.stdout.strip()
 
@@ -199,3 +208,20 @@ def build_worker(client, isolated_python, monkeypatch):
         for name in names:
             monkeypatch.setattr(importlib.import_module(module), name, caller_engine)
     return client
+
+
+def owner_generation(monkeypatch, name, root, *, base_python, build) -> Path:
+    """Create a real owner-built dependency generation and return its interpreter.
+
+    This owns PM's private acquisition seam so consumers never import it: the
+    uv toolchain is injected as ``(None, base_python)`` and the actual
+    ``_ensure_generation`` protocol then runs the consumer-supplied *build*
+    under the side-environment lock with no inputs, an empty record and
+    explicit authority. *build* stays consumer behavior, exactly as PM would
+    call it: ``build(generation, base_python) -> Path``.
+    """
+    from pm import _uv, operations
+
+    monkeypatch.setattr(_uv, "_toolchain", lambda **kwargs: (None, base_python))
+    return operations._ensure_generation(name, root, {}, build,
+                                         record={}, explicit=True)

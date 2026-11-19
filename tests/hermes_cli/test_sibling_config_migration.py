@@ -189,7 +189,7 @@ def test_sibling_step_notices_reach_the_update_output(monkeypatch, tmp_path, cap
     (work / "config.yaml").write_text("_config_version: 51\nbrowser:\n  backend: off\n", encoding="utf-8")
     _setup(monkeypatch, tmp_path, active)
     monkeypatch.setenv("HERMES_HOME", str(active))
-    monkeypatch.setattr(update_cmd_config, "_restore_snapshot_safety_nets", lambda _sid: None)
+    monkeypatch.setattr(update_cmd_config, "_restore_snapshot_safety_nets", lambda _sid, *, offline=False: None)
     monkeypatch.setattr("hermes_cli.config.get_missing_env_vars", lambda **_: [])
     monkeypatch.setattr("hermes_cli.config.get_missing_config_fields", lambda: [{"key": "display.new_option"}])
 

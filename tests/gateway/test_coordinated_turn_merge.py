@@ -99,7 +99,7 @@ def _prepare_runner(monkeypatch, store, recorder):
     import gateway.run as gateway_run
     import gateway.run_turn_prepare as gateway_prepare
 
-    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {})
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", dict)
     monkeypatch.setattr(gateway_prepare, "build_session_context", lambda *a, **k: "CTX")
 
     runner = object.__new__(GatewayRunner)
@@ -606,15 +606,16 @@ async def test_local_active_admission_defers_its_exhaustion_reset(monkeypatch):
 
 
 def _turn(platform, published, api_calls, *, live=None):
+    from gateway.turn_context import TurnContext
     turn = object.__new__(TurnRunner)
-    turn._ctx = SimpleNamespace(
+    turn._ctx = TurnContext(
         source=SessionSource(platform=platform, chat_id="chat", user_id="u"),
         mute_notification_reply=False, scheduled_heartbeat=False,
         streaming_tts_consumer_holder=[None], stream_consumer_holder=[None],
         interim_assistant_messages_enabled=False, user_config={},
         resolve_display_setting=lambda *a: None, _run_still_current=lambda: True,
         _voice_ack_guild=[None], _native_slack_task_cards=False, progress_mode="all",
-        session_id="s", progress_queue=None, _status_adapter=SimpleNamespace(),
+        session_id="s", session_key="local:chat", progress_queue=None, _status_adapter_pinned=SimpleNamespace(),
         _status_chat_id="chat", _status_thread_metadata=None,
         _hooks_ref=SimpleNamespace(loaded_hooks=False, emit=_anone), log_queue=None,
     )
@@ -665,7 +666,7 @@ def test_step_and_status_updates_reach_local_viewers(monkeypatch):
     import gateway.run as gateway_run
 
     monkeypatch.setattr(gateway_run, "_prepare_gateway_status_message",
-                        lambda platform, event_type, message: "Working…")
+                        lambda platform, event_type, message, config=None: "Working…")
     published, api_calls = [], []
     turn = _turn(Platform.LOCAL, published, api_calls)
 
@@ -682,7 +683,7 @@ def test_messaging_route_keeps_status_off_the_event_stream(monkeypatch):
     import gateway.run as gateway_run
 
     monkeypatch.setattr(gateway_run, "_prepare_gateway_status_message",
-                        lambda platform, event_type, message: "Working…")
+                        lambda platform, event_type, message, config=None: "Working…")
     published, api_calls = [], []
     turn = _turn(Platform.TELEGRAM, published, api_calls)
 
@@ -697,7 +698,7 @@ def test_local_final_never_duplicates_reasoning(monkeypatch):
     """Local viewers receive reasoning through their event stream: the final answer must not
     carry the projected reasoning block as well."""
     import gateway.run as gateway_run
-    import gateway.session_setting_commands as session_setting_commands
+    from gateway import session_setting_commands
 
     monkeypatch.setattr(gateway_run, "_load_gateway_config",
                         lambda: {"display": {"show_reasoning": True}})
@@ -848,7 +849,7 @@ def _run_turn_envelope(monkeypatch, db, *, session_key, session_id, turn_id,
     runner._resolve_session_agent_runtime = lambda **kw: ("m", {"provider": "custom"})
     runner._resolve_session_reasoning_config = lambda **kw: None
     runner._resolve_session_service_tier = lambda **kw: None
-    runner._resolve_turn_agent_config = lambda message, model, runtime: {"model": model}
+    runner._resolve_turn_agent_config = lambda message, model, runtime, *, tier=None: {"model": model}
     runner._sync_session_model_from_agent = lambda sid, _agent: None
     runner._sync_telegram_topic_binding = lambda source, entry, reason=None: None
     runner._delivery_adapter_for = lambda source: None

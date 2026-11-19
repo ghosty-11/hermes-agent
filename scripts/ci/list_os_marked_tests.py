@@ -77,6 +77,25 @@ def spec_hosts(spec: str) -> frozenset[str]:
     return _SPEC_HOSTS["any"] - hosts if spec.startswith("not ") else hosts
 
 
+def specs_exclude_windows(specs) -> bool:
+    """True when a nonempty set of KNOWN specs provably keeps the item off Windows.
+
+    Mirrors the conftest gate's fail-closed rule: an unknown or dynamic spec is
+    a collection error there, never a skip, so it can never excuse code here
+    either. Every spec must resolve to a known host set (``not X`` counts as
+    known only when ``X`` itself does) and the union of hosts they admit must
+    not contain ``windows``. Keyword arch filters only narrow a spec further,
+    so callers pass positional specs only and ignore arch entirely.
+    """
+    if not specs:
+        return False
+    for spec in specs:
+        leaf = spec.removeprefix("not ").strip()
+        if leaf not in _SPEC_HOSTS or "windows" in spec_hosts(spec):
+            return False
+    return True
+
+
 def file_gates_on(text: str, platform: str) -> bool:
     """True when some spec covers *platform* — or is negated (see module docstring)."""
     return any(

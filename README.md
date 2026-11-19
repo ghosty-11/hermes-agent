@@ -32,6 +32,41 @@ Use any model you want — [Nous Portal](https://portal.nousresearch.com), OpenR
 
 ---
 
+## Downstream runtime contracts
+
+- Chat delivery retains acknowledged message identities and unresolved text separately.
+  A lost acknowledgement never becomes confirmed delivery or permission for an automatic resend.
+  Reply-document sends use the same destination egress gate as other chat sends.
+  Telegram overflow retries drop a rejected reply anchor without dropping the destination topic.
+  Telegram dependency admission reads its declared platform manifest before rebinding update handlers.
+  Rich multipart receipts keep each known piece's identity and text, including legacy-tail fallback.
+  Unresolved pieces remain separate, and only explicit non-delivery proof permits continuation.
+- Execution settlement stores replayable output, not in-process delivery owners.
+  The live event/final bracket and delivery ledger keep that authority. Transient owners never
+  enter the stored execution output, and replaying that output cannot authorize a repeated chat effect.
+- Secret-source publication reconciles against the current process environment.
+  The frozen launch environment keeps its own fetch-start provenance; rollback of a process
+  write must not import a later foreign value into that snapshot.
+  Dropping a held process-write record retires that home's attribution without revoking
+  still-active frozen launch ownership.
+- Load, save, effective config and managed overlays share one model normalizer.
+  Discarded nested field paths are disclosed without their values; explicit provider and
+  endpoint settings retain precedence.
+- Viewing a skill never installs its declared dependencies; the result names the explicit
+  package-manager command instead.
+- Shell snapshots overwrite their owned temporary file under noclobber, so session state
+  such as PATH persists between commands.
+- Interrupted-update repair publishes its complete import closure, including parser,
+  lock-marker helpers and constants. Recovery validates the recorded source and custody
+  before writing the checkout.
+- Node dependency receipts bind the lockfile, workspaces, toolchain and build settings.
+  Disabling network audit requests for offline admission does not change artifact identity.
+- Streaming tracks inserted cursors before display-only code-fence closing. Reset removes
+  the inserted cursor from both initial and edited previews without deleting model text.
+  Without an acknowledged carriage, unresolved text keeps the original source frame rather than
+  display-only fences, inserted cursors or transport chunk separators.
+
+
 ## Quick Install
 
 ### Linux, macOS, WSL2
@@ -50,7 +85,7 @@ Run this in PowerShell:
 iex (irm https://hermes-agent.nousresearch.com/install.ps1)
 ```
 
-The source installer delegates Python 3.14, Node.js, npm, ripgrep, FFmpeg,
+The source installer delegates Python 3.14, Node.js, npm, pnpm, ripgrep, FFmpeg,
 and Python dependencies to PM. If Git is absent, it stages the verified Git
 for Windows archive in Hermes' tool store. It does not replace your system Git.
 See [installation methods](https://hermes-agent.nousresearch.com/docs/getting-started/installation)

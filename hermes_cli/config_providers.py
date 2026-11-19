@@ -8,7 +8,7 @@ so tests patching that module still intercept the call.
 
 import logging
 import re
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Iterator, Optional, Tuple
 from urllib.parse import urlparse
 
 from hermes_cli.route_identity import normalize_route_base_url
@@ -110,6 +110,10 @@ _CAMEL_ALIASES: dict[str, str] = {
     "rateLimitDelay": "rate_limit_delay",
     "sessionAffinityHeader": "session_affinity_header"}
 
+# Every field a provider entry may store its address under (v12 migrations write ``api``).
+ENDPOINT_ADDRESS_FIELDS = ("base_url", "url", "api",
+                           *(camel for camel, snake in _CAMEL_ALIASES.items() if snake == "base_url"))
+
 
 _KNOWN_PROVIDER_KEYS = {
     # ``provider`` duplicates the ``providers.<name>`` mapping key and is unused here, but Hermes'
@@ -119,7 +123,8 @@ _KNOWN_PROVIDER_KEYS = {
     "api_mode", "transport", "model", "default_model", "models", "models_discovered",
     "context_length", "rate_limit_delay", "request_timeout_seconds", "stale_timeout_seconds",
     "discover_models", "extra_body", "extra_headers", "capabilities", "ssl_ca_cert", "ssl_verify",
-    "catalog_provider", "session_affinity_header"}
+    "catalog_provider", "session_affinity_header",
+    "gemini_api"}  # read by the gemini provider plugin (which Gemini API a model's calls use)
 
 
 def _pick_provider_base_url(entry: dict[str, Any], provider_key: str) -> str:
@@ -499,8 +504,8 @@ def get_custom_provider_extra_headers(
 
 def get_custom_provider_session_affinity_header(
     base_url: Optional[str] = None,
-    custom_providers: Optional[List[Dict[str, Any]]] = None,
-    config: Optional[Dict[str, Any]] = None,
+    custom_providers: Optional[list[dict[str, Any]]] = None,
+    config: Optional[dict[str, Any]] = None,
     provider: Optional[str] = None,
 ) -> Optional[str]:
     """Return the configured affinity header for an explicitly identified route."""
@@ -552,20 +557,6 @@ def apply_custom_provider_extra_headers_to_client_kwargs(
     client_kwargs["default_headers"] = merged
 
 
-def get_custom_provider_session_affinity_header(
-    base_url: str,
-    custom_providers: Optional[list[dict[str, Any]]] = None,
-    config: Optional[dict[str, Any]] = None) -> str:
-    """Header NAME declared as ``session_affinity_header`` on the route-matching entry, else "".
-
-    Opt-in per provider (default off): Hermes never ships a session identifier to an endpoint
-    that did not ask for one (#86241).
-    """
-    for entry in _entries_for_route(base_url, custom_providers, config):
-        header = entry.get("session_affinity_header")
-        if isinstance(header, str) and header.strip():
-            return header.strip()
-    return ""
 
 def get_custom_provider_context_length(
     model: str,

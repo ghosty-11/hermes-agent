@@ -29,7 +29,7 @@ def test_installed_lookup_prefers_current_pin_then_recorded_fallback(pm_env, tmp
     shipped = tmp_path / "sealed" / "tools"
     shipped.mkdir(parents=True)
     monkeypatch.setattr(paths, "store_root", lambda: shipped)
-    monkeypatch.setattr(paths, "writable_store_root", lambda: pm_env["runtime"])
+    monkeypatch.setattr(paths, "writable_store_root", lambda project_root=None: pm_env["runtime"])
     assert pm.installed_package("faketool", allow_outdated=True) == original
     original.binary.unlink()
     assert pm.installed_package("faketool", allow_outdated=True) is None

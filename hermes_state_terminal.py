@@ -25,6 +25,9 @@ def compact_result(result, *, user_message=None):
     # The tool schema list rides every turn result for in-process transcript logging; it is the
     # same session-wide copy each turn (tens of KB, more with MCP) and no stored-result reader uses it.
     value.pop('tools', None)
+    # Delivery ownership travels on the live event/final bracket and its own ledger,
+    # not in the persisted/API execution result. Keep the caller's live copy intact.
+    value.pop('_stream_delivery_handoff', None)
     messages = value.get('messages')
     if isinstance(messages, list):
         # Agent results include all previous turns. APIs only project this turn's

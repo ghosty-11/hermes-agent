@@ -77,7 +77,7 @@ def test_acquire_writes_pid_and_start_time(marker):
     assert lock.acquire() is True
     assert lock.acquired is True
 
-    lines = marker.read_text(encoding="utf-8").splitlines()
+    lines = marker.read_text(encoding="utf-8-sig").splitlines()
     assert int(lines[0]) == os.getpid(), (
         "the Electron gate probes this pid for liveness"
     )
@@ -181,7 +181,7 @@ def test_dead_owner_is_reclaimed_not_honored(marker):
 
     lock = UpdateLock(path=marker)
     assert lock.acquire() is True
-    assert int(marker.read_text(encoding="utf-8").splitlines()[0]) == os.getpid()
+    assert int(marker.read_text(encoding="utf-8-sig").splitlines()[0]) == os.getpid()
 
 
 def test_owner_past_the_age_ceiling_is_reclaimed(marker):
@@ -274,7 +274,7 @@ class TestHandoffFromOrchestratingUpdater:
 
         lock.release()
         assert marker.exists(), "the parent still needs its marker after our stage ends"
-        assert int(marker.read_text(encoding="utf-8").splitlines()[0]) == other_pid
+        assert int(marker.read_text(encoding="utf-8-sig").splitlines()[0]) == other_pid
 
     def test_handoff_pid_that_is_not_the_live_holder_grants_nothing(
         self, marker, monkeypatch, other_pid
@@ -307,7 +307,7 @@ class TestHandoffFromOrchestratingUpdater:
         lock = UpdateLock(path=marker)
         assert lock.acquire() is True
         assert lock.acquired is True
-        assert int(marker.read_text(encoding="utf-8").splitlines()[0]) == os.getpid()
+        assert int(marker.read_text(encoding="utf-8-sig").splitlines()[0]) == os.getpid()
 
 
 class TestAncestryHandoff:
@@ -387,7 +387,7 @@ class TestAncestryHandoff:
 
         result = subprocess.run(
             [sys.executable, "-I", "-B", "-c", middle],
-            capture_output=True, text=True, timeout=120,
+            capture_output=True, text=True, timeout=120, check=False,
         )
         assert result.returncode == 0, result.stderr
         assert "ADOPTED" in result.stdout
@@ -424,7 +424,7 @@ class TestAncestryHandoff:
             ) % {"root": str(REPO_ROOT), "marker": str(marker)}
             result = subprocess.run(
                 [sys.executable, "-I", "-S", "-B", "-c", leaf],
-                capture_output=True, text=True, timeout=120,
+                capture_output=True, text=True, timeout=120, check=False,
             )
             assert result.returncode == 0, result.stderr
             assert "REFUSED" in result.stdout

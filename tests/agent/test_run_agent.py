@@ -2076,6 +2076,7 @@ class TestConcurrentToolExecution:
         monkeypatch,
     ):
         from agent import relay_tools, tool_executor
+        from hermes_cli.plugins import PluginManager
 
         seen = []
         dispatched = []
@@ -2101,12 +2102,12 @@ class TestConcurrentToolExecution:
             )
             return {"args": {**kwargs["args"], "second": True}, "source": "second"}
 
-        manager = SimpleNamespace(
-            _middleware={
-                "tool_request": [first, second],
-                "tool_execution": [],
-            }
-        )
+        manager = PluginManager()
+        manager._discovered = True
+        manager._middleware = {
+            "tool_request": [first, second],
+            "tool_execution": [],
+        }
         monkeypatch.setattr("hermes_cli.plugins.get_plugin_manager", lambda: manager)
         monkeypatch.setattr(
             "hermes_cli.plugins.resolve_pre_tool_block",
@@ -3284,7 +3285,7 @@ class TestRunConversation:
 
         assert result["final_response"] == "Recovered on fallback"
         assert result["completed"] is True
-        mock_try_activate_fallback.assert_called_once_with()
+        mock_try_activate_fallback.assert_called_once_with(reason=FailoverReason.content_policy_blocked)
         assert mock_run_codex_stream.call_count == 2
         assert hook_events[0]["error_type"] == "ContentPolicyBlocked"
         assert hook_events[0]["retryable"] is False

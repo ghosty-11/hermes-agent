@@ -13,6 +13,7 @@ import pytest
 
 from gateway import hosted_room_driver as state
 from gateway import hosted_rooms
+from tests.waiting import wait_until
 from tui_gateway.hosted_room_driver import (
     MAX_TERMINAL_TEXT_BYTES,
     ROOM_SESSION_SOURCE,
@@ -422,15 +423,6 @@ def _runtime(
     )
 
 
-def _wait_for(predicate, *, timeout: float = 10.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        time.sleep(0.01)
-    raise AssertionError("condition was not reached before timeout")
-
-
 def test_runtime_uses_unique_process_generation(db: Path):
     first = _runtime(db, FakeSessionRPC())
     second = _runtime(db, FakeSessionRPC())
@@ -455,7 +447,7 @@ def test_queued_task_routes_profile_and_credentials_without_overrides(db: Path):
     runtime = _runtime(db, rpc)
 
     runtime.start()
-    _wait_for(lambda: state.get_task(db, identity)["status"] == "settled")
+    wait_until(lambda: state.get_task(db, identity)["status"] == "settled")
     assert runtime.stop(timeout=5.0)
 
     create = next(params for method, params in rpc.calls if method == "create")
@@ -476,19 +468,23 @@ def test_queued_task_routes_profile_and_credentials_without_overrides(db: Path):
 def test_worker_settles_without_any_client_transport(db: Path):
     identity = _identity()
     _admit(db, identity)
-    runtime = _runtime(db, FakeSessionRPC())
+    # This checks worker settlement, not wall-clock lease expiry.
+    captured_time = time.time()
+    runtime = _runtime(db, FakeSessionRPC(), clock=lambda: captured_time)
 
     runtime.start()
-    _wait_for(
-        lambda: (
-            state.get_task(db, identity)["status"] == "settled"
-            and runtime.status()["cycles"] >= 1
+    try:
+        wait_until(
+            lambda: (
+                state.get_task(db, identity)["status"] == "settled"
+                and runtime.status()["cycles"] >= 1
+            )
         )
-    )
 
-    assert runtime.status()["running"] is True
-    assert runtime.status()["cycles"] >= 1
-    assert runtime.stop(timeout=5.0)
+        assert runtime.status()["running"] is True
+        assert runtime.status()["cycles"] >= 1
+    finally:
+        assert runtime.stop(timeout=5.0)
 
 
 def test_policy_hooks_prepare_and_publish_terminal_idempotently(db: Path):
@@ -508,7 +504,7 @@ def test_policy_hooks_prepare_and_publish_terminal_idempotently(db: Path):
     )
 
     runtime.start()
-    _wait_for(lambda: state.get_task(db, identity)["status"] == "settled")
+    wait_until(lambda: state.get_task(db, identity)["status"] == "settled")
     assert runtime.stop(timeout=5.0)
 
     assert prepared
@@ -537,7 +533,7 @@ def test_transport_resolver_selects_member_transport_without_forking_state(
     )
 
     runtime.start()
-    _wait_for(lambda: state.get_task(db, identity)["status"] == "settled")
+    wait_until(lambda: state.get_task(db, identity)["status"] == "settled")
     assert runtime.stop(timeout=5.0)
 
     assert resolutions
@@ -672,7 +668,7 @@ def test_waiting_room_does_not_block_an_independent_room(tmp_path: Path):
 
     runtime.start()
     assert waiting.submitted.wait(1.0)
-    _wait_for(lambda: state.get_task(db, identities[1])["status"] == "settled")
+    wait_until(lambda: state.get_task(db, identities[1])["status"] == "settled")
     assert state.get_task(db, identities[0])["status"] == "running"
     assert runtime.stop(timeout=5.0)
 
@@ -719,7 +715,7 @@ def test_bounded_scheduler_eventually_runs_later_room(tmp_path: Path):
     )
 
     runtime.start()
-    _wait_for(lambda: state.get_task(db, identity)["status"] == "settled")
+    wait_until(lambda: state.get_task(db, identity)["status"] == "settled")
     assert runtime.stop(timeout=5.0)
 
 
@@ -731,7 +727,7 @@ def test_existing_canonical_session_is_resumed_not_duplicated(db: Path):
     runtime = _runtime(db, rpc)
 
     runtime.start()
-    _wait_for(lambda: state.get_task(db, identity)["status"] == "settled")
+    wait_until(lambda: state.get_task(db, identity)["status"] == "settled")
     assert runtime.stop(timeout=5.0)
 
     assert not [call for call in rpc.calls if call[0] == "create"]
@@ -875,7 +871,7 @@ def test_oversized_terminal_reply_is_bounded_without_waiting_for_deadline(db: Pa
         identity.task_id,
         content="é" * (MAX_TERMINAL_TEXT_BYTES + 100),
     )
-    _wait_for(lambda: state.get_task(db, identity)["status"] == "settled")
+    wait_until(lambda: state.get_task(db, identity)["status"] == "settled")
     assert runtime.stop(timeout=5.0)
 
     result = state.get_task(db, identity)["result"]
@@ -959,7 +955,7 @@ def test_turn_deadline_stops_exact_attempt_and_publishes_durable_failure(db: Pat
     )
 
     runtime.start()
-    _wait_for(lambda: state.get_task(db, identity)["status"] == "failed")
+    wait_until(lambda: state.get_task(db, identity)["status"] == "failed")
     assert runtime.stop(timeout=5.0)
 
     failed = state.get_task(db, identity)
@@ -1008,11 +1004,13 @@ def test_deadline_releases_worker_capacity_for_later_room(tmp_path: Path):
             return result
 
     rpc = FirstRoomStallsRPC(auto_complete=False)
+    captured_time = time.time()  # frozen clock isolates lease expiry; the turn deadline stays monotonic
     runtime = HostedRoomRuntime(
         db_path=db,
         rooms=bindings,
         rpc=rpc,
         turn_lock=RecordingTurnLocks(),
+        clock=lambda: captured_time,
         lease_ttl_seconds=0.4,
         poll_interval_seconds=0.02,
         active_poll_interval_seconds=0.01,
@@ -1021,9 +1019,11 @@ def test_deadline_releases_worker_capacity_for_later_room(tmp_path: Path):
     )
 
     runtime.start()
-    _wait_for(lambda: state.get_task(db, identities[0])["status"] == "failed")
-    _wait_for(lambda: state.get_task(db, identities[1])["status"] == "settled")
-    assert runtime.stop(timeout=5.0)
+    try:
+        wait_until(lambda: state.get_task(db, identities[0])["status"] == "failed")
+        wait_until(lambda: state.get_task(db, identities[1])["status"] == "settled")
+    finally:
+        assert runtime.stop(timeout=5.0)
 
     assert state.get_task(db, identities[0])["result"]["reason_code"] == (
         "turn_deadline_exceeded"
@@ -1338,7 +1338,7 @@ def test_ambiguous_recovery_remains_indeterminate(db: Path):
     runtime = _runtime(db, rpc, clock=clock)
 
     runtime.start()
-    _wait_for(lambda: state.get_task(db, identity)["status"] == "indeterminate")
+    wait_until(lambda: state.get_task(db, identity)["status"] == "indeterminate")
     assert runtime.stop(timeout=5.0)
 
     assert not [call for call in rpc.calls if call[0] == "submit"]
@@ -1464,7 +1464,7 @@ def test_post_submit_observation_failure_preserves_recoverable_outcome(db: Path)
 
     runtime.start()
     assert rpc.submitted.wait(1.0)
-    _wait_for(
+    wait_until(
         lambda: (
             "observation failed after submit"
             in str(runtime.status()["last_error"] or "")
@@ -1473,7 +1473,7 @@ def test_post_submit_observation_failure_preserves_recoverable_outcome(db: Path)
     assert state.get_task(db, identity)["status"] == "running"
     rpc.complete(identity.task_id, content="Recovered after a transient read.")
     runtime.wakeup()
-    _wait_for(lambda: state.get_task(db, identity)["status"] == "settled")
+    wait_until(lambda: state.get_task(db, identity)["status"] == "settled")
     assert runtime.stop(timeout=5.0)
 
     task = state.get_task(db, identity)
@@ -1530,7 +1530,7 @@ def test_transient_remote_stop_failure_stays_pending_and_retries(db: Path):
     assert state.get_task(db, identity)["status"] == "stopping"
     retry_allowed.set()
     runtime.wakeup()
-    _wait_for(lambda: state.get_task(db, identity)["status"] == "cancelled")
+    wait_until(lambda: state.get_task(db, identity)["status"] == "cancelled")
     assert attempts >= 2
     assert runtime.stop(timeout=5.0)
     assert state.get_task(db, identity)["status"] == "cancelled"
@@ -1739,7 +1739,7 @@ def test_restart_harvests_completion_before_retrying_durable_stop(db: Path):
     )
 
     runtime.start()
-    _wait_for(lambda: state.get_task(db, identity)["status"] == "settled")
+    wait_until(lambda: state.get_task(db, identity)["status"] == "settled")
     assert runtime.stop(timeout=5.0)
 
     settled = state.get_task(db, identity)
@@ -1872,7 +1872,7 @@ def test_pending_local_approval_is_reported_with_safe_choices(db: Path):
             "choices": ["once", "session", "always", "deny"],
         }
     runtime.wakeup()
-    _wait_for(lambda: any(action for _room, _member, action in actions))
+    wait_until(lambda: any(action for _room, _member, action in actions))
 
     _room, member, action = next(item for item in actions if item[2] is not None)
     assert member == PROFILE
@@ -1934,7 +1934,7 @@ def test_status_reports_room_blocked_on_unresolved_indeterminate_task(db: Path):
     runtime = _runtime(db, rpc, clock=lambda: now[0])
 
     runtime.start()
-    _wait_for(lambda: ROOM_ID in runtime.status()["blocked_rooms"])
+    wait_until(lambda: ROOM_ID in runtime.status()["blocked_rooms"])
     assert runtime.stop(timeout=5.0)
 
     assert state.get_task(db, identity)["status"] == "indeterminate"
@@ -1963,7 +1963,7 @@ def test_authority_loss_stops_terminal_commit(db: Path):
     )
     rpc.complete(identity.task_id)
     runtime.wakeup()
-    _wait_for(lambda: runtime.status()["last_error"] is not None)
+    wait_until(lambda: runtime.status()["last_error"] is not None)
     assert runtime.stop(timeout=5.0)
 
     assert state.get_task(db, identity)["status"] == "running"
@@ -1978,7 +1978,7 @@ def test_profile_turn_lock_covers_resolve_submit_and_terminal_observation(db: Pa
     runtime = _runtime(db, rpc, locks)
 
     runtime.start()
-    _wait_for(lambda: state.get_task(db, identity)["status"] == "settled")
+    wait_until(lambda: state.get_task(db, identity)["status"] == "settled")
     assert runtime.stop(timeout=5.0)
 
     # Balanced enter/exit pairs on the task's profile only (a loaded runner may run extra cycles).

@@ -207,6 +207,7 @@ async def test_queued_turns_each_show_and_clear_their_own_status(tmp_path, monke
     """Two messages queue behind a running turn in one DM session. Each turn that answers clears its own
     status, and a queued turn shows its status on its own message when it starts, even though a newer
     message already reached the chat by then."""
+    expected = ('first done', 'reply second', 'reply third')
     release = asyncio.Event()
 
     async def held(_event):
@@ -226,11 +227,13 @@ async def test_queued_turns_each_show_and_clear_their_own_status(tmp_path, monke
                                what='a heartbeat after the queued messages')
         release.set()
         await async_wait_until(lambda: executed == ['first', 'second', 'third'], timeout=20, what='all turns ran')
-        await _settle(outgoing)
+        await async_wait_until(lambda: all(text in [a.get('content') for a in _actions(outgoing)
+                                                    if a.get('op') == 'send'] for text in expected),
+                               timeout=10, what='all three replies were delivered')
         actions = _actions(outgoing)
         assert _left_working(actions) == set()
         replies = [next(i for i, a in enumerate(actions) if a.get('op') == 'send' and a.get('content') == text)
-                   for text in ('first done', 'reply second', 'reply third')]
+                   for text in expected]
         spans = zip(('1700000000.000400', '1700000000.000401', '1700000000.000402'), [0] + replies[:2], replies)
         for message_id, begin, end in spans:  # the heartbeats sent while that turn ran
             heartbeats = [a for a in actions[begin:end] if a.get('op') == 'typing' and a.get('content') != '']

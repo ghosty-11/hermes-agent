@@ -187,7 +187,7 @@ class StreamDeliveryHandoff:
 
 def normalize_delivery_result(receipt: SendResult, *,
                               exception: BaseException | None = None) -> SendResult:
-    """Retain uncertainty from timeouts that may have reached the platform."""
+    """Normalize native transport evidence and retain possibly delivered timeouts."""
     from gateway.platforms.base import _delivery_failure_error
     if receipt.success:
         return receipt
@@ -196,6 +196,12 @@ def normalize_delivery_result(receipt: SendResult, *,
     error = _delivery_failure_error(receipt).lower()
     kind = (receipt.error_kind or "").lower()
     raw = receipt.raw_response if isinstance(receipt.raw_response, dict) else {}
+    if raw.get("delivery_uncertain") is True:
+        return replace(receipt, raw_response={**raw, "delivery_ambiguous": True})
+    if raw.get("delivery_ambiguous") is True:
+        return receipt
+    if raw.get("never_sent") is True:
+        return replace(receipt, raw_response={**raw, "delivery_ambiguous": False})
     if raw.get("delivery_ambiguous") is False:
         return receipt
     if not isinstance(exception, TimeoutError) and not (
@@ -359,14 +365,20 @@ def delivery_handoff_from_receipt(
     # appended by this consumer. Never strip a model-authored lookalike.
     if appended_cursor and model == attempted_content:
         model = model[:-len(cursor)]
+    ambiguous = bool(raw.get("ambiguous") or raw.get("delivery_ambiguous") or
+                     (not resolve_attempt and prior_raw.get("delivery_ambiguous")))
     if later_chunks:
         model = "\n".join(part for part in (model, *later_chunks) if part)
+    if ambiguous and not carriages and attempted_content is not None and remainder == attempted_content:
+        # No carriage confirms any model bytes. Keep the source frame, not its
+        # cursor/fence-decorated attempt or transport chunk separators.
+        model = source_content
+        explicit_attachment = raw.get("attachment_remaining_content")
+        attachment = explicit_attachment if isinstance(explicit_attachment, str) else ""
     owed = model + ("\n" if model and attachment and not attachment.startswith(("\n", " ")) else "") + attachment
     transport_chunks = raw.get("transport_chunks")
     if transport_chunks is None and previous and owed == previous.owed:
         transport_chunks = prior_raw.get("transport_chunks")
-    ambiguous = bool(raw.get("ambiguous") or raw.get("delivery_ambiguous") or
-                     (not resolve_attempt and prior_raw.get("delivery_ambiguous")))
     content_covered = bool(previous and previous.complete and refused_replacement
                            and not owed and not ambiguous)
     aggregate = replace(

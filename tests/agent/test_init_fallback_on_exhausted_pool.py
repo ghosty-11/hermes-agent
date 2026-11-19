@@ -158,9 +158,9 @@ def test_init_tries_fallback_for_every_exempt_primary(primary_provider):
         return None, None  # primary resolves nothing
 
     with patch("agent.auxiliary_client.resolve_provider_client", side_effect=fake_resolve), \
-         patch("run_agent.get_tool_definitions", return_value=_make_tool_defs()), \
-         patch("run_agent.check_toolset_requirements", return_value={}), \
-         patch("run_agent.OpenAI", return_value=MagicMock()):
+         patch("model_tools.get_tool_definitions", return_value=_make_tool_defs()), \
+         patch("model_tools.check_toolset_requirements", return_value={}), \
+         patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()):
 
         agent = AIAgent(
             provider=primary_provider,

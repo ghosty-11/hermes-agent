@@ -32,7 +32,7 @@ def test_component_job_pause_retains_pin_and_stops_sequence(client, monkeypatch,
     monkeypatch.setattr("pm.client.is_runtime", lambda: True)
     root = tmp_path / "store"
     lock_path = tmp_path / "lock.json"
-    monkeypatch.setattr(paths, "store_root", lambda: root)
+    monkeypatch.setattr(paths, "store_root", lambda project_root=None: root)
     monkeypatch.setattr(paths, "lockfile_path", lambda: lock_path)
     monkeypatch.setattr(lm, "_runtime_section", lambda: {"backend": "cpu"})
     target = pm.current_target()

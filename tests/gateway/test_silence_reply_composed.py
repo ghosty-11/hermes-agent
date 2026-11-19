@@ -3,11 +3,11 @@
 External provider and platform IO are doubles; the agent loop, tool execution,
 result finalizer, TurnRunner and final warning/deduplication decision are real.
 """
+import asyncio
 from unittest.mock import MagicMock
 
 import pytest
 
-import gateway.run as gateway_run
 import hermes_yaml as yaml
 import run_agent
 from gateway.config import Platform
@@ -61,11 +61,19 @@ async def test_real_loop_silence_delivery(monkeypatch, tmp_path, real_loop, plat
     entry = runner.session_store.get_or_create_session.return_value
     entry.session_key, entry.session_id, entry.platform, entry.chat_type = key, real_loop.sid, platform, "dm"
     event = MessageEvent(text="when is my meeting?", source=source, message_id="m1", reply_expected=True)
-    reply = await runner._handle_message_with_agent(event, source, key, 1)
+    async def completion(current):
+        return await runner._handle_message_with_agent(current, source, key, 1)
+
+    adapter.gateway_runner = runner
+    adapter.set_message_handler(completion)
+    interrupt = asyncio.Event()
+    interrupt._hermes_run_generation = 1
+    adapter._active_sessions[key] = interrupt
+    await adapter._process_message_background(event, key)
     sent = [call["content"] for call in adapter.sent]
     if housekeeping:
-        assert not any(WARNING in text for text in sent + [reply or ""])
-        assert sent.count(ANSWER) + int(reply == ANSWER) == 1
+        assert not any(WARNING in text for text in sent)
+        assert sent.count(ANSWER) == 1
     else:
-        assert WARNING in (reply or "")
+        assert any(WARNING in text for text in sent)
     assert not script, "the real agent must consume the entire scripted provider sequence"

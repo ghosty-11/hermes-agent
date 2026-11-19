@@ -229,11 +229,13 @@ def test_concurrent_commands_keep_acknowledged_enables(plugin_world, sibling_pro
                 f"sys.path.insert(0, {str(checkout)!r}); from pm import client, paths; "
                 f"paths.repo_root = lambda: Path({str(world.core)!r}); "
                 f"paths.lockfile_path = lambda: Path({str(world.root / 'lock.json')!r})\n"
-                "def ready(worker, **kwargs):\n"
+                "request = client._request\n"
+                "def ready(operation, arguments, **kwargs):\n"
                 "    print('READY', flush=True)\n"
                 "    assert sys.stdin.readline().strip() == 'go'\n"
-                f"    return {command!r}\n"
-                "client.runtime_command = ready\n"
+                "    return request(operation, arguments, **kwargs)\n"
+                "client._request = ready\n"
+                f"client.runtime_command = lambda worker, **kwargs: {command!r}\n"
                 "from hermes_cli.plugins_cmd import cmd_enable\n"
                 "from hermes_cli.plugins_admission import AdmissionRefused\n"
                 "try:\n"
@@ -245,8 +247,8 @@ def test_concurrent_commands_keep_acknowledged_enables(plugin_world, sibling_pro
             processes.append(subprocess.Popen([sys.executable, "-I", "-B", "-c", script],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 env={**os.environ, "HERMES_HOME": str(home)}))
-        # Both commands have reached the worker launch (after the old stale
-        # read). Release one all the way through publication, then the other.
+        # Both commands read the old selection before the exclusive PM writer claim.
+        # Release one through publication, then let the stale second request proceed.
         ready = queue.Queue()
         for process in processes:
             threading.Thread(target=lambda proc=process: ready.put(proc.stdout.readline().strip()), daemon=True).start()

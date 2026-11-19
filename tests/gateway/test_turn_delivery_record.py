@@ -262,7 +262,7 @@ class TestProcessMessageBackgroundRuntimeLane:
 
 class TestNotifyTurnErrorSanitized:
     @pytest.mark.asyncio
-    async def test_notice_carries_exception_class_only(self, monkeypatch):
+    async def test_notice_withholds_endpoint_and_credential(self, monkeypatch):
         """The delivery lane's last-resort error notice must not forward raw exception
         text to the chat (SDK errors can embed URLs with tokens, paths); detail stays in
         the log, matching the agent-turn error path's policy."""
@@ -284,7 +284,6 @@ class TestNotifyTurnErrorSanitized:
         err = ConnectionError(
             "GET https://api.example.com/v1/chat?token=sk-secret-123 failed: 502 Bad Gateway")
         await adapter._notify_turn_error(event, err)
-        assert sent and "ConnectionError" in sent[0]
         assert "sk-secret-123" not in sent[0]
         assert "api.example.com" not in sent[0]
 

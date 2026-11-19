@@ -52,14 +52,14 @@ assert result.returncode == 0, result.stdout + result.stderr
 print(result.stdout)
 """
     probe = tmp_path / "probe.py"
-    probe.write_text("import json, truststore; print(json.dumps({'tls': truststore.__file__}))")
+    probe.write_text("import json, truststore; print(json.dumps({'tls': truststore.__file__}))", encoding="utf-8")
     command = [sys.executable, "-I", "-S", "-c", code, str(stage), str(probe)]
-    result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=180, check=False)
+    result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert Path(json.loads(result.stdout)["tls"]).is_relative_to(home)
     assert "Preparing the isolated Hermes runtime" in result.stderr
     assert "must-not-fetch.invalid" not in result.stderr
-    warm = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30, check=False)
+    warm = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False)
     assert warm.returncode == 0, warm.stdout + warm.stderr
     assert "Preparing the isolated Hermes runtime" not in warm.stderr
     assert warm.stdout == result.stdout
@@ -138,7 +138,7 @@ def test_pm_cli_verifies_tls_with_platform_trust(tmp_path, monkeypatch):
     # Inject missing OpenSSL defaults, not a fake platform. Only truststore's
     # real Linux CA discovery can find the test CA; urllib alone must reject it.
     package = repo / "pm" / "tls_fixture.py"
-    package.write_text("from pm import Package, register\n@register\nclass Tool(Package):\n    name = 'tls-test'\n")
+    package.write_text("from pm import Package, register\n@register\nclass Tool(Package):\n    name = 'tls-test'\n", encoding="utf-8")
     driver = """
 import runpy, ssl, sys
 import truststore._openssl as platform_tls
@@ -151,7 +151,12 @@ sys.argv[0] = script
 # Register only the fixture package; the real entrypoint owns TLS activation.
 module = runpy.run_path(script, run_name='tls_entrypoint_test')
 import pm.tls_fixture
-raise SystemExit(module['main']())
+from pm.writer_claim import writer_claim
+# The owning parent (pm.runtime.run_cli) holds the writer claim around launch; enter the
+# same native owner context before handing control to the entrypoint, which joins it
+# inherited-only exactly as a spawned launch child does.
+with writer_claim():
+    raise SystemExit(module['main']())
 """
     env = runtime_environment()
     env.pop("SSL_CERT_FILE", None)

@@ -51,18 +51,19 @@ def test_install_selection_is_committed_only_after_its_tree_is_flushed(tmp_path,
 
 
 def test_side_environment_selection_is_committed_only_after_its_tree_is_flushed(tmp_path, monkeypatch):
-    from pm import _uv, operations
+    from pm import operations
+    from pm.environments import venv_python
+    from tests.pm._fixtures import owner_generation
 
     base = tmp_path / "base" / "python"
     base.parent.mkdir()
     base.touch()
-    monkeypatch.setattr(_uv, "_toolchain", lambda **kwargs: (None, base))
     root = tmp_path / "side"
     built: list = []
 
     def build(generation, base_python):
         environment = generation / "venv"
-        python = operations._python(environment)
+        python = venv_python(environment)
         python.parent.mkdir(parents=True)
         python.touch()
         (environment / "pyvenv.cfg").write_text("home = fixture\n", encoding="utf-8")
@@ -70,7 +71,7 @@ def test_side_environment_selection_is_committed_only_after_its_tree_is_flushed(
         return python
 
     flushes = _flush_probe(monkeypatch, lambda: bool(built) and not (root / "active.json").exists())
-    python = operations._ensure_generation("proof", root, {}, build, record={}, explicit=True)
+    python = owner_generation(monkeypatch, "proof", root, base_python=base, build=build)
 
     assert flushes == [True], "the tree must be flushed after it is complete and before it is selected"
     assert operations.environment_python("proof", root=root) == python

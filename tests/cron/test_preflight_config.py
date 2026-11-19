@@ -20,6 +20,7 @@ import json
 import pytest
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
@@ -67,7 +68,7 @@ class _AuthErrorFactory:
 
 def _run_job_patched(job, tmp_path, *, resolve=None, skill_view=None,
                      run_job_kwargs=None):
-    """Drive run_job with the standard cron-test seams patched.
+    """Drive run_job inside its owning execution with the standard test seams.
 
     Returns (success, output, final_response, error, agent_constructed).
     """
@@ -104,9 +105,22 @@ def _run_job_patched(job, tmp_path, *, resolve=None, skill_view=None,
         with ExitStack() as stack:
             for p in patches:
                 stack.enter_context(p)
-            success, output, final_response, error = run_job(
-                job, **(run_job_kwargs or {})
-            )
+            from gateway import session_cron
+            from hermes_state_registry import acquire, release
+
+            db = acquire(tmp_path / "state.db")
+            session_id = "preflight-" + job["id"]
+            if db.get_session(session_id) is None:
+                db.create_session(session_id, source="cron")
+            kwargs = dict(run_job_kwargs or {})
+            execution_id = kwargs.setdefault("execution_id", "preflight-fire")
+            token = session_cron.bind_execution(
+                SimpleNamespace(db=db), session_id, job["id"], execution_id)
+            try:
+                success, output, final_response, error = run_job(job, **kwargs)
+            finally:
+                session_cron._execution.reset(token)
+                release(db)
         agent_constructed = mock_agent_cls.called
     return success, output, final_response, error, agent_constructed
 
@@ -388,7 +402,7 @@ class TestDeliveryPlatform:
             cron_jobs.save_jobs([job])
             with patch("gateway.config.load_gateway_config",
                        return_value=empty_connected):
-                success, output, final_response, error, agent_constructed = \
+                success, output, _final_response, error, agent_constructed = \
                     _run_job_patched(
                         job, tmp_path,
                         run_job_kwargs={
@@ -411,7 +425,7 @@ class TestDeliveryPlatform:
             cron_jobs.save_jobs([job])
             with patch("gateway.config.load_gateway_config",
                        return_value=empty_connected):
-                success, output, final_response, error, agent_constructed = \
+                success, output, _final_response, error, agent_constructed = \
                     _run_job_patched(
                         job, tmp_path,
                         run_job_kwargs={
@@ -431,7 +445,7 @@ class TestDeliveryPlatform:
             cron_jobs.save_jobs([job])
             with patch("gateway.config.load_gateway_config",
                        return_value=empty_connected):
-                success, output, final_response, error, agent_constructed = \
+                success, _output, _final_response, error, agent_constructed = \
                     _run_job_patched(job, tmp_path)
 
         assert agent_constructed is False

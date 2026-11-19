@@ -23,7 +23,7 @@ import time
 from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Optional
 from urllib.parse import urlsplit, urlunsplit
 
 # Profile-scoped read (adapter startup, Slack pattern #59739): a scoped read honors the profile's own
@@ -336,7 +336,7 @@ def _resolve_cli_path(configured: str = "") -> str:
     return str(fallback) if fallback.is_file() else ""
 
 
-def _credentials_candidates(extra: Optional[dict] = None) -> List[Path]:
+def _credentials_candidates(extra: Optional[dict] = None) -> list[Path]:
     from gateway.platform_configuration import buzz_credentials_candidates
     return list(buzz_credentials_candidates(extra or {}, _get_scoped_secret,
                                             multiplex_active=_is_multiplex_active(),

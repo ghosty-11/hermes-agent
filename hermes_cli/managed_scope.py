@@ -13,7 +13,7 @@ import logging
 import os
 import threading
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Optional
 
 
 # Stale-module bridge: this module binds ``utils`` names at import time, so a fresh
@@ -64,19 +64,26 @@ def invalidate_managed_cache() -> None:
         _ENV_CACHE.clear()
 
 
-def _cached_read(path: Path, cache: Dict[str, tuple], parse, *, strict: bool = False):
-    """Stat-keyed read; strict readers refuse unreadable or invalid input."""
+def _cached_read(path: Path, cache: dict[str, tuple], parse, *, strict: bool = False):
+    """Shared stat-signature-keyed read; returns a deepcopy of the parsed value.
+
+    ``None`` when the file is absent or fails to parse (fail-open). A parse failure is logged
+    LOUDLY — the admin needs to know their policy isn't applied — but never raises, so a malformed
+    managed file can't brick startup. *strict* re-raises read/parse failures for a security gate
+    that must fail closed instead, and only a missing file reads as absent: a dangling link or
+    unreadable metadata is failed inspection, never absence.
+    """
     if strict:
         from hermes_cli.config_paths import strict_file_present
         return parse(path) if strict_file_present(path) else None
     try:
         st = path.stat()
     except FileNotFoundError:
-        return None
+        return None  # absent
     except OSError:
         if strict:
             raise
-        return None  # absent
+        return None
     key = file_cache_version(path, st)
     path_key = str(path)
     with _CACHE_LOCK:
@@ -98,7 +105,7 @@ def _cached_read(path: Path, cache: Dict[str, tuple], parse, *, strict: bool = F
     return parsed
 
 
-def _load_managed_file(name: str, cache: Dict[str, tuple], parse, *, strict: bool = False) -> dict:
+def _load_managed_file(name: str, cache: dict[str, tuple], parse, *, strict: bool = False) -> dict:
     managed_dir = get_managed_dir(strict=True) if strict else get_managed_dir()
     if managed_dir is None:
         return {}
@@ -110,24 +117,26 @@ def _load_managed_file(name: str, cache: Dict[str, tuple], parse, *, strict: boo
 
 
 def load_managed_config(*, strict: bool = False) -> dict:
-    """Parsed administrator config; strict reads refuse failed inspection. Always {} under a config
-    backend that takes config and locks from elsewhere (remote mode, D18; boot warns about the file)."""
+    """Parsed administrator config; strict reads refuse failed inspection (unreadable, dangling,
+    or non-mapping input) instead of returning {}. Otherwise fail-open: {} when absent/malformed.
+    Always {} under a config backend that takes config and locks from elsewhere (remote mode, D18;
+    boot warns about the file)."""
     from hermes_cli.config_backend import get_config_backend
 
     if not get_config_backend().honors_managed_config():
         return {}
     return _load_managed_file(
-        "config.yaml", _CONFIG_CACHE, lambda p: fast_safe_load(p.read_text(encoding="utf-8-sig")),
+        "config.yaml", _CONFIG_CACHE, lambda p: fast_safe_load(p.read_text(encoding="utf-8-sig")) or {},
         strict=strict,
     )
 
 
-def load_managed_env(*, strict: bool = False) -> Dict[str, str]:
+def load_managed_env(*, strict: bool = False) -> dict[str, str]:
     """Parsed managed environment; strict reads refuse failed inspection."""
     return _load_managed_file(".env", _ENV_CACHE, _parse_managed_env, strict=strict)
 
 
-def _parse_managed_env(path: Path) -> Dict[str, str]:
+def _parse_managed_env(path: Path) -> dict[str, str]:
     from agent.secret_scope import _parse_env_text
 
     return _parse_env_text(path.read_text(encoding="utf-8-sig"))
@@ -146,7 +155,8 @@ def apply_managed_overlay(config: dict, *, strict: bool = False) -> dict:
         managed = load_managed_config(strict=True) if strict else load_managed_config()
         if not managed:
             return config
-        from hermes_cli.config_primitives import _deep_merge, _expand_env_vars, _normalize_root_model_keys
+        from hermes_cli.config_model_section import _normalize_root_model_keys
+        from hermes_cli.config_primitives import _deep_merge, _expand_env_vars
         managed_expanded = _normalize_root_model_keys(_expand_env_vars(managed))
         # _normalize_root_model_keys only promotes the string when root provider/base_url
         # keys exist to migrate; handle the bare case here (matches cli.py) so _deep_merge
@@ -155,7 +165,7 @@ def apply_managed_overlay(config: dict, *, strict: bool = False) -> dict:
             managed_expanded = dict(managed_expanded)
             managed_expanded["model"] = {"default": managed_expanded["model"]}
         return _deep_merge(config, managed_expanded)
-    except Exception:  # noqa: BLE001 — ordinary runtime must remain available
+    except Exception:  # ordinary runtime must remain available
         if strict:
             raise
         logger.warning("managed scope: failed to apply config overlay", exc_info=True)

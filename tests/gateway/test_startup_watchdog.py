@@ -353,7 +353,7 @@ class TestProgressLease:
         deadline = time.monotonic() + 2
         while not dump_path.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
-        record = json.loads(dump_path.read_text(encoding="utf-8").splitlines()[0])
+        record = json.loads(dump_path.read_text(encoding="utf-8-sig").splitlines()[0])
         assert record["lease_count"] >= 1
         assert record["last_lease_phase"] == "brief_phase"
 
@@ -375,7 +375,7 @@ class TestFire:
         while not dump_path.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         assert dump_path.exists()
-        content = dump_path.read_text(encoding="utf-8")
+        content = dump_path.read_text(encoding="utf-8-sig")
         record = json.loads(content.splitlines()[0])
         assert record["tag"] == "startup_watchdog.fired"
         assert record["exit_code"] == SERVICE_RESTART_EXIT_CODE
@@ -497,16 +497,49 @@ class TestBoundedExit:
 
     def test_escort_stands_down_when_fire_completes(self, exit_capture, monkeypatch):
         """When forensics complete normally the escort must NOT double-exit:
-        it observes _fire_done and returns."""
+        it observes _fire_done and returns.
+
+        Causality: the _sleep seam parks the escort on a test-owned event
+        until the real synchronous fire path has completed, so fire-first
+        must yield exactly one exit; a second 75 would mean the escort
+        exited before observing _fire_done.
+        """
+        escort_entered = threading.Event()
+        release_escort = threading.Event()
+        # One-element capture of the actual escort Thread (filled by _sleep).
+        escort_threads: list[threading.Thread] = []
+
+        def _gate_escort(_seconds):
+            escort_threads.append(threading.current_thread())
+            escort_entered.set()
+            # Park off the real timer; only release_escort lets it proceed.
+            release_escort.wait()
+
         monkeypatch.setattr(
-            StartupWatchdogHandle, "_sleep", staticmethod(lambda s: time.sleep(0.5))
+            StartupWatchdogHandle, "_sleep", staticmethod(_gate_escort)
         )
-        handle = arm_startup_watchdog(timeout_s=0.1)
-        assert handle is not None
-        assert exit_capture.fired.wait(timeout=5)
-        # Give the escort time to wake and observe _fire_done.
-        time.sleep(0.8)
-        assert exit_capture.codes == [SERVICE_RESTART_EXIT_CODE]
+        handle = StartupWatchdogHandle(
+            timeout_s=0.1, exit_code=SERVICE_RESTART_EXIT_CODE
+        )
+        try:
+            handle._fire()
+            # If the escort thread failed to start, this assertion fails and
+            # the cleanup below cannot mask it.
+            assert escort_entered.wait(timeout=5)
+            # Fire completed first: exactly the fire path's single exit.
+            assert exit_capture.codes == [SERVICE_RESTART_EXIT_CODE]
+            release_escort.set()
+            escort_threads[0].join(timeout=5)
+            assert not escort_threads[0].is_alive()
+            # Stand-down: still exactly one exit, no escort double-fire.
+            assert exit_capture.codes == [SERVICE_RESTART_EXIT_CODE]
+        finally:
+            # Always release and drain a captured escort before monkeypatch
+            # teardown — otherwise it could reach the REAL os._exit after
+            # teardown and kill the test run.
+            release_escort.set()
+            if escort_threads:
+                escort_threads[0].join(timeout=5)
 
 
 

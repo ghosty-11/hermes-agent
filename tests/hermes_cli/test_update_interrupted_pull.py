@@ -175,7 +175,7 @@ def test_restore_runs_the_installers_store_git_when_path_has_none(checkout, monk
     staged.write_text(f'#!/bin/sh\necho "$@" >> "{calls}"\nexec "{real_git}" "$@"\n', encoding="utf-8")
     staged.chmod(0o755)
     with monkeypatch.context() as windows:
-        windows.setattr(pm.paths, "store_root", lambda: store)
+        windows.setattr(pm.paths, "store_root", lambda project_root=None: store)
         windows.setattr(pm, "current_target", lambda: "win32-x64")
         windows.setenv("PATH", str(tmp_path / "no-git-here"))
         assert er.restore_interrupted_pull(root) is True
@@ -725,7 +725,7 @@ def test_an_unmarked_rollback_that_fails_never_reports_the_install_unchanged(che
     root, a, b = checkout
     _git(root, "reset", "-q", "--hard", b)
     er.interrupted_pull_marker(root).mkdir()
-    monkeypatch.setattr(update_cmd, "_validate_critical_files_syntax", lambda _root: (False, "utils.py", "SyntaxError"))
+    monkeypatch.setattr(update_cmd._commit, "tree_syntax_error", lambda _root, _files: ("utils.py", "SyntaxError"))
     real = update_cmd._git_run
 
     def hard_reset_fails(git_cmd, args, *rest, **kw):

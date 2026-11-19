@@ -4,6 +4,7 @@ The provider streams the reply beside a housekeeping tool, then a bare marker. O
 provider and the platform IO are doubles; the agent loop, tool execution, finalizer,
 TurnRunner, stream consumer and the final send/dedupe decision are real.
 """
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -128,11 +129,19 @@ async def test_streamed_reply_then_marker_shows_the_reply_once(monkeypatch, tmp_
     entry.session_key, entry.session_id, entry.platform, entry.chat_type = key, real_loop.sid, platform, "dm"
     event = MessageEvent(text="when is my meeting?", source=source, message_id="m0", reply_expected=True)
 
-    reply = await runner._handle_message_with_agent(event, source, key, 1)
+    async def completion(current):
+        return await runner._handle_message_with_agent(current, source, key, 1)
+
+    adapter.gateway_runner = runner
+    adapter.set_message_handler(completion)
+    interrupt = asyncio.Event()
+    interrupt._hermes_run_generation = 1
+    adapter._active_sessions[key] = interrupt
+    await adapter._process_message_background(event, key)
 
     assert not script, "the real agent must consume the whole streamed provider script"
-    shown = adapter.visible() + ([reply] if reply else [])
-    assert shown == [expected], (adapter.sent, adapter.edits, adapter.deleted, reply)
+    shown = adapter.visible()
+    assert shown == [expected], (adapter.sent, adapter.edits, adapter.deleted)
     history = real_loop.db.get_messages_as_conversation(real_loop.sid)
     assert history[-1]["content"] == expected
     assert not any(WARNING in text or "NO_REPLY" in text for text in shown)

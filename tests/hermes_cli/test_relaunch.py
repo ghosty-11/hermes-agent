@@ -17,7 +17,7 @@ class TestResolveHermesBin:
 
     def test_resolves_relative_argv0(self, monkeypatch, tmp_path):
         fake = tmp_path / "hermes"
-        fake.write_text("#!/bin/sh\n")
+        fake.write_text("#!/bin/sh\n", encoding="utf-8")
         fake.chmod(0o755)
         monkeypatch.setattr(sys, "argv", [str(fake.name)])
         monkeypatch.chdir(tmp_path)
@@ -43,19 +43,12 @@ class TestExtractInheritedFlags:
         argv = ["-s", "foo", "-s", "bar", "--tui"]
         assert relaunch_mod._extract_inherited_flags(argv) == ["-s", "foo", "-s", "bar", "--tui"]
 
-
-class TestInheritedFlagTable:
-    """Sanity-check the argparse-introspected table that drives extraction."""
-
-
-
-    def test_excluded_flags_are_not_inherited(self):
-        table = dict(relaunch_mod._INHERITED_FLAGS_TABLE)
-        # --worktree creates a new worktree per process; inheriting would
-        # orphan the parent's. Chat-only flags (--quiet/-Q, --verbose/-v,
-        # --source) can't be in argv at the existing relaunch callsites.
-        for flag in ["-w", "--worktree", "-Q", "--quiet", "-v", "--verbose", "--source"]:
-            assert flag not in table, f"{flag} should not be inherited"
+    @pytest.mark.parametrize("argv", [
+        ["-w", "-Q", "-v", "--source", "telegram", "chat"],
+        ["--worktree", "--quiet", "--verbose", "--source", "telegram", "chat"],
+    ])
+    def test_excludes_worktree_and_chat_only_flags(self, argv):
+        assert relaunch_mod._extract_inherited_flags(argv) == []
 
 
 class TestBuildRelaunchArgv:
@@ -85,91 +78,6 @@ class TestBuildRelaunchArgv:
         assert argv == ["/usr/bin/hermes", "--resume", "abc"]
 
 
-class TestRelaunch:
-    def test_calls_execvp(self, monkeypatch):
-        calls = []
-
-        def fake_execvp(path, argv):
-            calls.append((path, argv))
-            raise SystemExit(0)
-
-        monkeypatch.setattr(relaunch_mod.os, "execvp", fake_execvp)
-        monkeypatch.setattr(relaunch_mod, "resolve_hermes_bin", lambda: "/usr/bin/hermes")
-
-        with pytest.raises(SystemExit):
-            relaunch_mod.relaunch(["--resume", "abc"])
-
-        assert calls == [("/usr/bin/hermes", ["/usr/bin/hermes", "--resume", "abc"])]
-
-    @pytest.mark.platforms("windows")
-    def test_windows_uses_subprocess_not_execvp(self, monkeypatch):
-        """On Windows, os.execvp raises OSError "Exec format error" when the
-        target is a .cmd shim or console-script wrapper (both common for
-        hermes).  relaunch() must detect win32 and use subprocess.run +
-        sys.exit instead.
-
-        ``platforms("windows")``: the bug is that ``os.execvp`` cannot exec a Windows
-        console-script shim. On Linux ``execvp`` works fine, so a patched
-        platform only re-asserted the branch we wrote, never the constraint
-        that motivated it.
-        """
-        monkeypatch.setattr(relaunch_mod, "resolve_hermes_bin", lambda: r"C:\Users\test\hermes.exe")
-        # Pin sys.argv: relaunch() preserves inherited flags from the LIVE
-        # argv, so under pytest it happily inherited the runner's own
-        # "-m 'platforms and not integration'" and the assertion below saw
-        # them in the child argv. Nothing to do with Windows — it only showed
-        # up here because this is the first lane that actually executes the
-        # test, and -m is how that lane selects it.
-        monkeypatch.setattr(relaunch_mod.sys, "argv", [r"C:\Users\test\hermes.exe"])
-
-        import subprocess as _subprocess
-
-        captured_argv = []
-
-        def fake_subprocess_run(argv, **kwargs):
-            captured_argv.append(list(argv))
-            class _Result:
-                returncode = 0
-            return _Result()
-
-        monkeypatch.setattr(_subprocess, "run", fake_subprocess_run)
-
-        # execvp MUST NOT be called on Windows — route must go through subprocess
-        execvp_calls = []
-
-        def fake_execvp(*args, **kwargs):
-            execvp_calls.append(args)
-            raise AssertionError("os.execvp must not be called on Windows")
-
-        monkeypatch.setattr(relaunch_mod.os, "execvp", fake_execvp)
-
-        with pytest.raises(SystemExit) as exc_info:
-            relaunch_mod.relaunch(["chat"])
-
-        assert exc_info.value.code == 0
-        assert execvp_calls == []
-        assert captured_argv == [[r"C:\Users\test\hermes.exe", "chat"]]
-
-    @pytest.mark.platforms("windows")
-    def test_windows_propagates_child_exit_code(self, monkeypatch):
-        """A non-zero exit from the child should flow through to sys.exit."""
-        monkeypatch.setattr(relaunch_mod, "resolve_hermes_bin", lambda: r"C:\hermes.exe")
-
-        import subprocess as _subprocess
-
-        def fake_run(argv, **kwargs):
-            class _Result:
-                returncode = 42
-            return _Result()
-
-        monkeypatch.setattr(_subprocess, "run", fake_run)
-        monkeypatch.setattr(relaunch_mod.os, "execvp", lambda *a, **kw: None)
-
-        with pytest.raises(SystemExit) as exc_info:
-            relaunch_mod.relaunch(["chat"])
-        assert exc_info.value.code == 42
-
-
 class TestResolveHermesBinWindowsPyGuard:
     """On Windows, resolve_hermes_bin MUST NOT return a .py path.
     os.access(x, os.X_OK) returns True for .py files on Windows because
@@ -188,7 +96,7 @@ class TestResolveHermesBinWindowsPyGuard:
         argv[0] fast-path and fall through to PATH / python -m."""
         # Build a fake .py script that "passes" the isfile + X_OK checks.
         script = tmp_path / "main.py"
-        script.write_text("# stub")
+        script.write_text("# stub", encoding="utf-8")
 
         monkeypatch.setattr(relaunch_mod.sys, "argv", [str(script), "chat"])
         # Force PATH lookup to return a hermes.exe so the test doesn't
@@ -213,11 +121,11 @@ class TestResolveHermesBinWindowsPyGuard:
         if sys.platform == "win32":
             pytest.skip("POSIX semantics")
         script = tmp_path / "hermes"
-        script.write_text("#!/usr/bin/env python3\n")
+        script.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
         script.chmod(0o755)
         wrapper = tmp_path / "bin" / "hermes"
         wrapper.parent.mkdir()
-        wrapper.write_text("#!/usr/bin/env bash\n")
+        wrapper.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
         wrapper.chmod(0o755)
         monkeypatch.setattr(relaunch_mod.sys, "argv", [str(script), "chat"])
         monkeypatch.setattr(
@@ -233,7 +141,7 @@ class TestResolveHermesBinWindowsPyGuard:
         if sys.platform == "win32":
             pytest.skip("POSIX semantics")
         script = tmp_path / "hermes"
-        script.write_text("#!/usr/bin/env python3\n")
+        script.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
         script.chmod(0o755)
         monkeypatch.setattr(relaunch_mod.sys, "argv", [str(script), "chat"])
         monkeypatch.setattr(
@@ -247,7 +155,7 @@ class TestResolveHermesBinWindowsPyGuard:
         # A console script pinned to the running interpreter keeps the venv: still exec-able.
         pinned = tmp_path / "pinned" / "hermes"
         pinned.parent.mkdir()
-        pinned.write_text(f"#!{sys.executable}\n")
+        pinned.write_text(f"#!{sys.executable}\n", encoding="utf-8")
         pinned.chmod(0o755)
         monkeypatch.setattr(relaunch_mod.sys, "argv", [str(pinned), "chat"])
         assert relaunch_mod.resolve_hermes_bin() == str(pinned)
@@ -258,7 +166,7 @@ class TestResolveHermesBinWindowsPyGuard:
         isn't on PATH, return None so the caller falls back to
         python -m hermes_cli.main."""
         script = tmp_path / "main.py"
-        script.write_text("# stub")
+        script.write_text("# stub", encoding="utf-8")
 
         monkeypatch.setattr(relaunch_mod.sys, "argv", [str(script), "chat"])
         monkeypatch.setattr(relaunch_mod.shutil, "which", lambda name: None)

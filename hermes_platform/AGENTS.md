@@ -8,7 +8,8 @@ one answer for OS family, native architecture (`IsWow64Process2` → `platform.m
 WSL/container/Termux. Facts are cached per process and take **no environment-variable input**, so
 a hardware recognizer (`host/products.py`) cannot be set from a shell. Distinguish the control
 host (where this Python runs) from the terminal execution target (SSH/container) and the Desktop
-client (another machine): `host.*` answers only the first. A new bare `shutil.which` or a
-hand-written known-path table outside `hermes_platform/` fails
-`tests/test_managed_runtime_resolution.py` unless allowlisted with a reason; resolvers land in
-`hermes_platform/resolver/`. Lookup never installs, downloads, or starts anything.
+client (another machine): `host.*` answers only the first. Native code-health rule HX018 blocks
+new unreviewed resource-discovery calls and known-path tables in product code outside
+`hermes_platform/resolver/`; plugins own their resolution policy. Existing sites are baselined,
+and reviewed exceptions use a reasoned `health: allow` comment.
+Resolvers land in `hermes_platform/resolver/`. Lookup never installs, downloads or starts anything.

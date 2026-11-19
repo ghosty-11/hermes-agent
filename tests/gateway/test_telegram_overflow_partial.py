@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-import telegram  # noqa: F401 - require the SDK; the adapter's optional fallback is not a producer witness
+import telegram  # require the SDK; the adapter's optional fallback is not a producer witness
 
 from gateway import delivery_ledger as dl
 from gateway.config import PlatformConfig
@@ -62,9 +62,9 @@ async def test_first_overflow_edit_timeout_is_uncertain_without_plain_retry(tele
         "12345", "201", content, finalize=True)
 
     assert not receipt.success
-    assert receipt.raw_response["delivery_ambiguous"] is True
-    assert receipt.raw_response["model_remaining_content"] == "\n".join(chunks)
-    assert receipt.raw_response["attachment_remaining_content"] == ""
+    owner = delivery_handoff_from_receipt(content, receipt, attempted_content=content)
+    assert owner.ambiguous
+    assert owner.owed == "\n".join(chunks)
     telegram_adapter._bot.edit_message_text.assert_awaited_once()
     telegram_adapter._bot.send_message.assert_not_awaited()
 
@@ -153,10 +153,8 @@ async def test_refused_overflow_source_tail_recovers_with_telegram_formatting_on
     monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "state.db")
     object.__setattr__(telegram_adapter, "MAX_MESSAGE_LENGTH", 360)
     telegram_adapter._rich_send_disabled = True
-    content = "*Bold* [link](https://example.test/a?q=1&b=2)!_ " * 8
-    chunks = telegram_adapter.truncate_message(
-        content, telegram_adapter.MAX_MESSAGE_LENGTH)
-    assert len(chunks) == 2
+    content = " ".join(
+        f"*part{i}* [link{i}](https://example.test/a?q={i}&b=2)!_" for i in range(8))
     telegram_adapter._bot.edit_message_text = AsyncMock(return_value=True)
     accepted = []
     attempts = []
@@ -176,9 +174,8 @@ async def test_refused_overflow_source_tail_recovers_with_telegram_formatting_on
         "12345", "201", content, finalize=True)
     owner = delivery_handoff_from_receipt(
         content, receipt, attempted_content=content, edited_message_id="201")
-    owed = "\n".join(chunks[1:])
-    assert owner.owed == owed
-    assert attempts == [telegram_adapter.format_message(chunks[1])]
+    owed = owner.owed
+    assert attempts == [telegram_adapter.format_message(owed)]
     key = "agent:main:telegram:chat:12345"
     oid = dl.compute_obligation_id(key, "inbound", content)
     dl.begin_delivery(
@@ -202,7 +199,11 @@ async def test_refused_overflow_source_tail_recovers_with_telegram_formatting_on
     assert await fresh._redeliver_claimed_obligations(claimed) == 1
     expected = telegram_adapter.format_message(claimed[0]["marker"] + owed)
     assert accepted == [expected]
-    assert attempts == [telegram_adapter.format_message(chunks[1]), expected]
+    assert attempts == [telegram_adapter.format_message(owed), expected]
+    visible = telegram_adapter._bot.edit_message_text.await_args.kwargs["text"] + "".join(accepted)
+    for i in range(8):
+        assert visible.count(f"part{i}") == 1
+        assert visible.count(f"link{i}") == 1
     with dl._connect() as conn:
         row = conn.execute(
             "SELECT content,original_content,state FROM delivery_obligations").fetchone()

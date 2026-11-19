@@ -8,6 +8,7 @@ over-selection is corrected by the per-test host skips.
 
 from __future__ import annotations
 
+import importlib.util
 import subprocess
 import sys
 from pathlib import Path
@@ -16,6 +17,16 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "ci" / "list_os_marked_tests.py"
+
+
+def _load_lister():
+    """Import the lister by path (it is not an installed package)."""
+    spec = importlib.util.spec_from_file_location("list_os_marked_tests_under_test", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def _run(*args: str) -> subprocess.CompletedProcess:
@@ -168,3 +179,50 @@ def test_real_tree_selects_files_for_every_platform():
         result = _run(platform)
         assert result.returncode == 0, (platform, result.stderr)
         assert result.stdout.split(), f"{platform} selected nothing in the real tree"
+
+
+# --- specs_exclude_windows: the fail-closed Windows-exclusion predicate --------
+#
+# The Windows footgun checker reuses this predicate to excuse POSIX-only rule
+# matches inside collected test bodies a platforms() gate keeps off Windows.
+# Every assertion is literal spec behavior — nothing compares against the
+# runtime alias table, so a table regression cannot silently re-pass.
+
+
+@pytest.fixture(scope="module")
+def linter():
+    return _load_lister()
+
+
+@pytest.mark.parametrize("specs", [
+    ("posix",),
+    ("linux",),
+    ("macos",),
+    ("not windows",),
+    ("linux", "macos"),
+    ("posix", "not windows"),
+    ["posix"],
+])
+def test_known_specs_that_exclude_windows(linter, specs):
+    """posix/linux/macos/not windows keep the item off the Windows host."""
+    assert linter.specs_exclude_windows(specs) is True
+
+
+@pytest.mark.parametrize("specs", [
+    ("windows",),
+    ("any",),
+    ("not linux",),
+    ("not macos",),
+    ("beos",),                      # unknown spec
+    ("not beos",),                  # negated unknown spec
+    (),
+    [],
+    set(),
+    ("posix", "windows"),           # one admitting spec is enough to stay checked
+    ("posix", "not macos"),         # "not macos" still admits windows
+    ("",),                          # empty spec text is not a gate
+])
+def test_specs_that_leave_the_item_checked(linter, specs):
+    """Windows/any/negated-other/unknown/empty all fail closed: checked."""
+    assert linter.specs_exclude_windows(specs) is False
+

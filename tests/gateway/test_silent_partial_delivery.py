@@ -43,8 +43,8 @@ async def test_returned_timeout_is_not_replayed_as_a_fresh_final():
     from plugins.platforms.telegram.adapter import TelegramAdapter
 
     telegram = TelegramAdapter(PlatformConfig(enabled=True, token="test-token", extra={}))
-    timeout = telegram._classify_send_exception(
-        TimeoutError("Timed out"), ((), (), TimeoutError))
+    from plugins.platforms.telegram.telegram_send_errors import classify_send_exception
+    timeout = classify_send_exception(telegram, TimeoutError("Timed out"))
     attempted = []
 
     class TimeoutAdapter(CaptureAdapter):
@@ -129,12 +129,10 @@ class PrefixOnlyAgent:
 
 
 class _RecordlessFlagConsumer(GatewayStreamConsumer):
-    """Sabotage subclass: models the #95382/#98552 incident state.
+    """Perturb legacy flags after draining without changing the canonical acknowledgement.
 
-    After a normal drain, claim final delivery via the flags but scrub the
-    recorded payload — the pre-fix gateway read matcher ``None`` as legacy
-    trust and suppressed the corrective send even though only the prefix was
-    ever visible.
+    Native completion may already have drained the authoritative final. Actual transport receipts,
+    not these obsolete flags, decide whether any model text remains owed.
     """
 
     async def run(self):
@@ -161,7 +159,6 @@ def _make_runner(adapter):
     runner._fallback_model = None
     runner._session_db = None
     runner._running_agents = {}
-    runner._session_run_generation = {}
     runner.session_store = SimpleNamespace(_entries={}, _save=lambda: None)
     runner.hooks = SimpleNamespace(loaded_hooks=False)
     runner.config = SimpleNamespace(
@@ -231,8 +228,7 @@ async def _run_turn(monkeypatch, tmp_path, *, consumer_cls=None, session_id):
 async def test_recordless_delivery_flag_does_not_suppress_complete_response(
     monkeypatch, tmp_path
 ):
-    """#95382 boundary: flags claim delivery, nothing recorded, only the
-    prefix visible — the complete response must NOT be suppressed."""
+    """Legacy flags cannot confirm delivery absent a complete platform payload."""
     adapter, result = await _run_turn(
         monkeypatch,
         tmp_path,
@@ -273,12 +269,10 @@ async def test_normal_streaming_turn_still_suppresses_exactly_once(
 
 
 @pytest.mark.asyncio
-async def test_recordless_flag_with_dead_transport_leaves_normal_send(
+async def test_transport_loss_after_acknowledged_final_keeps_its_receipt(
     monkeypatch, tmp_path
 ):
-    """#95382 incident shape: the reconciliation edit ALSO fails (dead
-    transport). The gateway must NOT claim already_sent — the normal final
-    send (and, on failure there, the delivery ledger) owns recovery."""
+    """Losing the transport after final acknowledgement must not authorize another send."""
 
     class _DeadEditRecordlessConsumer(_RecordlessFlagConsumer):
         async def run(self):
@@ -287,17 +281,16 @@ async def test_recordless_flag_with_dead_transport_leaves_normal_send(
             # fails, like a dropped Discord WebSocket.
             self.adapter.fail_edits = True
 
-    _adapter, result = await _run_turn(
+    adapter, result = await _run_turn(
         monkeypatch,
         tmp_path,
         consumer_cls=_DeadEditRecordlessConsumer,
         session_id="sess-95382-dead-transport",
     )
     assert result["final_response"] == FULL_RESPONSE
-    assert not result.get("already_sent"), (
-        "gateway claimed delivery although neither the stream nor the "
-        "reconciliation edit put the complete response on the wire"
-    )
+    payloads = [call["content"] for call in adapter.sent] + [call["content"] for call in adapter.edits]
+    assert any(FULL_RESPONSE in payload for payload in payloads)
+    assert result["_stream_delivery_handoff"].complete
 
 
 # ---------------------------------------------------------------------------

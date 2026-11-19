@@ -114,7 +114,7 @@ def test_offline_migration_refuses_failed_registered_step_even_when_version_stam
 
     with pytest.raises(RuntimeError):
         update_cmd._check_and_apply_config_migration(offline=True)
-    assert yaml.safe_load(config_path.read_text(encoding="utf-8"))["_config_version"] < step_version
+    assert yaml.safe_load(config_path.read_text(encoding="utf-8-sig"))["_config_version"] < step_version
 
 
 @pytest.mark.parametrize("kind", ["cron", "model"])
@@ -141,7 +141,7 @@ def test_offline_recovery_refuses_failed_active_restore(homes, monkeypatch, kind
 
         monkeypatch.setattr(backup.shutil, "copy2", deny_restore)
     else:
-        damaged = yaml.safe_dump({"_config_version": yaml.safe_load(config_path.read_text())["_config_version"],
+        damaged = yaml.safe_dump({"_config_version": yaml.safe_load(config_path.read_text(encoding="utf-8-sig"))["_config_version"],
                                   "model": {"provider": "other", "default": "replacement-model"}})
         real_write = config_module.atomic_config_write
 
@@ -154,11 +154,11 @@ def test_offline_recovery_refuses_failed_active_restore(homes, monkeypatch, kind
 
     live_path.write_text(damaged, encoding="utf-8")
     update_cmd._check_and_apply_config_migration(pre_update_snapshot_id=snapshot_id)
-    assert live_path.read_text(encoding="utf-8") == damaged
+    assert live_path.read_text(encoding="utf-8-sig") == damaged
 
     with pytest.raises(RuntimeError):
         update_cmd._check_and_apply_config_migration(pre_update_snapshot_id=snapshot_id, offline=True)
-    assert live_path.read_text(encoding="utf-8") == damaged
+    assert live_path.read_text(encoding="utf-8-sig") == damaged
 
 
 def test_offline_recovery_refuses_failed_sibling_restore(homes, monkeypatch):
@@ -181,10 +181,10 @@ def test_offline_recovery_refuses_failed_sibling_restore(homes, monkeypatch):
 
     monkeypatch.setattr(backup.shutil, "copy2", deny_sibling_copy)
     update_cmd._check_and_apply_config_migration()
-    assert json.loads(jobs_path.read_text(encoding="utf-8"))["jobs"] == []
+    assert json.loads(jobs_path.read_text(encoding="utf-8-sig"))["jobs"] == []
     with pytest.raises(RuntimeError):
         update_cmd._check_and_apply_config_migration(offline=True)
-    assert json.loads(jobs_path.read_text(encoding="utf-8"))["jobs"] == []
+    assert json.loads(jobs_path.read_text(encoding="utf-8-sig"))["jobs"] == []
 
 
 def test_offline_recovery_refuses_skipped_sibling_probe(homes, monkeypatch):
@@ -209,7 +209,7 @@ def test_offline_recovery_refuses_skipped_sibling_probe(homes, monkeypatch):
     update_cmd._check_and_apply_config_migration()
     with pytest.raises(RuntimeError):
         update_cmd._check_and_apply_config_migration(offline=True)
-    assert json.loads(jobs_path.read_text(encoding="utf-8"))["jobs"] == []
+    assert json.loads(jobs_path.read_text(encoding="utf-8-sig"))["jobs"] == []
 
 
 def test_offline_recovery_refuses_incomplete_sibling_enumeration(homes, monkeypatch):
@@ -357,12 +357,12 @@ def test_offline_plugin_grandfathering_distinguishes_empty_inventory_from_failed
         monkeypatch.setattr(Path, "iterdir", fail_plugin_listing)
         with pytest.raises(RuntimeError):
             update_cmd._check_and_apply_config_migration(offline=True)
-        config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8-sig"))
         assert config["_config_version"] == 20
         assert "enabled" not in config.get("plugins", {})
     else:
         update_cmd._check_and_apply_config_migration(offline=True)
-        config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8-sig"))
         assert config["plugins"]["enabled"] == []
         assert config["_config_version"] == DEFAULT_CONFIG["_config_version"]
 
@@ -593,7 +593,7 @@ def test_offline_migration_skips_genuinely_absent_sibling_config(homes):
     marker = sibling / ".env"
     marker.write_text("FEISHU_APP_SECRET=owned\n", encoding="utf-8")
     update_cmd._check_and_apply_config_migration(offline=True)
-    assert marker.read_text(encoding="utf-8") == "FEISHU_APP_SECRET=owned\n"
+    assert marker.read_text(encoding="utf-8-sig") == "FEISHU_APP_SECRET=owned\n"
     assert not (sibling / "config.yaml").exists()
 
 
@@ -636,8 +636,8 @@ def test_offline_recovery_accepts_valid_empty_model_snapshot(
         pre_update_snapshot_id=snapshot_id, offline=True,
     )
     assert live.read_bytes() == before
-    assert yaml.safe_load(live.read_text(encoding="utf-8"))["model"]["default"] == "kept-model"
-    assert snapshot_path.read_text(encoding="utf-8") == snapshot_yaml
+    assert yaml.safe_load(live.read_text(encoding="utf-8-sig"))["model"]["default"] == "kept-model"
+    assert snapshot_path.read_text(encoding="utf-8-sig") == snapshot_yaml
 
 
 def test_offline_recovery_refuses_malformed_model_snapshot(homes):
@@ -656,7 +656,7 @@ def test_offline_recovery_refuses_malformed_model_snapshot(homes):
             pre_update_snapshot_id=snapshot_id, offline=True,
         )
     assert live.read_bytes() == before
-    assert snapshot_path.read_text(encoding="utf-8") == "model: [unterminated\n"
+    assert snapshot_path.read_text(encoding="utf-8-sig") == "model: [unterminated\n"
 
 
 def _private_tree_state(root):
@@ -701,7 +701,7 @@ def test_cold_strict_inspection_preserves_all_homes_and_process_state(homes, tmp
             reset_hermes_home_override(token)
         assert _private_tree_state(root) == before_tree
         assert dict(os.environ) == before_env
-        assert soul.read_text(encoding="utf-8") == "private, owned soul\n"
+        assert soul.read_text(encoding="utf-8-sig") == "private, owned soul\n"
         assert not (tmp_path / "secret-source-ran").exists()
 
 
@@ -946,7 +946,7 @@ def test_strict_inspection_refuses_falsey_legacy_gateway_root(
     project = _dependency_project(tmp_path, ("mcp",))
     with pytest.raises((OSError, RuntimeError, ValueError)):
         configured_update_extras(project, strict=True)
-    assert legacy.read_text(encoding="utf-8") == document
+    assert legacy.read_text(encoding="utf-8-sig") == document
 
 
 def test_strict_inspection_accepts_empty_legacy_gateway_object(homes, tmp_path):
@@ -959,7 +959,7 @@ def test_strict_inspection_accepts_empty_legacy_gateway_object(homes, tmp_path):
     legacy.write_text("{}", encoding="utf-8")
     project = _dependency_project(tmp_path, ("mcp",))
     assert configured_update_extras(project, strict=True) == []
-    assert legacy.read_text(encoding="utf-8") == "{}"
+    assert legacy.read_text(encoding="utf-8-sig") == "{}"
 
 
 def test_cold_dotted_sdk_anchor_does_not_import_its_parent(homes, tmp_path, monkeypatch):
@@ -1179,7 +1179,7 @@ def test_external_secret_snapshot_authority_is_per_declaration(
     try:
         if publication != "cold":
             env_loader.hydrate_profile_secret_sources(sibling)
-            assert marker.read_text(encoding="utf-8") == "run"
+            assert marker.read_text(encoding="utf-8-sig") == "run"
         if publication == "changed":
             _config(sibling, secrets={"command": {
                 "enabled": True, "command": "printf 'FEISHU_APP_ID=rotated\\n'",
@@ -1192,7 +1192,7 @@ def test_external_secret_snapshot_authority_is_per_declaration(
             assert ("feishu" in found) is (expected == "feishu")
             if expected == "empty":
                 assert found == []
-        assert (marker.read_text(encoding="utf-8") if marker.exists() else "") == (
+        assert (marker.read_text(encoding="utf-8-sig") if marker.exists() else "") == (
             "" if publication == "cold" else "run"
         )
     finally:
@@ -1297,7 +1297,7 @@ def test_env_only_connector_cannot_vanish_from_incomplete_bundled_inventory(
     plugin = project / "plugins" / "platforms" / "feishu"
     manifest = plugin / "plugin.yaml"
     if failure == "missing-kind":
-        replacement = manifest.read_text(encoding="utf-8").replace("kind: platform\n", "")
+        replacement = manifest.read_text(encoding="utf-8-sig").replace("kind: platform\n", "")
         real_open = builtins.open
         real_path_open = Path.open
 
@@ -1385,7 +1385,6 @@ def test_disabled_installed_entrypoint_never_invokes_import_finder(homes, tmp_pa
             if fullname == "passive_finder_target":
                 calls.append(fullname)
                 raise RuntimeError("disabled entry point ran a finder")
-            return None
 
     monkeypatch.setattr(sys, "meta_path", [HostileFinder(), *sys.meta_path])
     assert configured_update_extras(project, strict=True) == []
@@ -1520,7 +1519,7 @@ def test_runtime_bundled_override_owns_strict_platform_declarations(homes, tmp_p
     project = _dependency_project(tmp_path)
     bundled = _relocated_platform_manifests(tmp_path)
     manifest = bundled / "platforms" / "feishu" / "plugin.yaml"
-    data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    data = yaml.safe_load(manifest.read_text(encoding="utf-8-sig"))
     data["platform_dependencies"]["feishu"]["extras"] = ["mcp"]
     manifest.write_text(yaml.safe_dump(data), encoding="utf-8")
     monkeypatch.setenv("HERMES_BUNDLED_PLUGINS", str(bundled))
@@ -1545,7 +1544,7 @@ def test_frozen_target_owns_extra_platform_gates(homes, tmp_path, monkeypatch):
         )
     bundled = _relocated_platform_manifests(tmp_path)
     manifest = bundled / "platforms" / "feishu" / "plugin.yaml"
-    data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    data = yaml.safe_load(manifest.read_text(encoding="utf-8-sig"))
     data["platform_dependencies"]["feishu"]["extras"] = ["fixture_gate"]
     manifest.write_text(yaml.safe_dump(data), encoding="utf-8")
     monkeypatch.setenv("HERMES_BUNDLED_PLUGINS", str(bundled))
@@ -1652,7 +1651,7 @@ def test_launch_home_multiplex_buzz_does_not_use_ambient_credentials(homes, tmp_
     from agent.secret_scope import set_multiplex_active
     from pm.platform_requirements import configured_platform_requirements
 
-    root, sibling = homes
+    root, _sibling = homes
     ambient = tmp_path / ".config" / "buzz"
     ambient.mkdir(parents=True)
     (ambient / "fixture-credentials.json").write_text(
@@ -2013,7 +2012,7 @@ def test_cold_launch_home_buzz_uses_effective_multiplex_mode(
     project = _dependency_project(tmp_path, ("buzz",))
     # Buzz ships without extras; this source fixture makes selection visible at the updater boundary.
     manifest = project / "plugins" / "platforms" / "buzz" / "plugin.yaml"
-    declaration = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    declaration = yaml.safe_load(manifest.read_text(encoding="utf-8-sig"))
     declaration["platform_dependencies"]["buzz"]["extras"] = ["buzz"]
     manifest.write_text(yaml.safe_dump(declaration), encoding="utf-8")
     assert "buzz" not in configured_update_extras(project, strict=True)
@@ -2471,7 +2470,6 @@ def test_disabled_dotted_entrypoint_discovery_does_not_import_parent(homes, tmp_
         def find_spec(self, fullname, path=None, target=None):
             if fullname.startswith("disabled_package"):
                 raise AssertionError("strict inspection called an import finder")
-            return None
 
     with monkeypatch.context() as guard:
         guard.setattr(sys, "meta_path", [HostileFinder(), *sys.meta_path])

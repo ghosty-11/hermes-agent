@@ -64,6 +64,51 @@ def test_every_reader_gets_the_exact_reply(owner):
     assert admission_result(owner.db, admission_id) == expected
 
 
+@pytest.mark.asyncio
+async def test_execution_settles_without_serializing_or_losing_its_live_delivery_owner(owner, tmp_path, monkeypatch):
+    from gateway import delivery_ledger
+    from gateway.delivery_handoff import delivery_handoff_from_receipt
+    from gateway.platforms.base import SendResult
+    from gateway.platforms.event import MessageEvent
+    from gateway.session import SessionSource
+    from gateway.config import Platform
+    from tests.gateway.test_silent_partial_delivery import CaptureAdapter
+
+    owner.db.create_session('live', source='api_server')
+    admit_session_input(owner.db, epoch=owner.epoch, principal_id='api', session_id='live',
+                        request_id='live-owner', payload={'text': 'q'})
+    row = claim_session_input(owner.db, epoch=owner.epoch, session_id='live')
+    reply = 'The completed answer has an unknown chat acknowledgement.'
+    captured = {'result': {'final_response': reply, 'messages': [], 'completed': True,
+                          '_stream_delivery_handoff': delivery_handoff_from_receipt(
+                              reply, SendResult(success=False, error='Timed out'))}, 'usage': {}}
+
+    settled, response = finish_result(
+        owner.db, epoch=owner.epoch, row=row, response=reply, outcome='completed', result=captured)
+
+    assert settled['status'] == 'terminal' and settled['outcome'] == 'completed'
+    assert response == reply
+    stored = admission_result(owner.db, row['admission_id'])
+    assert stored['result']['final_response'] == reply
+    assert '_stream_delivery_handoff' not in stored['result']
+    replay = admit_session_input(owner.db, epoch=owner.epoch, principal_id='api', session_id='live',
+                                 request_id='live-owner', payload={'text': 'q'})
+    assert replay['admission_id'] == row['admission_id'] and replay['status'] == 'terminal'
+
+    monkeypatch.setattr(delivery_ledger, '_db_path', lambda: tmp_path / 'delivery.db')
+    adapter = CaptureAdapter()
+    event = MessageEvent(text='q', message_id='owned-input',
+        source=SessionSource(platform=Platform.DISCORD, chat_id='owned-chat', chat_type='dm'))
+    event._stream_delivery_handoff = captured['result']['_stream_delivery_handoff']
+    result, _ = await adapter.send_final_ledgered(event, 'live', reply, {}, reply_to=None)
+    assert not result.success and result.raw_response['delivery_ambiguous']
+    assert adapter.sent == []
+    with delivery_ledger._connect() as connection:
+        delivery = connection.execute('SELECT content,state FROM delivery_obligations').fetchone()
+    assert tuple(delivery) == (reply, 'failed')
+
+
+
 def test_a_reply_that_differs_from_the_last_message_is_kept_verbatim(owner):
     """Media tags / sanitizing can make final_response differ from the message: nothing is dropped."""
     owner.db.create_session('live', source='api_server')

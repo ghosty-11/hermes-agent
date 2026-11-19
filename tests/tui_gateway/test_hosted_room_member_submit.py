@@ -25,8 +25,8 @@ from tests.tui_gateway.test_hosted_room_driver_runtime import (
     ROOM_ID,
     _identity,
     _runtime,
-    _wait_for,
 )
+from tests.waiting import wait_until
 
 
 @pytest.fixture
@@ -92,7 +92,7 @@ def test_submit_carries_the_target_member_id_the_transport_requires(db: Path):
     runtime = _runtime(db, rpc)
 
     runtime.start()
-    _wait_for(lambda: state.get_task(db, identity)["status"] == "settled")
+    wait_until(lambda: state.get_task(db, identity)["status"] == "settled")
     assert runtime.stop(timeout=5.0)
 
     assert rpc.member_ids == ["member-ops"]
@@ -133,7 +133,7 @@ def test_driver_submit_settles_through_the_real_in_process_rpc(db: Path):
 
     runtime.start()
     try:
-        _wait_for(lambda: state.get_task(db, identity)["status"] == "settled")
+        wait_until(lambda: state.get_task(db, identity)["status"] == "settled")
     finally:
         assert runtime.stop(timeout=5.0)
 

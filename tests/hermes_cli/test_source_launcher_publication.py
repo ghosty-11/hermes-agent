@@ -17,6 +17,8 @@ from pm.environments import install_state_dir, site_packages
 ROOT = Path(__file__).resolve().parents[2]
 BOOT_FILES = (
     "hermes_bootstrap.py", "hermes_constants.py", "hermes_cli/__init__.py", "hermes_cli/_launchers.py",
+    "hermes_agent/__init__.py", "hermes_agent/compat/__init__.py", "hermes_agent/compat/finder.py",
+    "hermes_agent/compat/moves.py",
     "pm/environments.py", "pm/filesystem.py", "pm/paths.py", "hermes_cli/runtime_state.py",
     "hermes_cli/_early_recovery.py", "hermes_cli/_parser.py",
     "hermes_cli/venv_sync.py", "hermes_cli/steward.py",
@@ -590,7 +592,7 @@ def _torn_by_a_killed_merge(tmp_path, monkeypatch):
     interrupted-pull marker of a dead updater, ``.git/index.lock`` and no ``hermes_constants.py``.
     """
     repo, home, interpreter = fixture_tree(tmp_path, monkeypatch)
-    for relative in ("hermes_cli/update_lock.py", "hermes_cli/update_custody.py"):
+    for relative in ("hermes_cli/update_lock.py", "hermes_cli/_update_lock_marker.py", "hermes_cli/update_custody.py"):
         shutil.copy2(ROOT / relative, repo / relative)
 
     def git(*args):

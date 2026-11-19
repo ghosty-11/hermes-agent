@@ -56,7 +56,7 @@ def test_a_sealed_windows_payload_swaps_packaged_tools_for_writable_copies(tmp_p
     lock.save()
     monkeypatch.setattr(paths, "lockfile_path", lambda: lock.path)
     monkeypatch.setattr(paths, "store_root", lambda: shipped)
-    monkeypatch.setattr(paths, "writable_store_root", lambda: writable)
+    monkeypatch.setattr(paths, "writable_store_root", lambda project_root=None: writable)
     monkeypatch.setattr(pm.user_facing, "applies", lambda: True)
     path = os.pathsep.join([bins["python"][shipped], bins["node"][shipped], "/usr/bin"])
 

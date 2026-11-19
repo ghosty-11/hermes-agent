@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 logger = logging.getLogger("gateway.run")
 
@@ -40,7 +40,7 @@ class TurnOrigin:
     # consulted for authorization decisions.
     surface: str = ""
 
-    def as_dict(self) -> Dict[str, Any]:
+    def as_dict(self) -> dict[str, Any]:
         """Plain-dict form for the ``pre_llm_call`` payload and result envelopes. An empty
         ``surface`` is omitted so the payload equals the adapter-supplied trusted fields."""
         payload = {

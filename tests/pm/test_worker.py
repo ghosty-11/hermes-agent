@@ -59,11 +59,11 @@ def _current_environment(tmp_path, monkeypatch, members):
 
     repo = tmp_path / "project"
     repo.mkdir()
-    (repo / "uv.lock").write_text("version = 1\n")
+    (repo / "uv.lock").write_text("version = 1\n", encoding="utf-8")
     monkeypatch.setattr(paths, "repo_root", lambda: repo)
     environment = install_state_dir(repo) / "environments" / "existing" / "venv"
     environment.mkdir(parents=True)
-    (environment / "pyvenv.cfg").write_text("home = test\n")
+    (environment / "pyvenv.cfg").write_text("home = test\n", encoding="utf-8")
     Facts(paths.runtime_facts_path()).record_state(
         "venv", Venv().expected_stamp([], plugin_dirs=members), [], environment=environment,
     )
@@ -82,7 +82,7 @@ def test_currency_probe_preserves_union_and_candidate_inputs(client, tmp_path, m
     candidate = tmp_path / "candidate"
     candidate.mkdir()
     manifest = candidate / "plugin.yaml"
-    manifest.write_text('name: candidate\npython_dependencies: ["candidate-dep==1"]\n')
+    manifest.write_text('name: candidate\npython_dependencies: ["candidate-dep==1"]\n', encoding="utf-8")
     members = [candidate] if member_shape == "paths" else {tmp_path / "installed": candidate}
     repo = _current_environment(tmp_path, monkeypatch, members)
     environment = selected_venv(repo)
@@ -146,15 +146,15 @@ def test_currency_probe_preserves_union_and_candidate_inputs(client, tmp_path, m
     marker.write_bytes(contents)
     assert client.venv_is_current(plugins=Members(members), **root_args)
 
-    manifest.write_text('name: candidate\npython_dependencies: ["candidate-dep==2"]\n')
+    manifest.write_text('name: candidate\npython_dependencies: ["candidate-dep==2"]\n', encoding="utf-8")
     changed = snapshot()
     assert not client.venv_is_current(extras=["provider-extra"], plugins=Members(members), **root_args)
     assert snapshot() == changed
     assert selected_venv(repo) == environment
     # Corruption must not be mistaken for a missing or current environment.
-    data = json.loads(facts_path.read_text())
+    data = json.loads(facts_path.read_text(encoding="utf-8-sig"))
     data["packages"]["venv"]["extras"] = "provider-extra"
-    facts_path.write_text(json.dumps(data))
+    facts_path.write_text(json.dumps(data), encoding="utf-8")
     malformed = snapshot()
     with pytest.raises(ValueError, match="invalid recorded dependency state"):
         client.venv_is_current(extras=[], plugins=Members(members), **root_args)
@@ -178,7 +178,7 @@ def test_sync_discovers_profile_members_after_worker_acquires_lock(client, tmp_p
 
     sibling = tmp_path / "home/profiles/sibling/plugins/dependency"
     sibling.mkdir(parents=True)
-    (sibling / "plugin.yaml").write_text("name: dependency\npython_dependencies: [fixture-dep==1]\n")
+    (sibling / "plugin.yaml").write_text("name: dependency\npython_dependencies: [fixture-dep==1]\n", encoding="utf-8")
     repo = _current_environment(tmp_path, monkeypatch, [sibling])
     ready = tmp_path / "waiting-for-lock"
     worker_toolchain(client, monkeypatch, isolated_python,
@@ -196,7 +196,7 @@ def test_sync_discovers_profile_members_after_worker_acquires_lock(client, tmp_p
                 time.sleep(0.01)
             assert ready.exists(), "worker never reached the install lock"
             assert not future.done(), "worker ignored the install lock"
-            (sibling.parent.parent / "config.yaml").write_text("plugins:\n  enabled: [dependency]\n")
+            (sibling.parent.parent / "config.yaml").write_text("plugins:\n  enabled: [dependency]\n", encoding="utf-8")
         future.result(timeout=30)
     assert client.venv_is_current()
 
@@ -209,7 +209,7 @@ def test_lazy_disabled_sync_does_not_bootstrap_tools(client, tmp_path, monkeypat
 
     repo = _current_environment(tmp_path, monkeypatch, [])
     if not current:
-        (repo / "uv.lock").write_text("version = 2\n")
+        (repo / "uv.lock").write_text("version = 2\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "1")
     # Exercise runtime acquisition too: the other worker tests supply a ready
     # interpreter, which hides an explicit tool install before worker refusal.
@@ -235,7 +235,7 @@ def test_lazy_disabled_sync_does_not_bootstrap_tools(client, tmp_path, monkeypat
     assert result["outcome"] == "failed"
     receipts = list((tmp_path / "home" / "logs" / "update_receipts").glob("pm_*.json"))
     assert len(receipts) == 1
-    assert json.loads(receipts[0].read_text()) == result
+    assert json.loads(receipts[0].read_text(encoding="utf-8-sig")) == result
     assert not paths.facts_path().exists()
 
 
@@ -246,12 +246,12 @@ def test_invalid_selection_waits_for_failed_receipt_and_lock_release(client, tmp
 
     repo = _current_environment(tmp_path, monkeypatch, [])
     home = tmp_path / "home"
-    (home / "config.yaml").write_text("plugins: []\n")
+    (home / "config.yaml").write_text("plugins: []\n", encoding="utf-8")
     with pytest.raises(ValueError, match="plugins must be a mapping"):
         client.sync_venv([], explicit=True, plugins=Selection({"home": str(home), "enabled": [], "disabled": []}))
     receipts = list((home / "logs" / "update_receipts").glob("pm_*.json"))
     assert len(receipts) == 1
-    assert json.loads(receipts[0].read_text())["outcome"] == "failed"
+    assert json.loads(receipts[0].read_text(encoding="utf-8-sig"))["outcome"] == "failed"
     with (install_state_dir(repo) / ".install.lock").open("a+b") as lock:
         assert lock_fd(lock.fileno(), wait=False)
 
@@ -415,7 +415,7 @@ def test_worker_receipt_is_exact_even_if_latest_is_replaced(client, tmp_path, mo
     def accept(data, update_id):
         # Simulate a different process publishing after this worker completes.
         point = tmp_path / "home" / "logs" / "update_receipts" / "latest.json"
-        point.write_text(json.dumps({"update_id": "unrelated", "outcome": "failed"}))
+        point.write_text(json.dumps({"update_id": "unrelated", "outcome": "failed"}), encoding="utf-8")
         received.append(data)
         original_accept(data, update_id)
 
@@ -450,7 +450,7 @@ def test_resolution_conflict_survives_worker_and_receipt(client, tmp_path, monke
     from pm.workspace import ResolutionConflict
 
     repo = _current_environment(tmp_path, monkeypatch, [])
-    (repo / "uv.lock").write_text("version = 2\n")
+    (repo / "uv.lock").write_text("version = 2\n", encoding="utf-8")
     _patch_worker_apply(client, monkeypatch, isolated_python,
                         "print('engine stdout', flush=True)\n"
                         "os.write(1, b'native stdout\\n')\n"
@@ -472,10 +472,10 @@ def test_failed_facts_write_restores_exact_config_before_reporting(client, tmp_p
     repo = _current_environment(tmp_path, monkeypatch, [])
     home = tmp_path / "home"
     config = home / "config.yaml"
-    config.write_text("# preserve me\nplugins: {enabled: [old]}\n")
+    config.write_text("# preserve me\nplugins: {enabled: [old]}\n", encoding="utf-8")
     previous = config.read_bytes()
     facts = (install_state_dir(repo) / "facts.json").read_bytes()
-    (repo / "uv.lock").write_text("version = 2\n")
+    (repo / "uv.lock").write_text("version = 2\n", encoding="utf-8")
     worker_toolchain(client, monkeypatch, isolated_python,
         "from pm.packages import Venv\nfrom pm.lock import Facts\n"
         "Venv.apply = lambda *args, **kwargs: {}\n"
@@ -564,7 +564,7 @@ def test_worker_side_environment_reuses_and_keeps_selection_on_failed_tool(clien
     assert environment_python("proof", root=root) is None
     executable = client.ensure_python_tool("proof", requirements, "side-proof", root=root, explicit=True)
     assert python_tool("proof", "side-proof", root=root) == executable
-    result = subprocess.run([str(executable)], capture_output=True, text=True, timeout=30, check=False)
+    result = subprocess.run([str(executable)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "real side dependency"
     selected = environment_python("proof", root=root)
@@ -618,7 +618,7 @@ def test_export_into_shared_state_requires_a_retained_claim(client, tmp_path, is
     worker = Path(client.__file__).with_name("worker.py")
     result = subprocess.run([str(isolated_python), "-I", "-B", str(worker)],
                             input=json.dumps(request) + "\n", capture_output=True, text=True,
-                            encoding="utf-8", timeout=30, env=client.runtime_environment())
+                            encoding="utf-8", timeout=30, env=client.runtime_environment(), check=False)
     assert result.returncode != 0
     assert "mutating child received no retained writer claim" in result.stderr
     assert not output.exists()
@@ -645,7 +645,7 @@ def test_claimless_worker_refuses_unresolved_parent_escape(client, tmp_path, iso
     worker = Path(client.__file__).with_name("worker.py")
     result = subprocess.run([str(isolated_python), "-I", "-B", str(worker)],
                             input=json.dumps(request) + "\n", capture_output=True, text=True,
-                            encoding="utf-8", timeout=30, env=client.runtime_environment())
+                            encoding="utf-8", timeout=30, env=client.runtime_environment(), check=False)
     assert result.returncode != 0
     assert "mutating child received no retained writer claim" in result.stderr
     assert not (home / "export.txt").exists()

@@ -28,7 +28,7 @@ def local_git(root: Path, *args: str, check: bool = True,
              "-c", "maintenance.auto=false", "-c", "gc.auto=0",
              "-C", str(root), *args],
             env=env, input=input, stdin=subprocess.DEVNULL if input is None else None,
-            capture_output=True, text=not binary, **spawn)
+            capture_output=True, text=not binary, check=False, **spawn)
     if check and proc.returncode:
         stderr = proc.stderr.decode("utf-8", "replace") if binary else proc.stderr
         stdout = proc.stdout.decode("utf-8", "replace") if binary else proc.stdout

@@ -1,5 +1,5 @@
 """Skills configuration for Hermes Agent. `hermes skills` enters this module."""
-from typing import List, Optional, Set
+from typing import List, Optional
 
 from hermes_cli.config import load_config, save_config
 from hermes_cli.config_primitives import cfg_get
@@ -26,7 +26,7 @@ def _normalize_skill_names(values) -> set[str]:
         return set()
 
 
-def get_disabled_skills(config: dict, platform: Optional[str] = None) -> Set[str]:
+def get_disabled_skills(config: dict, platform: Optional[str] = None) -> set[str]:
     """Disabled skill names: the global list unioned with the platform list when given."""
     skills_cfg = config.get("skills") or {}
     if not isinstance(skills_cfg, dict):
@@ -39,7 +39,7 @@ def get_disabled_skills(config: dict, platform: Optional[str] = None) -> Set[str
     return disabled
 
 
-def save_disabled_skills(config: dict, disabled: Set[str], platform: Optional[str] = None):
+def save_disabled_skills(config: dict, disabled: set[str], platform: Optional[str] = None):
     """Persist disabled skill names, refusing new essential disables but preserving an
     existing essential disable at the same scope unless explicitly removed."""
     from agent.skill_utils import ESSENTIAL_SKILLS

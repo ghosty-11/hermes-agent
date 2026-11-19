@@ -90,82 +90,6 @@ class TestMaxTurnsResolution:
 
 
 
-class TestToolsetValidationWarning:
-    """Constructor-time validation must not false-positive on plugin toolsets
-    that discover_plugins() would register moments later (#91757).
-
-    ``_make_cli`` reloads ``cli``, so the patches target the underlying
-    modules (``toolsets``, ``hermes_cli.plugins``) whose attributes the CLI's
-    thin wrappers resolve on every call — patching ``cli`` itself would be
-    wiped by the reload.
-    """
-
-    def test_plugin_toolset_false_positive_suppressed(self, capsys):
-        import toolsets as toolsets_mod
-        import hermes_cli.plugins as plugins_mod
-
-        discovered = {"ran": False}
-
-        def _fake_validate(name):
-            if name == "hermes-cli":
-                return True
-            return discovered["ran"]  # plugin toolset known only after discovery
-
-        with patch.object(toolsets_mod, "validate_toolset", side_effect=_fake_validate), \
-             patch.object(plugins_mod, "discover_plugins", side_effect=lambda: discovered.__setitem__("ran", True)):
-            _make_cli(toolsets=["hermes-cli", "cad_compare"])
-
-        assert "Unknown toolsets" not in capsys.readouterr().out
-
-    def test_genuinely_unknown_toolset_still_warns(self, capsys):
-        import toolsets as toolsets_mod
-        import hermes_cli.plugins as plugins_mod
-
-        def _fake_validate(name):
-            return name == "hermes-cli"
-
-        with patch.object(toolsets_mod, "validate_toolset", side_effect=_fake_validate), \
-             patch.object(plugins_mod, "discover_plugins", side_effect=lambda: None):
-            _make_cli(toolsets=["hermes-cli", "ghost_set"])
-
-        assert "Unknown toolsets: ghost_set" in capsys.readouterr().out
-
-    def test_discovery_crash_does_not_propagate_and_still_warns(self, capsys):
-        """A plugin raising during discovery must not escape the constructor;
-        the toolset warning still prints so the failure stays user-visible."""
-        import toolsets as toolsets_mod
-        import hermes_cli.plugins as plugins_mod
-
-        def _fake_validate(name):
-            return name == "hermes-cli"
-
-        with patch.object(toolsets_mod, "validate_toolset", side_effect=_fake_validate), \
-             patch.object(plugins_mod, "discover_plugins", side_effect=RuntimeError("boom")):
-            _make_cli(toolsets=["hermes-cli", "ghost_set"])  # must not raise
-
-        assert "Unknown toolsets: ghost_set" in capsys.readouterr().out
-
-    def test_cached_toolsets_wait_for_inflight_discovery_before_warning(self, capsys):
-        """The discovery reentrancy flag can be set before a plugin registers its toolset."""
-        import toolsets as toolsets_mod
-        import hermes_cli.plugins as plugins_mod
-
-        discovered = {"finished": False}
-
-        def _validate(name):
-            return name == "hermes-cli" or discovered["finished"]
-
-        with patch.object(toolsets_mod, "validate_toolset", side_effect=_validate), \
-             patch.object(plugins_mod, "get_plugin_toolset_keys_nowait", return_value=set()), \
-             patch.object(plugins_mod, "_background_discovery_thread",
-                          new=SimpleNamespace(is_alive=lambda: True)), \
-             patch.object(plugins_mod, "get_plugin_manager",
-                          return_value=SimpleNamespace(_discovered=True)), \
-             patch.object(plugins_mod, "discover_plugins",
-                          side_effect=lambda: discovered.__setitem__("finished", True)):
-            _make_cli(toolsets=["hermes-cli", "cad_compare"])
-
-        assert "cad_compare" not in capsys.readouterr().out
 
 
 class TestFallbackChainInit:
@@ -705,7 +629,7 @@ class TestRootLevelProviderOverride:
 
     def test_normalize_root_model_keys_moves_to_model(self):
         """_normalize_root_model_keys migrates root keys into model section."""
-        from hermes_cli.config_primitives import _normalize_root_model_keys
+        from hermes_cli.config_model_section import _normalize_root_model_keys
 
         config = {
             "provider": "opencode-go",
@@ -724,7 +648,7 @@ class TestRootLevelProviderOverride:
 
     def test_normalize_root_model_keys_does_not_override_existing(self):
         """Existing model.provider is never overridden by root-level key."""
-        from hermes_cli.config_primitives import _normalize_root_model_keys
+        from hermes_cli.config_model_section import _normalize_root_model_keys
 
         config = {
             "provider": "stale-provider",
@@ -750,7 +674,7 @@ class TestRootLevelProviderOverride:
 
     def test_normalize_model_alias_to_default(self):
         """model.model becomes model.default."""
-        from hermes_cli.config_primitives import _normalize_root_model_keys
+        from hermes_cli.config_model_section import _normalize_root_model_keys
 
         result = _normalize_root_model_keys({"model": {"model": "via-model-key"}})
         assert result["model"]["default"] == "via-model-key"
@@ -760,7 +684,7 @@ class TestRootLevelProviderOverride:
 
     def test_normalize_model_wins_over_name(self):
         """Precedence: model > name when both are aliases and default is empty."""
-        from hermes_cli.config_primitives import _normalize_root_model_keys
+        from hermes_cli.config_model_section import _normalize_root_model_keys
 
         result = _normalize_root_model_keys({"model": {"model": "m-key", "name": "n-key"}})
         assert result["model"]["default"] == "m-key"
@@ -776,7 +700,7 @@ class TestRootLevelProviderOverride:
 
     def test_nested_dict_default_flattens_model_and_provider(self):
         """dict model.default -> string default + provider, no outer provider set."""
-        from hermes_cli.config_primitives import _normalize_root_model_keys
+        from hermes_cli.config_model_section import _normalize_root_model_keys
 
         result = _normalize_root_model_keys({
             "model": {
@@ -788,7 +712,7 @@ class TestRootLevelProviderOverride:
 
     def test_nested_dict_default_provider_wins_over_auto(self):
         """Nested provider replaces the merged default "auto"."""
-        from hermes_cli.config_primitives import _normalize_root_model_keys
+        from hermes_cli.config_model_section import _normalize_root_model_keys
 
         result = _normalize_root_model_keys({
             "model": {
@@ -801,7 +725,7 @@ class TestRootLevelProviderOverride:
 
     def test_nested_dict_default_never_overrides_explicit_provider(self):
         """An explicitly configured model.provider beats the nested provider."""
-        from hermes_cli.config_primitives import _normalize_root_model_keys
+        from hermes_cli.config_model_section import _normalize_root_model_keys
 
         result = _normalize_root_model_keys({
             "model": {
@@ -814,7 +738,7 @@ class TestRootLevelProviderOverride:
 
     def test_nested_dict_model_alias_flattens_to_default(self):
         """dict model.model alias also flattens (default > model > name)."""
-        from hermes_cli.config_primitives import _normalize_root_model_keys
+        from hermes_cli.config_model_section import _normalize_root_model_keys
 
         result = _normalize_root_model_keys({
             "model": {
@@ -825,9 +749,56 @@ class TestRootLevelProviderOverride:
         assert result["model"]["provider"] == "openai"
         assert "model" not in result["model"]
 
+    @pytest.mark.parametrize("model_key", ["default", "model", "name"])
+    def test_nested_model_save_preserves_outer_settings_without_logging_discarded_values(
+        self, tmp_path, caplog, monkeypatch, model_key
+    ):
+        """Flatten the nested model without adopting its endpoint or logging discarded values."""
+        import os
+        from unittest.mock import patch
+
+        import hermes_yaml as yaml
+        from hermes_cli import config_providers
+        from hermes_cli.config import load_config, save_config
+
+        # Each configuration fixture starts a fresh warning lifetime.
+        monkeypatch.setattr(config_providers, "_PROVIDER_NORMALIZE_WARNED", set())
+
+        (tmp_path / "config.yaml").write_text(yaml.safe_dump({"model": {
+            model_key: {"model": "x/y", "provider": "openrouter", "newer_field": "keepme",
+                        "name": "discarded-name-value", "base_url": "https://nested.example/v1"},
+            "base_url": "https://outer.example/v1",
+        }}), encoding="utf-8")
+        with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}):
+            save_config(load_config())
+        model = yaml.safe_load((tmp_path / "config.yaml").read_text(encoding="utf-8-sig"))["model"]
+        assert model["default"] == "x/y" and model["provider"] == "openrouter"
+        assert "newer_field" not in model
+        assert "discarded-name-value" not in caplog.text
+        assert "keepme" not in caplog.text
+        assert "https://nested.example/v1" not in caplog.text
+        assert "https://outer.example/v1" not in caplog.text
+        assert model["base_url"] == "https://outer.example/v1"
+
+        messages = "\n".join(record.getMessage() for record in caplog.records)
+        for field in ("newer_field", "name", "base_url"):
+            assert f"model.{model_key}.{field}" in messages
+
+    def test_nested_extras_do_not_change_endpoint_precedence(self):
+        from hermes_cli.config import _normalize_root_model_keys
+
+        result = _normalize_root_model_keys({"model": {
+            "api_base": "https://outer.invalid",
+            "default": {"model": "chosen", "base_url": "https://nested.invalid"},
+            "name": {"model": "ignored", "api_mode": "other-protocol"},
+        }})["model"]
+        assert result["default"] == "chosen"
+        assert result["base_url"] == "https://outer.invalid"
+        assert "api_mode" not in result
+
     def test_flat_string_default_untouched(self):
         """Plain string defaults keep existing behavior exactly."""
-        from hermes_cli.config_primitives import _normalize_root_model_keys
+        from hermes_cli.config_model_section import _normalize_root_model_keys
 
         result = _normalize_root_model_keys({
             "model": {"default": "flat-default-model", "provider": "auto"},

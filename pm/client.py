@@ -131,9 +131,7 @@ def _request_owned(operation, arguments, *, callbacks=None, pause_event=None, pr
     if arguments.get("offline"):
         from pm.offline import offline_environment
         environment = offline_environment(environment)
-    if os.name != "posix":
-        command = _worker_command(spec, arguments, worker, environment)
-    elif writes_shared_state(operation, arguments):
+    if os.name != "posix" or writes_shared_state(operation, arguments):
         command = _worker_command(spec, arguments, worker, environment)
     else:
         try:

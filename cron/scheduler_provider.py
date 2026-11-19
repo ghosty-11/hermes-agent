@@ -597,7 +597,7 @@ class InProcessCronScheduler(CronScheduler):
         from cron.scheduler import tick as cron_tick
         from cron.scheduler import CronTickYielded, _is_fd_exhaustion
         from cron.scheduler_preflight import (
-            SharedRouteAdapters, _primary_profile_routes_for_current_home, has_credential_platform,
+            has_credential_platform, shared_route_adapters_for_current_home,
         )
         from cron.jobs import clear_ticker_error, record_ticker_error, record_ticker_heartbeat
         from cron.scheduler_ownership import register_ticked_homes
@@ -623,7 +623,7 @@ class InProcessCronScheduler(CronScheduler):
             if not has_credential_platform(tick_adapters, owned) and adapters:
                 if satellite_via_primary:
                     return adapters
-                return SharedRouteAdapters(adapters, _primary_profile_routes_for_current_home())
+                return shared_route_adapters_for_current_home(adapters)
             return tick_adapters
 
         # Recovery + heartbeat per profile; one broken store must not abort startup for the others.

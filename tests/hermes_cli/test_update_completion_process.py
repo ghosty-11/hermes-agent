@@ -23,10 +23,10 @@ def transition(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     package = root / "hermes_cli"
     package.mkdir()
-    (package / "__init__.py").write_text("")
+    (package / "__init__.py").write_text("", encoding="utf-8")
     pm_package = root / "pm"
     pm_package.mkdir()
-    (pm_package / "__init__.py").write_text("OLD_API = True\n")
+    (pm_package / "__init__.py").write_text("OLD_API = True\n", encoding="utf-8")
     # The old transport and the fresh checkout must both see the same real
     # claim and owned-process implementations across the Git transition.
     from pm import paths, process_scope, writer_claim as claim_module
@@ -49,7 +49,8 @@ def transition(tmp_path, monkeypatch):
     monkeypatch.setattr(environments, "store_root", lambda _root: Path(os.environ["HERMES_HOME"]) / "tools")
 
     def git(*args):
-        return subprocess.run(["git", *args], cwd=root, text=True, capture_output=True, check=True).stdout.strip()
+        return subprocess.run(["git", *args], cwd=root, text=True, capture_output=True, check=True,
+                              encoding="utf-8", errors="replace").stdout.strip()
 
     git("init", "-b", "main")
     git("config", "user.name", "Completion test")
@@ -60,7 +61,7 @@ def transition(tmp_path, monkeypatch):
     # Deliberately incompatible: a cached OLD_API-only PM cannot prepare this tree.
     (root / "pm/__init__.py").write_text(
         "from hermes_cli.probe import event\n"
-        "def sync_venv(*, extras, explicit, project_root, evict_incompatible_plugins):\n"
+        "def sync_venv(extras, *, explicit, project_root, evict_incompatible_plugins):\n"
         "    assert explicit and evict_incompatible_plugins\n"
         "    event('prepare')\n"
     )
@@ -75,6 +76,8 @@ def transition(tmp_path, monkeypatch):
         "from hermes_cli.probe import event\n"
         "ensure_tools_for_sync = lambda: event('tools')\n"
     )
+    # A tree that already has PM facts: nothing to carry from a pre-PM venv.
+    (root / "pm/extras.py").write_text("first_generation_selection = lambda root: None\n", encoding="utf-8")
     (package / "probe.py").write_text(
         "import json, os, pathlib, sys\n"
         "def event(name, **values):\n"
@@ -120,7 +123,13 @@ def transition(tmp_path, monkeypatch):
     )
     (package / "source_build.py").write_text(
         "from hermes_cli.probe import event\n"
-        "def build_update_products(root, *, desktop): event('build', desktop=desktop)\n"
+        "def build_update_products(root, *, desktop, after_dependencies=None):\n"
+        "    after_dependencies()\n"
+        "    event('build', desktop=desktop)\n"
+    )
+    (package / "update_launch_files.py").write_text(
+        "from hermes_cli.probe import event\n"
+        "def refresh_launch_files(): event('launch_files')\n"
     )
     (package / "source_stamp.py").write_text(
         "from hermes_cli.probe import event\n"
@@ -134,18 +143,20 @@ def transition(tmp_path, monkeypatch):
                  package / "source_completion.py")
     shutil.copy2(Path(update_completion.__file__).with_name("update_lock.py"),
                  package / "update_lock.py")
-    # update_lock reads its canonical ancestry bound from the marker module, and every
-    # completion child imports update_lock: the child's checkout needs both files.
     shutil.copy2(Path(update_completion.__file__).with_name("_update_lock_marker.py"),
                  package / "_update_lock_marker.py")
+    shutil.copy2(Path(update_completion.__file__).with_name("_startup_fast.py"), package / "_startup_fast.py")
     shutil.copy2(Path(update_completion.__file__).with_name("_subprocess_compat.py"),
                  package / "_subprocess_compat.py")
+    shutil.copytree(Path(update_completion.__file__).parents[1] / "hermes_agent", root / "hermes_agent",
+                    ignore=shutil.ignore_patterns("__pycache__"))
     (package / "gitlock.py").write_text(
         "from hermes_cli.probe import event\n"
         "convert_treeless_checkout_first = lambda root: event('convert')\n"
     )
-    (package / "main.py").write_text("")
-    (package / "update_cmd_config.py").write_text("_LAST_SIBLING_SNAPSHOTS = {}\n")
+    (package / "main.py").write_text("", encoding="utf-8")
+    (package / "update_cmd_config.py").write_text("_LAST_SIBLING_SNAPSHOTS = {}\n", encoding="utf-8")
+    (package / "update_cmd_posix_pause.py").write_text("adopt_left_pending = lambda token: None\n", encoding="utf-8")
     (package / "update_inventory.py").write_text(
         "from types import SimpleNamespace\nRuntimeRecord = UpdatePlan = SimpleNamespace\n"
     )
@@ -250,7 +261,7 @@ def test_old_process_new_git_tree_completes_in_fresh_python(transition, tmp_path
         "spec = importlib.util.spec_from_file_location('transport', sys.argv[1])\n"
         "transport = importlib.util.module_from_spec(spec); spec.loader.exec_module(transport)\n"
         f"if {bom_boundary == 'request'!r}:\n"
-        "    transport._write_json = lambda path, data: path.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8-sig')\n"
+        "    transport._write_json = lambda path, data: path.write_bytes(json.dumps(data, ensure_ascii=False).encode('utf-8-sig'))\n"
         "import pm\nassert pm.OLD_API\n"
         "from pm.writer_claim import writer_claim\n"
         "from pathlib import Path\n"
@@ -265,7 +276,7 @@ def test_old_process_new_git_tree_completes_in_fresh_python(transition, tmp_path
             environment := {**os.environ, "PYTHONPATH": str(root), "HERMES_HOME": request["home"]}) as spawn:
         result = subprocess.run(
             [sys.executable, "-c", driver, update_completion.__file__, new, json.dumps(request)],
-            cwd=root, env=environment, capture_output=True, text=True, timeout=30, **spawn,
+            cwd=root, env=environment, capture_output=True, text=True, timeout=30, check=False, **spawn,
         )
     assert result.returncode == 0, result.stdout + result.stderr
     response = json.loads(result.stdout.split("RESULT=")[1])
@@ -273,7 +284,7 @@ def test_old_process_new_git_tree_completes_in_fresh_python(transition, tmp_path
     assert response["receipt"]["update_id"] == request["receipt"]["update_id"]
     assert response["windows_resume"]["resume_needed"] is False
     assert not (Path(request["home"]) / "completion-pending").exists()
-    events = [json.loads(line) for line in (root / "events.jsonl").read_text().splitlines()]
+    events = [json.loads(line) for line in (root / "events.jsonl").read_text(encoding="utf-8-sig").splitlines()]
     by_name = {event["name"]: event for event in events}
     assert by_name["activate"]["pid"] == by_name["build"]["pid"]
     assert by_name["prepare"]["pid"] != by_name["build"]["pid"]
@@ -389,7 +400,7 @@ def test_desktop_build_that_never_ran_is_named_for_the_handoff(transition, capsy
     request["desktop"] = desktop
     shutil.copy2(update_completion.__file__, root / "hermes_cli/update_completion.py")
     if never_built == "dependencies":
-        (root / "pm/__init__.py").write_text("def sync_venv(**kw): raise RuntimeError('dependency refused')\n",
+        (root / "pm/__init__.py").write_text("def sync_venv(*a, **kw): raise RuntimeError('dependency refused')\n",
                                             encoding="utf-8")
     elif never_built == "refused":
         (root / "hermes_cli/source_completion.py").write_text(
@@ -426,6 +437,7 @@ def test_unwritable_gateway_status_never_fails_a_settled_commit(tmp_path, monkey
     assert answer["exit_code"] == 0 and answer["receipt"] == receipt
 
 
+@pytest.mark.platforms("posix")
 @pytest.mark.parametrize("cleanup_failure", [None, "kill", "wait"])
 def test_interrupt_after_child_success_demotes_gateway_marker_at_boundary(transition, monkeypatch, cleanup_failure):
     import io
@@ -490,7 +502,7 @@ def test_interrupt_after_child_success_demotes_gateway_marker_at_boundary(transi
             nonlocal interrupted
             result = super().write(value)
             if not interrupted and "SUCCESS_PUBLISHED" in self.getvalue():
-                assert marker.read_text().strip() == "0"
+                assert marker.read_text(encoding="utf-8-sig").strip() == "0"
                 interrupted = True
                 raise KeyboardInterrupt()
             return result
@@ -527,7 +539,7 @@ def test_interrupt_after_child_success_demotes_gateway_marker_at_boundary(transi
     assert receipt["exit_code"] == 130
     assert receipt["stop_reason"].startswith("KeyboardInterrupt:")
     # The gateway watcher still hears the interrupt (a non-zero exit is fine for Ctrl-C).
-    assert marker.read_text().strip() == "1"
+    assert marker.read_text(encoding="utf-8-sig").strip() == "1"
     lock = update_lock.UpdateLock()
     assert lock.acquire()
     lock.release()
@@ -572,8 +584,8 @@ def test_failed_build_after_commit_is_a_followup_and_later_steps_still_run(trans
     # The failure is not silent: it is a named receipt follow-up.
     assert [f["step"] for f in result["receipt"]["followups"]] == ["build"]
     # The tail obligation stays armed so the next launch / `hermes update` rebuilds.
-    assert (Path(request["home"]) / "completion-pending").read_text() == "owed"
-    events = [json.loads(line)["name"] for line in (root / "events.jsonl").read_text().splitlines()]
+    assert (Path(request["home"]) / "completion-pending").read_text(encoding="utf-8-sig") == "owed"
+    events = [json.loads(line)["name"] for line in (root / "events.jsonl").read_text(encoding="utf-8-sig").splitlines()]
     # Was "not in": the failed build no longer skips maintenance (config migration) ...
     assert "maintenance" in events
     # ... nor the gateway restart and its verification.
@@ -582,7 +594,7 @@ def test_failed_build_after_commit_is_a_followup_and_later_steps_still_run(trans
     assert "stamp" not in events
     # The gateway watcher hears success: the code it runs is the committed code.
     assert {"name": "exit_marker", "ok": True}.items() <= next(
-        json.loads(line) for line in (root / "events.jsonl").read_text().splitlines()
+        json.loads(line) for line in (root / "events.jsonl").read_text(encoding="utf-8-sig").splitlines()
         if json.loads(line)["name"] == "exit_marker").items()
 
 
@@ -592,7 +604,7 @@ def test_prepare_failure_preserves_correlated_pm_receipt(transition):
     root, _git, _old, _new, request = transition
     shutil.copy2(update_completion.__file__, root / "hermes_cli/update_completion.py")
     (root / "pm/__init__.py").write_text(
-        "def sync_venv(**kw): raise RuntimeError('dependency refused')\n"
+        "def sync_venv(*a, **kw): raise RuntimeError('dependency refused')\n"
     )
     with (root / "pm/receipt.py").open("a") as stream:
         stream.write("last_for_update = lambda update_id: {'update_id': update_id, 'outcome': 'refused', 'refusal': {'reason': 'dependency refused'}}\n")
@@ -605,7 +617,7 @@ def test_prepare_failure_preserves_correlated_pm_receipt(transition):
     assert result["receipt"]["outcome"] == "success"
     assert [f["step"] for f in result["receipt"]["followups"]] == ["dependencies"]
     assert "dependency refused" in result["receipt"]["followups"][0]["reason"]
-    assert (Path(request["home"]) / "completion-pending").read_text() == "owed"
+    assert (Path(request["home"]) / "completion-pending").read_text(encoding="utf-8-sig") == "owed"
     assert result["pm_receipt"] == {"update_id": request["receipt"]["update_id"], "outcome": "refused",
                                     "refusal": {"reason": "dependency refused"}}
 
@@ -620,7 +632,7 @@ def test_bootstrap_does_not_initialize_old_site_packages(transition, tmp_path, m
     site = obsolete / ("Lib/site-packages" if os.name == "nt" else
                        f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages")
     trap = tmp_path / "old-site-loaded"
-    (site / "application.pth").write_text(f"import pathlib; pathlib.Path({str(trap)!r}).touch()\n")
+    (site / "application.pth").write_text(f"import pathlib; pathlib.Path({str(trap)!r}).touch()\n", encoding="utf-8")
     monkeypatch.setattr(sys, "executable", str(obsolete / ("Scripts/python.exe" if os.name == "nt" else "bin/python")))
     with writer_claim(install=root):
         result = update_completion.run_completion(request)
@@ -647,10 +659,10 @@ def test_progress_is_forwarded_before_held_stage_is_released(transition, monkeyp
         "    Path('released').touch()\n"
     )
     module, definition = (
-        ("pm/__init__.py", "def sync_venv(**kw):\n") if stage == "prepare" else
+        ("pm/__init__.py", "def sync_venv(*a, **kw):\n") if stage == "prepare" else
         ("hermes_cli/source_build.py", "def build_update_products(*a, **kw):\n")
     )
-    (root / module).write_text("import time\nfrom pathlib import Path\n" + definition + held_body)
+    (root / module).write_text("import time\nfrom pathlib import Path\n" + definition + held_body, encoding="utf-8")
     observed = threading.Event()
 
     class Output(io.StringIO):
@@ -726,7 +738,7 @@ def test_interactive_configuration_keeps_terminal_input(transition):
                     output += os.read(master, 8192)
             os.write(master, b"yes\n")
             assert proc.wait(timeout=20) == 0
-            events = [json.loads(line) for line in (root / "events.jsonl").read_text().splitlines()]
+            events = [json.loads(line) for line in (root / "events.jsonl").read_text(encoding="utf-8-sig").splitlines()]
             assert next(e for e in events if e["name"] == "answer")["value"] == "yes"
         finally:
             if proc.poll() is None:
@@ -911,12 +923,12 @@ def test_local_failed_build_after_commit_stays_failed_and_seals_the_capsule(tran
     # A failed local build cannot publish a successful receipt.
     assert result["exit_code"] != 0
     assert result["receipt"]["outcome"] == "failed"
-    events = [json.loads(line)["name"] for line in (root / "events.jsonl").read_text().splitlines()]
+    events = [json.loads(line)["name"] for line in (root / "events.jsonl").read_text(encoding="utf-8-sig").splitlines()]
     # The failure comes from the build, not a missing fixture dependency.
     assert "build" in events
     assert any("23" in f["reason"] for f in result["receipt"]["followups"])
     # The capsule seal itself still succeeded: the nonzero verdict is the build's, not the capsule's.
-    assert Path(str(capsule) + ".sealed").read_text(encoding="utf-8") == "sealed"
+    assert Path(str(capsule) + ".sealed").read_text(encoding="utf-8-sig") == "sealed"
 
 
 @pytest.mark.platforms("posix")
@@ -951,8 +963,8 @@ def test_local_killed_selected_python_fails_closed_without_the_owed_completion(t
     assert result["exit_code"] != 0
     assert result["receipt"] is None or result["receipt"]["outcome"] != "success"
     marker = Path(request["home"]) / ".update_exit_code"
-    assert not marker.exists() or marker.read_text(encoding="utf-8").strip() != "0"
-    events = [json.loads(line)["name"] for line in (root / "events.jsonl").read_text().splitlines()]
+    assert not marker.exists() or marker.read_text(encoding="utf-8-sig").strip() != "0"
+    events = [json.loads(line)["name"] for line in (root / "events.jsonl").read_text(encoding="utf-8-sig").splitlines()]
     assert "prepare" in events  # PM preparation succeeded; the loss is the selected child itself
     # Recovery proof: no seal without a quiescent completion, and the capsule stays retained.
     assert capsule.exists()
@@ -1000,9 +1012,9 @@ def test_clear_completion_refusal_keeps_ordinary_success_with_owed_followup(tran
     assert [f["step"] for f in result["receipt"]["followups"]] == ["completion"]
     assert "PermissionError" in result["receipt"]["followups"][0]["reason"]
     # The tail obligation stays armed and the committed source is the target.
-    assert (Path(request["home"]) / "completion-pending").read_text() == "owed"
+    assert (Path(request["home"]) / "completion-pending").read_text(encoding="utf-8-sig") == "owed"
     assert git("rev-parse", "HEAD") == new
-    events = [json.loads(line)["name"] for line in (root / "events.jsonl").read_text().splitlines()]
+    events = [json.loads(line)["name"] for line in (root / "events.jsonl").read_text(encoding="utf-8-sig").splitlines()]
     # The committed tail really advanced (build and maintenance ran) before the refusal.
     assert "build" in events and "maintenance" in events
     # The build ran and recorded its stage: no false "Desktop app build owed:" notice.
@@ -1052,7 +1064,7 @@ def test_local_clear_completion_refusal_stays_nonzero_and_seals(transition, tmp_
         assert [f["step"] for f in result["receipt"]["followups"]] == ["completion"]
         assert "PermissionError" in result["receipt"]["followups"][0]["reason"]
     # The capsule seal still ran: the nonzero verdict is the refusal's, not the capsule's.
-    assert Path(str(capsule) + ".sealed").read_text(encoding="utf-8") == "sealed"
+    assert Path(str(capsule) + ".sealed").read_text(encoding="utf-8-sig") == "sealed"
 
 
 def test_pre_build_import_failure_keeps_success_but_names_the_owed_desktop_build(
@@ -1078,6 +1090,6 @@ def test_pre_build_import_failure_keeps_success_but_names_the_owed_desktop_build
     owed = [line.strip() for line in out.splitlines()
             if line.strip().startswith("Desktop app build owed: ")]
     assert len(owed) == 1, out
-    assert (Path(request["home"]) / "completion-pending").read_text() == "owed"
-    events = [json.loads(line)["name"] for line in (root / "events.jsonl").read_text().splitlines()]
+    assert (Path(request["home"]) / "completion-pending").read_text(encoding="utf-8-sig") == "owed"
+    events = [json.loads(line)["name"] for line in (root / "events.jsonl").read_text(encoding="utf-8-sig").splitlines()]
     assert "build" not in events  # the failure precedes the build stage

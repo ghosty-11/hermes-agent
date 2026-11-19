@@ -53,14 +53,14 @@ def stage_local_inputs(source_root: Path, installed_root: Path, staging: Path,
     from hermes_cli.memory_provider_migration import _pending_provider
     from pm.plugin_declarations import manifest_version_error, read_python_declaration
     from pm.install import _install
-    from pm.environment import managed_environment
     from pm.lock import Facts, Lockfile
     from pm.offline import offline_environment
     from pm.paths import writable_store_root, store_root
     from pm.registry import get_package, tool_roots
     from pm.store import Store, current_target
-    from pm.build_operations import stage_tools, verified_tools
-    from pm.workspace import enabled_plugin_dirs, lock_and_sync
+    from pm.build_operations import (build_offline_workspace_environment,
+                                     stage_tools, verified_tools)
+    from pm.workspace import enabled_plugin_dirs
     from pm.plugins_state import dependency_homes
 
     source_root, installed_root = Path(source_root).resolve(), Path(installed_root).resolve()
@@ -134,15 +134,12 @@ def stage_local_inputs(source_root: Path, installed_root: Path, staging: Path,
                 members.append(path)
         workspace = staging / "workspace"
         candidate = staging / "venv"
-        engine = managed_environment(candidate, python=python, env=environment,
-                                     offline=True, explicit=True)
-        engine.create()
         seed = recorded.get("resolved_lock") if members else source_root / "uv.lock"
         if seed and not Path(seed).is_file():
             raise RuntimeError("recorded plugin resolution is missing")
-        lock_and_sync(members, extras, root=workspace, source=source_root,
-                      seed_lock=Path(seed) if seed else None,
-                      frozen=not members, environment=engine)
-        engine.check(workspace / "uv.lock")
+        build_offline_workspace_environment(
+            out=candidate, workspace=workspace, source=source_root, python=python,
+            env=environment, members=members, extras=extras,
+            seed_lock=Path(seed) if seed else None)
         validate_offline_products(source_root, installed_root, env=environment)
     return extras

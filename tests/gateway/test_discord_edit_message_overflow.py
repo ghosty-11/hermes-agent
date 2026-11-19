@@ -319,8 +319,6 @@ class TestPartialMessageContinuationReferences:
 async def test_timeout_during_real_overflow_edit_retains_uncertain_tail_in_final_bracket(
     tmp_path, monkeypatch, retry_timeout,
 ):
-    import asyncio
-
     from gateway import delivery_ledger as dl
     from gateway.config import Platform
     from gateway.platforms.event import MessageEvent
@@ -338,16 +336,15 @@ async def test_timeout_during_real_overflow_edit_retains_uncertain_tail_in_final
 
     def continuation(attempt, content, reference):
         if not retry_timeout and attempt == 2:
-            raise asyncio.TimeoutError("continuation ack unknown")
+            raise TimeoutError("continuation ack unknown")
         if retry_timeout and attempt == 2:
             raise RuntimeError("reply anchor unavailable")
         if retry_timeout and attempt == 3:
-            raise asyncio.TimeoutError("retry ack unknown")
-        return None
+            raise TimeoutError("retry ack unknown")
 
-    channel, sends = _wire_channel(adapter, original_msg=message, send_side_effect=continuation)
+    _channel, sends = _wire_channel(adapter, original_msg=message, send_side_effect=continuation)
     final = "x" * 6100
-    chunks = adapter._cap_split_chunks(adapter.truncate_message(adapter.format_message(final), MAX))
+    chunks = adapter.truncate_message(adapter.format_message(final), MAX)
     assert len(chunks) >= 4  # one accepted continuation, one uncertain, one never attempted
     # The first continuation lands, and the later one is unknown; in the retry case
     # the same continuation is attempted once with and once without its reply anchor.
@@ -431,8 +428,7 @@ async def test_refused_edit_after_cursor_preview_owes_only_model_tail(
     consumer._stream_ledger = model
     assert await consumer._first_send(preview, finalize=False)
     consumer._stream_ledger = final
-    assert not await consumer._edit_existing(
-        attempt, finalize=finalize, is_turn_final=finalize)
+    assert not await consumer._edit_existing(attempt, finalize=finalize, is_turn_final=finalize, raw_text=attempt)
     handoff = consumer.delivery_handoff_for_final(final)
     assert handoff.owed == tail
     assert handoff.result.delivered_text == preview
@@ -508,8 +504,7 @@ async def test_refused_edit_after_sealed_head_cursor_tail_owes_only_model_suffix
 
     consumer._append_accumulated(" plus")
     final = head_text + "Tail plus"
-    assert not await consumer._edit_existing(
-        "Tail plus▉", finalize=False, is_turn_final=False)
+    assert not await consumer._edit_existing("Tail plus▉", finalize=False, is_turn_final=False, raw_text="Tail plus▉")
     handoff = consumer.delivery_handoff_for_final(final)
     assert handoff.owed == " plus"
     assert handoff.to_record()["acknowledged_carriages"] == [
@@ -567,7 +562,7 @@ async def test_definitely_refused_edit_sends_only_tail_beside_visible_preview(
     consumer = GatewayStreamConsumer(adapter, "555", StreamConsumerConfig(cursor=""))
     assert await consumer._first_send("Hello", finalize=False)
     consumer._stream_ledger = "Hello plus"
-    assert not await consumer._edit_existing("Hello plus", finalize=True, is_turn_final=True)
+    assert not await consumer._edit_existing("Hello plus", finalize=True, is_turn_final=True, raw_text="Hello plus")
     handoff = consumer.delivery_handoff_for_final("Hello plus")
     db = SessionDB(db_path=tmp_path / "session.db")
     try:

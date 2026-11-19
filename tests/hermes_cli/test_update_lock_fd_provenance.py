@@ -11,6 +11,7 @@ import threading
 import pytest
 
 from hermes_cli import update_lock
+from pm.writer_claim import child_kwargs
 
 
 @pytest.mark.platforms("posix")
@@ -66,6 +67,7 @@ def test_checkout_custody_never_borrows_a_local_readers_descriptor(tmp_path, des
             [sys.executable, "-I", str(contender), str(Path(update_lock.__file__).parents[1]),
              str(tmp_path / "other-home-marker"), str(root)],
             capture_output=True, text=True, encoding="utf-8", timeout=20, check=True,
+            **child_kwargs(),
         )
         assert json.loads(result.stdout)["acquired"] is False, (
             "a contender entered while the first owner was alive: its custody descriptor "
@@ -97,13 +99,16 @@ def test_exec_child_reenters_the_lock_it_explicitly_inherited(tmp_path):
     assert owner.acquire()
     child = subprocess.Popen(
         [sys.executable, "-I", str(child_script), str(Path(update_lock.__file__).parents[1]), str(root)],
-        pass_fds=update_lock.checkout_lock_fds(root), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        pass_fds=tuple(dict.fromkeys((*update_lock.checkout_lock_fds(root),
+                                     *child_kwargs().get("pass_fds", ())))),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         text=True, encoding="utf-8",
     )
     try:
         assert child.stdout.readline().strip() == "JOINED"
         owner.release()
         assert child.poll() is None
+        assert update_lock.checkout_lock_held(root), "the child must retain checkout custody itself"
         assert not contender.acquire(), "the inherited OFD must outlive the original owner"
         child.communicate("exit\n", timeout=20)
         assert child.returncode == 0

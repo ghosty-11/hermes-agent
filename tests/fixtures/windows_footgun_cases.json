@@ -1,0 +1,160 @@
+{
+  "description": "Inert scanner-input data for scripts/check-windows-footguns.py: source programs, templates and rule names whose bytes ARE footgun matches, so they must not live in the Python test modules the checker itself scans. The checker scans only .py files, so this corpus never fires a rule; the two reader test modules load it utf-8-sig and drive every case through the real scan_file() on written input files, preserving each scenario's exact bytes, newlines and expected findings. 'expected' rows are [line, stripped-line-text] pairs against the source's own line numbers; entries without 'expected' are asserted quiet. Templates keep their {placeholder} and are formatted by the readers exactly as before.",
+  "rule_names": {
+    "killpg": "bare os.killpg",
+    "sigkill": "bare signal.SIGKILL",
+    "posix_signals": "bare signal.SIGHUP / SIGUSR1 / SIGUSR2 / SIGALRM / SIGCHLD / SIGPIPE / SIGQUIT",
+    "setsid": "bare os.setsid"
+  },
+  "marker_boundaries": {
+    "module_reassigned_windows": {
+      "source": "import os\nimport signal\nimport pytest\npytestmark = pytest.mark.platforms('posix')\npytestmark = pytest.mark.platforms('windows')\ndef test_group():\n    os.killpg(7, signal.SIGKILL)\n",
+      "expected": [[7, "os.killpg(7, signal.SIGKILL)"]]
+    },
+    "module_reassigned_posix": {
+      "source": "import os\nimport signal\nimport pytest\npytestmark = pytest.mark.platforms('windows')\npytestmark = pytest.mark.platforms('posix')\ndef test_group():\n    os.killpg(7, signal.SIGKILL)\n",
+      "expected": []
+    },
+    "module_reassigned_unknown": {
+      "source": "import os\nimport signal\nimport pytest\npytestmark = pytest.mark.platforms('posix')\npytestmark = pytest.mark.platforms('unknown')\ndef test_group():\n    os.killpg(7, signal.SIGKILL)\n",
+      "expected": [[7, "os.killpg(7, signal.SIGKILL)"]]
+    },
+    "identity_decorator": {
+      "source": "import os\nimport signal\nclass Helpers:\n    @staticmethod\n    def platforms(*specs):\n        return lambda function: function\nhelpers = Helpers()\n@helpers.platforms('posix')\ndef test_group():\n    os.killpg(7, signal.SIGKILL)\n",
+      "expected": [[10, "os.killpg(7, signal.SIGKILL)"]]
+    },
+    "bare_identity_decorator": {
+      "source": "import os\nimport signal\ndef platforms(*specs):\n    return lambda function: function\n@platforms('posix')\ndef test_group():\n    os.killpg(7, signal.SIGKILL)\n",
+      "expected": [[7, "os.killpg(7, signal.SIGKILL)"]]
+    }
+  },
+  "platform_marks": {
+    "posix_marked_exempt": {
+      "source": "import os\nimport signal\nimport pytest\n\n\n@pytest.mark.platforms('posix')\ndef test_owned_group():\n    os.killpg(7, signal.SIGKILL)\n"
+    },
+    "unguarded_stays_checked": {
+      "source": "import os\nimport signal\n\n\ndef test_owned_group():\n    os.killpg(7, signal.SIGKILL)\n",
+      "expected": [[6, "os.killpg(7, signal.SIGKILL)"]]
+    },
+    "windows_mark_still_checked": {
+      "source": "import os\nimport pytest\n\n\n@pytest.mark.platforms('windows')\ndef test_owned_group():\n    os.killpg(7, 0)\n",
+      "expected": [[7, "os.killpg(7, 0)"]]
+    },
+    "arch_posix_exempt": {
+      "source": "import os\nimport pytest\n\n@pytest.mark.platforms('posix', arch='arm64')\ndef test_owned():\n    os.setsid()\n"
+    },
+    "arch_any_still_checked": {
+      "source": "import os\nimport pytest\n\n@pytest.mark.platforms('any', arch='arm64')\ndef test_owned():\n    os.setsid()\n",
+      "expected": [[6, "os.setsid()"]]
+    },
+    "module_pytestmark": {
+      "source": "import fcntl\nimport pytest\npytestmark = pytest.mark.platforms('posix')\n\n\ndef test_owned_group():\n    import os\n    os.killpg(7, 0)\n",
+      "expected": [[1, "import fcntl"]]
+    },
+    "class_mark_protects": {
+      "source": "import os\nimport pytest\n\n\n@pytest.mark.platforms('posix')\nclass TestOwned:\n    def test_group(self):\n        os.killpg(3, 0)\n"
+    },
+    "non_test_class_still_checked": {
+      "source": "import os\nimport pytest\n\n\n@pytest.mark.platforms('posix')\nclass Helper:\n    def test_group(self):\n        os.killpg(3, 0)\n",
+      "expected": [[8, "os.killpg(3, 0)"]]
+    },
+    "decorated_helper_still_checked": {
+      "source": "import os\nimport pytest\n\n\n@pytest.mark.platforms('posix')\ndef posix_helper():\n    os.setsid()\n",
+      "expected": [[7, "os.setsid()"]]
+    },
+    "default_arguments_still_checked": {
+      "source": "import signal\nimport pytest\n\n\n@pytest.mark.platforms('posix')\ndef test_defaults(term=signal.SIGKILL):\n    pass\n",
+      "expected": [[6, "def test_defaults(term=signal.SIGKILL):"]]
+    },
+    "unknown_gate_template": {
+      "source": "import os\nimport pytest\nSPEC = 'posix'\n\n{decorator}\ndef test_owned():\n    os.setsid()\n",
+      "expected": [[7, "os.setsid()"]]
+    }
+  },
+  "conditionals": {
+    "entry_raise_template": {
+      "source": "import os\nimport signal\nimport sys\n\n\ndef owned_group():\n    {guard}\n        raise RuntimeError('POSIX required')\n    os.killpg(7, signal.SIGKILL)\n"
+    },
+    "docstring_then_guard": {
+      "source": "import os\n\n\ndef owned_group():\n    \"\"\"Wait for the owned session.\"\"\"\n    if os.name != 'posix':\n        raise RuntimeError('POSIX required')\n    os.killpg(7, 0)\n"
+    },
+    "guard_after_statements": {
+      "source": "import os\n\n\ndef owned_group():\n    leader = 1\n    if os.name != 'posix':\n        raise RuntimeError('POSIX required')\n    os.killpg(7, 0)\n",
+      "expected": [[8, "os.killpg(7, 0)"]]
+    },
+    "entry_return_still_checked": {
+      "source": "import os\n\n\ndef owned_group():\n    if os.name != 'posix':\n        return None\n    os.killpg(7, 0)\n",
+      "expected": [[7, "os.killpg(7, 0)"]]
+    },
+    "posix_branch_excused": {
+      "source": "import os\n\n\ndef spawn():\n    if os.name == 'posix':\n        os.setsid()\n    return None\n"
+    },
+    "windows_branch_still_checked": {
+      "source": "import os\n\n\ndef probe():\n    if os.name == 'nt':\n        os.setsid()\n    return None\n",
+      "expected": [[6, "os.setsid()"]]
+    },
+    "else_branch_excused": {
+      "source": "import signal\nimport sys\n\n\ndef install_alarm():\n    if sys.platform == 'win32':\n        return None\n    else:\n        signal.signal(signal.SIGALRM, None)\n"
+    },
+    "fifo_helper_precondition": {
+      "source": "import os\nimport signal\n\n\ndef substituted_fifo(path):\n    if os.name != \"posix\":\n        raise RuntimeError(\"FIFO substitution requires POSIX\")\n    previous = signal.signal(signal.SIGALRM, None)\n    signal.alarm(5)\n    signal.signal(signal.SIGALRM, previous)\n"
+    },
+    "malformed_syntax_still_scanned": {
+      "source": "import os\nimport pytest\n\n@pytest.mark.platforms('posix')\ndef test_broken(:\n    os.killpg(1, 0)\n",
+      "expected": [[6, "os.killpg(1, 0)"]]
+    }
+  },
+  "codec_ownership": {
+    "fdopen_binary_nested_first_arg": {
+      "source": "import os\nwith os.fdopen(int('0'), 'rb', buffering=0) as stream:\n    pass\n"
+    },
+    "fdopen_keyword_binary": {
+      "source": "import os\nstream = os.fdopen(watch_fd, mode='wb')\n"
+    },
+    "fdopen_text_requires_encoding": {
+      "source": "import os\nstream = os.fdopen(watch_fd, 'r')\n",
+      "expected": [[2, "stream = os.fdopen(watch_fd, 'r')"]]
+    },
+    "fdopen_keyword_text_requires_encoding": {
+      "source": "import os\nstream = os.fdopen(watch_fd, mode='r')\n",
+      "expected": [[2, "stream = os.fdopen(watch_fd, mode='r')"]]
+    }
+  },
+  "text_multiline": {
+    "encoded_on_continuation": {
+      "source": "import subprocess\nsubprocess.run(['echo'], text=True,\n               encoding='utf-8', errors='replace', check=False)\n"
+    },
+    "unencoded_continuation": {
+      "source": "import subprocess\nsubprocess.run(['echo'], text=True,\n               capture_output=True, check=False)\n",
+      "expected": [[2, "subprocess.run(['echo'], text=True,"]]
+    },
+    "neighbor_call_encoded": {
+      "source": "import subprocess\nsubprocess.run(['echo'], text=True,\n               capture_output=True, check=False)\nout = subprocess.run(['git', 'tag'], capture_output=True,\n                     encoding='utf-8')\n",
+      "expected": [[2, "subprocess.run(['echo'], text=True,"]]
+    },
+    "same_line_encoded": {
+      "source": "import subprocess\nsubprocess.run(cmd, text=True, encoding='utf-8')\n"
+    }
+  },
+  "generated_pipes": {
+    "binary_rb": {
+      "source": "script = f\"with os.fdopen(os.open({str(gate)!r}, os.O_RDWR), 'rb') as stream:\\n    pass\\n\"\n"
+    },
+    "text_r": {
+      "source": "script = f\"with os.fdopen(os.open({str(gate)!r}, os.O_RDWR), 'r') as stream:\\n    pass\\n\"\n",
+      "expected": [[1, "script = f\"with os.fdopen(os.open({str(gate)!r}, os.O_RDWR), 'r') as stream:\\n    pass\\n\""]]
+    }
+  },
+  "shebang": {
+    "marked_test_body": {
+      "source": "import subprocess\nimport pytest\n\n\n@pytest.mark.platforms('posix')\ndef test_generated_child():\n    subprocess.run(['./gen.sh'])\n",
+      "expected": [[7, "subprocess.run(['./gen.sh'])"]]
+    }
+  },
+  "codec_policy": {
+    "platform_marked_body": {
+      "source": "import pytest\n\n\n@pytest.mark.platforms('posix')\ndef test_codec_policy(tmp_path):\n    (tmp_path / 'out.txt').write_text('x', encoding='utf-8-sig')\n    data = (tmp_path / 'in.txt').read_text(encoding='utf-8')\n",
+      "expected": [[6, "write"], [7, "read"]]
+    }
+  }
+}

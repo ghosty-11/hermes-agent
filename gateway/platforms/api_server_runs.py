@@ -13,7 +13,7 @@ import uuid
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Optional
 
 try:
     from aiohttp import web
@@ -26,7 +26,7 @@ except ImportError:
     # would reset the already-imported ``web`` to None (500 on POST /v1/runs).
     RequestKey = None  # type: ignore[assignment,misc]
 
-from gateway.platforms.api_server_room_grants import _json_error, _room_grant_error_response
+from gateway.platforms.api_server_room_grants import _json_error, _room_grant_error_response, room_run_claims
 from gateway.turn_executor import _UnboundedThreadExecutor
 from gateway.platforms.api_server_run_idempotency import TERMINAL_STATUSES
 
@@ -320,10 +320,10 @@ def _confirm_strict_run_before_inference(
     agent: Any,
     _strict,
     *,
-    strict: Dict[str, Any],
-    strict_runtime_request: Dict[str, Any],
+    strict: dict[str, Any],
+    strict_runtime_request: dict[str, Any],
     session_id: str,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Confirm runtime, image capability and the effective-session lock.
 
     Runs after admission and agent construction, BEFORE run_conversation.
@@ -384,7 +384,7 @@ def _confirm_strict_run_before_inference(
             "refusing the strict request.",
         )
 
-    def _matches(entry: Optional[Dict[str, Any]]) -> bool:
+    def _matches(entry: Optional[dict[str, Any]]) -> bool:
         return (
             isinstance(entry, dict)
             and entry.get("model") == strict["model"]
@@ -406,7 +406,7 @@ def _confirm_strict_run_before_inference(
     return runtime
 
 
-def _strict_persisted_lock(self, _strict, session_id: Optional[str]) -> Optional[Dict[str, Any]]:
+def _strict_persisted_lock(self, _strict, session_id: Optional[str]) -> Optional[dict[str, Any]]:
     """The confirmed ``browser_model_lock`` on *session_id*'s row, if any."""
     if not session_id:
         return None
@@ -560,14 +560,19 @@ def _room_permission_for(request: web.Request) -> str:
 def _run_idempotency_scope(self, request: web.Request, *, _api_server) -> str:
     """Opaque auth/profile namespace; never persist bearer credentials."""
     if self._room_grant_token(request):
-        claims = self._room_grant_claims(request, permission=_room_permission_for(request))
+        claims = room_run_claims(self, request, permission=_room_permission_for(request))
         _remember_room_retention(request, claims)
-        parts = (claims[k] for k in (
-            "room_id", "home_install_id", "authority_gateway_id", "authority_epoch",
-            "member_id", "target_install_id", "target_profile"))
-    else:
-        parts = (_api_server._api_request_profile.get() or "default",
-                 self._expected_api_key() or "unauthenticated-test-listener")
+        return room_run_scope(claims)
+    parts = (_api_server._api_request_profile.get() or "default",
+             self._expected_api_key() or "unauthenticated-test-listener")
+    return hashlib.sha256("\0".join(map(str, parts)).encode()).hexdigest()
+
+
+def room_run_scope(claims: dict[str, Any]) -> str:
+    """The run namespace of one room member, whichever of its grant's permissions authenticated."""
+    parts = (claims[k] for k in (
+        "room_id", "home_install_id", "authority_gateway_id", "authority_epoch",
+        "member_id", "target_install_id", "target_profile"))
     return hashlib.sha256("\0".join(map(str, parts)).encode()).hexdigest()
 
 
@@ -575,7 +580,7 @@ def _check_run_auth(self, request: web.Request, *, permission: str, _api_server)
     if not self._room_grant_token(request):
         return self._check_auth(request)
     try:
-        self._room_grant_claims(request, permission=permission)
+        room_run_claims(self, request, permission=permission)
     except Exception as exc:
         return _room_grant_error_response(exc, _openai_error=_api_server._openai_error)
     return None
@@ -722,8 +727,6 @@ class _RunLaunch:
     session_history_delivery: bool
     agent_kwargs: dict  # ``_create_agent`` keyword arguments (prompt, model overrides, route, room policy)
     request_profile: Any
-    browser_control_principal: Any
-    browser_control_transport_family: Any
     strict: Optional[dict[str, Any]]
     strict_runtime_request: Optional[dict[str, Any]]
     strict_runtime: Optional[dict[str, Any]] = None
@@ -1111,8 +1114,6 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
                 "requested_model", "requested_provider", "model_options", "strict_controls"
             )}),
         request_profile=_api_server._api_request_profile.get(),
-        browser_control_principal=_api_server._api_request_browser_control_principal.get(),
-        browser_control_transport_family=_api_server._api_request_browser_control_transport_family.get(),
         strict=strict,
         strict_runtime_request=strict_runtime_request,
         turn_author=turn_author,
@@ -1423,7 +1424,7 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
                     stream_delta_callback=_text_cb, tool_progress_callback=self._make_run_event_callback(run_id, loop),
                     interim_assistant_callback=_interim_cb, **run.agent_kwargs)
             self._active_run_agents[run_id] = agent
-            def _publish_runtime(runtime: Dict[str, Any]) -> None:
+            def _publish_runtime(runtime: dict[str, Any]) -> None:
                 self._set_run_status(run_id, "running", runtime=runtime)
                 loop.call_soon_threadsafe(
                     run.put_event,
@@ -1660,9 +1661,6 @@ def _mark_run_event(self, run_id: str, name: str, **fields: Any) -> None:
             q.put_nowait(_run_event(run_id, name, **fields))
 
 
-_APPROVAL_CHOICE_ALIASES = {"approve": "once", "approved": "once", "allow": "once"}
-
-
 async def _handle_run_approval(self, request: web.Request, *, _api_server) -> web.Response:
     """POST /v1/runs/{run_id}/approval — resolve a pending run approval."""
     _openai_error = _api_server._openai_error
@@ -1678,8 +1676,10 @@ async def _handle_run_approval(self, request: web.Request, *, _api_server) -> we
         if self._room_grant_token(request) and body.get('choice') not in {'once', 'deny'}:
             return _json_error(_openai_error, 'Room approvals require once or deny', status=400)
         return await _respond_authority_run(self, run_id, body, kind='approval', _api_server=_api_server)
-    raw_choice = str(body.get("choice", "")).strip().lower()
-    choice = _APPROVAL_CHOICE_ALIASES.get(raw_choice, raw_choice)
+    # Normalize before the allow-list check below so aliases ("approve") aren't rejected here; the
+    # alias map lives in tools.approval (lazy import: this module must not pull it in at load time).
+    from tools.approval import canonical_approval_choice
+    choice = canonical_approval_choice(body.get("choice", ""))
     room_scoped = bool(self._room_grant_token(request))
     raw_request_id = body.get("request_id")
     request_id = raw_request_id.strip() if isinstance(raw_request_id, str) else ""

@@ -249,7 +249,7 @@ def dependency_closure(resources: list[Path], products: tuple[Path, ...],
         launcher = install / ".hermes" / "bin" / name
         if not launcher.is_file() or not _owns_launcher(launcher, install):
             continue
-        body = launcher.read_text(encoding="utf-8")
+        body = launcher.read_text(encoding="utf-8-sig")
         if not body.startswith("#!/bin/sh\n"):
             raise ValueError(f"unsupported launcher interpreter binding: {launcher}")
         tokens = shlex.split(body.split("\n", 1)[1])
@@ -279,7 +279,7 @@ def dependency_closure(resources: list[Path], products: tuple[Path, ...],
                     reference(path)
                 if name == "pyvenv.cfg" and path.is_file():
                     settings = {}
-                    for line in path.read_text(encoding="utf-8").splitlines():
+                    for line in path.read_text(encoding="utf-8-sig").splitlines():
                         if "=" in line:
                             key, value = line.split("=", 1)
                             settings[key.strip().lower()] = value.strip()
@@ -331,9 +331,7 @@ def mutation_roots(homes: list[Path], install: Path) -> list[Path]:
     for home in homes:
         for name in ("skills", "config.yaml", ".env", "cron", "plugins", "environments"):
             dest = home / name
-            if name == "skills" and dest.is_dir():
-                inspect(dest)
-            elif dest.is_symlink():
+            if (name == "skills" and dest.is_dir()) or dest.is_symlink():
                 inspect(dest)
     return sorted(referents)
 

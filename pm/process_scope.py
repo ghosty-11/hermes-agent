@@ -134,7 +134,7 @@ class OwnedScope:
         self.kwargs = {**spawn, **owned_spawn_kwargs(),
                        "pass_fds": tuple(dict.fromkeys((*spawn.get("pass_fds", ()), *carried)))}
 
-    def __enter__(self) -> "OwnedScope":
+    def __enter__(self) -> OwnedScope:
         return self
 
     def spawn(self, args, **popen_kwargs) -> subprocess.Popen:
@@ -282,13 +282,16 @@ def owned_spawn(spawn: dict, environment: dict, retained=()) -> OwnedScope:
     return OwnedScope(spawn, environment, retained)
 
 def _quiescent(proc: subprocess.Popen, paths, *, stop: bool = False,
-              liveness: "LivenessSentinel | None" = None) -> None:
+              liveness: LivenessSentinel | None = None) -> None:
     """Wait for the owned session, refusing cleanup without positive tree quiescence.
 
     A stopped leader is never used to authorize signalling a reused group ID.
     An empty POSIX group is insufficient if a descendant escaped it; the inherited
     liveness sentinel must also reach EOF.
     """
+    if os.name != "posix":
+        raise RuntimeError("owned process scope requires POSIX")
+
     # Popen's unreaped leader pins its PID. Never signal via a PID after wait
     # or poll has reaped it: a new, unrelated group may reuse that number.
     if stop and proc.returncode is None:

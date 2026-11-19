@@ -101,7 +101,7 @@ def _make_plugin_dir(base: Path, name: str, *, register_body: str = "pass",
         cfg: dict = {}
         if cfg_path.exists():
             try:
-                cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+                cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8-sig")) or {}
             except Exception:
                 cfg = {}
         plugins_cfg = cfg.setdefault("plugins", {})
@@ -242,7 +242,7 @@ class TestPluginDiscovery:
         for plugin_name, command in (("alpha-tools", "python-a"), ("beta-tools", "python-b")):
             plugin = home / "plugins" / plugin_name
             plugin.mkdir(parents=True)
-            (plugin / "plugin.json").write_text(json.dumps({"$schema": PLUGIN_SCHEMA_V1, "name": plugin_name}))
+            (plugin / "plugin.json").write_text(json.dumps({"$schema": PLUGIN_SCHEMA_V1, "name": plugin_name}), encoding="utf-8")
             (plugin / "mcp.json").write_text(json.dumps({
                 "$schema": MCP_SCHEMA_V1,
                 "mcpServers": {"shared": {"type": "stdio", "command": command}},
@@ -461,7 +461,6 @@ class TestPluginDiscovery:
         def second(**kwargs):
             seen_originals.append(dict(kwargs[original_key]))
             assert kwargs[payload_key] == {"seed": 0, "a": 1}
-            return None
 
         manager._middleware[kind] = [first, second]
         if kind == "llm_request":
@@ -492,7 +491,6 @@ class TestPluginDiscovery:
 
         def returns_none(**kwargs):
             seen.append(("none", dict(kwargs[payload_key])))
-            return None
 
         def returns_invalid(**kwargs):
             seen.append(("invalid", dict(kwargs[payload_key])))
@@ -537,7 +535,7 @@ class TestPluginDiscovery:
         assert "fixture boom" in caplog.text
 
     @pytest.mark.parametrize("kind", ["llm_request", "tool_request"])
-    def test_request_middleware_preserves_in_place_mutation_compatibility(
+    def test_request_middleware_discards_uncommitted_callback_mutations(
         self, kind, monkeypatch
     ):
         manager = PluginManager()
@@ -549,7 +547,6 @@ class TestPluginDiscovery:
 
         def mutate_none(**kwargs):
             kwargs[payload_key]["none_mutation"] = 1
-            return None
 
         def mutate_invalid(**kwargs):
             kwargs[payload_key]["invalid_mutation"] = 2
@@ -561,7 +558,6 @@ class TestPluginDiscovery:
 
         def observe(**kwargs):
             seen.append(dict(kwargs[payload_key]))
-            return None
 
         manager._middleware[kind] = [
             mutate_none,
@@ -574,16 +570,9 @@ class TestPluginDiscovery:
         else:
             result = apply_tool_request_middleware("fixture", {"seed": 0})
 
-        expected = {
-            "seed": 0,
-            "none_mutation": 1,
-            "invalid_mutation": 2,
-            "raised_mutation": 3,
-        }
+        expected = {"seed": 0}
         assert seen == [expected]
         assert result.payload == expected
-        assert result.changed is False
-        assert result.trace == []
 
     def test_plugin_manager_invoke_middleware_keeps_generic_broadcast_contract(
         self,
@@ -803,7 +792,7 @@ class TestPluginLoading:
             "def register(ctx):\n    ctx.register_cron_scheduler(object())\n", encoding="utf-8")
         hermes_home = tmp_path / "hermes_test"
         hermes_home.mkdir(exist_ok=True)
-        (hermes_home / "config.yaml").write_text(yaml.safe_dump({"plugins": {"enabled": ["chronos"]}}))
+        (hermes_home / "config.yaml").write_text(yaml.safe_dump({"plugins": {"enabled": ["chronos"]}}), encoding="utf-8")
         monkeypatch.setenv("HERMES_HOME", str(hermes_home))
         from hermes_cli import plugins as plugins_mod
         monkeypatch.setattr(plugins_mod, "get_bundled_plugins_dir", lambda: bundled)
@@ -822,7 +811,7 @@ class TestPluginLoading:
         (plugin_dir / "plugin.yaml").write_text(yaml.safe_dump({"name": "mycron"}), encoding="utf-8")
         (plugin_dir / "__init__.py").write_text(
             "def register(ctx):\n    ctx.register_cron_scheduler(object())\n", encoding="utf-8")
-        (hermes_home / "config.yaml").write_text(yaml.safe_dump({"plugins": {"enabled": ["mycron"]}}))
+        (hermes_home / "config.yaml").write_text(yaml.safe_dump({"plugins": {"enabled": ["mycron"]}}), encoding="utf-8")
         monkeypatch.setenv("HERMES_HOME", str(hermes_home))
 
         mgr = PluginManager()

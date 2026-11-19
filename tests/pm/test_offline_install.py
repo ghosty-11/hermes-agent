@@ -7,8 +7,8 @@ import pytest
 from pm.lock import Lockfile
 from pm.package import InstallError
 from pm.store import Store, current_target
-from tests.pm._fixtures import served as served  # noqa: F401
-from tests.pm.test_pm_core import pm_env as pm_env  # noqa: F401
+from tests.pm._fixtures import served as served  # noqa: PLC0414 -- explicit pytest fixture export
+from tests.pm.test_pm_core import pm_env as pm_env  # noqa: PLC0414 -- self-alias prevents fixture-parameter F811
 
 
 def test_offline_tool_refuses_cold_cache_before_downloader_and_installs_cached_archive(pm_env, monkeypatch):

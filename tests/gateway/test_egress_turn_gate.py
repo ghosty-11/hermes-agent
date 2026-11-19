@@ -67,6 +67,9 @@ class Adapter(BasePlatformAdapter):
     async def send_document(self, chat_id, file_path, **kwargs):
         return self.receipt("document", chat_id)
 
+    async def send_reply_document(self, chat_id, file_path, **kwargs):
+        return self.receipt("reply_document", chat_id)
+
     async def send_native_task_card_progress(self, chat_id, tasks, **kwargs):
         return self.receipt("card", chat_id)
 
@@ -395,3 +398,46 @@ async def test_detached_publisher_outlives_turn_refusal():
     adapter.results.pop("send")
     assert (await task).success
     assert adapter.calls == [("send", CHAT), ("send", CHAT)]
+
+
+@pytest.mark.asyncio
+async def test_reply_document_blocked_by_prior_destination_refusal():
+    adapter = Adapter()
+    adapter.results["edit"] = DECLINE
+    document = "/tmp/reply-brief.txt"
+    with begin_turn():
+        assert await adapter.edit_message(CHAT, "preview", "update") is DECLINE
+        assert await adapter.send_reply_document(CHAT, document) is DECLINE
+        assert refused(Platform.SLACK, CHAT) is DECLINE
+        assert adapter.calls == [("edit", CHAT)]
+        assert (await adapter.send_reply_document("C2", document)).success
+        assert adapter.calls == [("edit", CHAT), ("reply_document", "C2")]
+        with begin_turn():
+            assert refused(Platform.SLACK, CHAT) is None
+            assert (await adapter.send_reply_document(CHAT, document)).success
+        assert refused(Platform.SLACK, CHAT) is DECLINE
+        assert adapter.calls == [("edit", CHAT), ("reply_document", "C2"),
+                                 ("reply_document", CHAT)]
+    assert refused(Platform.SLACK, CHAT) is None
+    assert (await adapter.send_reply_document(CHAT, document)).success
+    assert adapter.calls == [("edit", CHAT), ("reply_document", "C2"),
+                             ("reply_document", CHAT), ("reply_document", CHAT)]
+
+
+@pytest.mark.asyncio
+async def test_reply_document_decline_blocks_later_send_within_turn():
+    adapter = Adapter()
+    adapter.results["reply_document"] = DECLINE
+    document = "/tmp/reply-report.pdf"
+    with begin_turn():
+        assert await adapter.send_reply_document(CHAT, document) is DECLINE
+        assert refused(Platform.SLACK, CHAT) is DECLINE
+        blocked = await adapter.send(CHAT, "secret")
+        assert declined_send(blocked)
+        assert blocked.raw_response["code"] == EGRESS_DECLINE_CODE
+        assert adapter.calls == [("reply_document", CHAT)]
+        assert (await adapter.send("C2", "safe")).success
+        assert adapter.calls == [("reply_document", CHAT), ("send", "C2")]
+    assert refused(Platform.SLACK, CHAT) is None
+    adapter.results.pop("reply_document")
+    assert (await adapter.send_reply_document(CHAT, document)).success

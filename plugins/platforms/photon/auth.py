@@ -19,7 +19,7 @@ import uuid
 from base64 import b64encode
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Optional
 
 try:
     import httpx
@@ -152,7 +152,7 @@ def check_photon_token_valid(token: str) -> bool:
     return True
 
 
-def load_stored_project_credentials() -> Tuple[Optional[str], Optional[str]]:
+def load_stored_project_credentials() -> tuple[Optional[str], Optional[str]]:
     """Auth file's credential pair, independent of any environment field."""
     entry = _pool_first(_load_auth(), "photon_project") or {}
     project_id = entry.get("spectrum_project_id") or entry.get("project_id")
@@ -160,7 +160,7 @@ def load_stored_project_credentials() -> Tuple[Optional[str], Optional[str]]:
     return (project_id, secret) if project_id and secret else (None, None)
 
 
-def load_project_credentials() -> Tuple[Optional[str], Optional[str]]:
+def load_project_credentials() -> tuple[Optional[str], Optional[str]]:
     """Complete env pair wins, then a complete stored pair; never merge partial groups."""
     env_id = _get_scoped_secret("PHOTON_PROJECT_ID")
     env_sec = _get_scoped_secret("PHOTON_PROJECT_SECRET")

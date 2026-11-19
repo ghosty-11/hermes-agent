@@ -462,7 +462,6 @@ def _make_runner(adapter):
     runner._fallback_model = None
     runner._session_db = None
     runner._running_agents = {}
-    runner._session_run_generation = {}
     runner.session_store = SimpleNamespace(_entries={}, _save=lambda: None)
     runner.hooks = SimpleNamespace(loaded_hooks=False)
     runner.config = SimpleNamespace(
@@ -511,8 +510,8 @@ def test_tool_progress_mode_follows_profile_through_the_real_scoping_seam(monkey
     beta.mkdir(parents=True)
     # Leaked value from whichever profile's process env loaded last under multiplexing.
     monkeypatch.setenv("HERMES_TOOL_PROGRESS_MODE", "off")
-    (root / ".env").write_text("HERMES_TOOL_PROGRESS_MODE=log\n")
-    (beta / ".env").write_text("HERMES_TOOL_PROGRESS_MODE=verbose\n")
+    (root / ".env").write_text("HERMES_TOOL_PROGRESS_MODE=log\n", encoding="utf-8")
+    (beta / ".env").write_text("HERMES_TOOL_PROGRESS_MODE=verbose\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(root))
     monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: root)
 
@@ -1533,7 +1532,7 @@ async def test_transformed_response_edits_streamed_message_in_place(monkeypatch,
 async def test_transformed_final_is_not_marked_sent_when_edit_fails(monkeypatch, tmp_path):
     """#119323: when the in-place edit carrying a transformed final fails on a chat platform,
     the response must not be marked already_sent, or the transformed text is never delivered."""
-    adapter, result = await _run_with_agent(
+    _adapter, result = await _run_with_agent(
         monkeypatch,
         tmp_path,
         TransformedStreamAgent,
@@ -1853,7 +1852,7 @@ async def test_run_agent_drops_tool_progress_after_generation_invalidation(monke
         thread_id=None,
     )
     session_key = "agent:main:discord:dm:dm-1"
-    runner._session_run_generation[session_key] = 1
+    runner._session_state(session_key).persistent.run_generation = 1
 
     original_send = adapter.send
     invalidated = {"done": False}
@@ -1914,7 +1913,7 @@ async def test_run_agent_drops_interim_commentary_after_generation_invalidation(
         thread_id=None,
     )
     session_key = "agent:main:discord:dm:dm-2"
-    runner._session_run_generation[session_key] = 1
+    runner._session_state(session_key).persistent.run_generation = 1
 
     original_send = adapter.send
     invalidated = {"done": False}

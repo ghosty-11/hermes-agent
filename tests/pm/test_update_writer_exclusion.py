@@ -28,16 +28,16 @@ def test_other_pm_writer_refuses_while_update_owns_shared_state(tmp_path, monkey
                    if key != "HERMES_RETAINED_WRITER_CLAIMS"}
     with pm_writer_claim(transaction=True):
         refused = subprocess.run([sys.executable, "-I", "-S", "-c", child],
-                                 env=environment, capture_output=True, text=True, timeout=15)
+                                 env=environment, capture_output=True, text=True, timeout=15, check=False)
         assert refused.returncode != 0
     admitted = subprocess.run([sys.executable, "-I", "-S", "-c", child],
-                              env=environment, capture_output=True, text=True, timeout=15)
+                              env=environment, capture_output=True, text=True, timeout=15, check=False)
     assert admitted.returncode == 0, admitted.stderr
 
 
 @pytest.mark.platforms("posix")
 def test_unpublished_child_interrupt_retains_inputs(tmp_path, monkeypatch):
-    import pm.process_scope as process_scope
+    from pm import process_scope
 
     retained = tmp_path / "staged-input"
     created = []
@@ -69,7 +69,7 @@ def test_unpublished_child_interrupt_retains_inputs(tmp_path, monkeypatch):
 
 @pytest.mark.platforms("posix")
 def test_unpublished_child_failure_raises_retention_error(tmp_path, monkeypatch):
-    import pm.process_scope as process_scope
+    from pm import process_scope
 
     retained = tmp_path / "staged-input"
     created = []
@@ -128,7 +128,7 @@ def _fail_after_spawn(monkeypatch, process_scope, created, error):
 
 
 def test_failure_after_spawn_reaps_child(monkeypatch):
-    import pm.process_scope as process_scope
+    from pm import process_scope
 
     created = []
     _fail_after_spawn(monkeypatch, process_scope, created, KeyboardInterrupt)
@@ -147,8 +147,9 @@ def test_failure_after_spawn_reaps_child(monkeypatch):
             proc.wait(timeout=10)
 
 
+@pytest.mark.platforms("posix")
 def test_interrupt_after_child_creation_reaps_before_propagating(monkeypatch):
-    import pm.process_scope as process_scope
+    from pm import process_scope
 
     created = []
     _fail_after_spawn(monkeypatch, process_scope, created, KeyboardInterrupt)
@@ -172,9 +173,10 @@ def test_interrupt_after_child_creation_reaps_before_propagating(monkeypatch):
             proc.wait(timeout=10)
 
 
+@pytest.mark.platforms("posix")
 @pytest.mark.parametrize("failed_step", ["terminate", "wait"])
 def test_unproved_spawn_cleanup_retains_child(monkeypatch, failed_step):
-    import pm.process_scope as process_scope
+    from pm import process_scope
 
     created = []
     original_kill = subprocess.Popen.kill
@@ -214,8 +216,9 @@ def test_unproved_spawn_cleanup_retains_child(monkeypatch, failed_step):
             original_wait(proc, timeout=10)
 
 
+@pytest.mark.platforms("posix")
 def test_unproved_spawn_cleanup_preserves_cancellation(monkeypatch):
-    import pm.process_scope as process_scope
+    from pm import process_scope
 
     created = []
     cancellation = KeyboardInterrupt()
@@ -275,7 +278,7 @@ def test_exception_retains_escaped_descendant_holding_liveness(tmp_path):
                 while not marker.exists() and time.monotonic() < deadline:
                     time.sleep(0.01)
                 assert marker.exists()
-                pid = int(marker.read_text())
+                pid = int(marker.read_text(encoding="utf-8-sig"))
                 raise ValueError("caller failed")
         assert isinstance(raised.value.__cause__, ValueError)
         assert marker in raised.value.retained_paths
@@ -337,7 +340,7 @@ def _spawn_escaped_liveness_holder(scope, env, marker):
     while not marker.exists() and time.monotonic() < deadline:
         time.sleep(0.01)
     assert marker.exists()
-    return int(marker.read_text())
+    return int(marker.read_text(encoding="utf-8-sig"))
 
 
 @pytest.mark.platforms("posix")
@@ -431,9 +434,10 @@ def test_owned_scope_requires_finish():
     assert proc.returncode is not None
 
 
+@pytest.mark.platforms("posix")
 def test_completion_retains_request_when_spawn_cleanup_unproved(tmp_path, monkeypatch):
     import hermes_cli.update_completion as completion
-    import pm.process_scope as process_scope
+    from pm import process_scope
 
     directory = tmp_path / "request"
     directory.mkdir()

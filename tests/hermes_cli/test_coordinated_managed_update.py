@@ -28,7 +28,6 @@ Owned defects (review findings, 2026-10-25):
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import os
 import shlex
@@ -37,13 +36,16 @@ import subprocess
 import sys
 import textwrap
 import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
 from tests.pm._fixtures import _wheel
+
+if os.name == "posix":
+    import fcntl
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -114,7 +116,7 @@ def test_locked_source_build_child_runs_holding_every_retained_claim(tmp_path, m
         run_in_custody(repo, command, "probe build", env=env, cwd=repo)
 
         assert proof.is_file(), "the custody launcher never ran the build command"
-        child = json.loads(proof.read_text())
+        child = json.loads(proof.read_text(encoding="utf-8-sig"))
         assert child["marker"] == "ran"
         assert child["pid"] != os.getpid()
         assert child["checkout_fd"], "the build command ran without the checkout lock descriptor"
@@ -260,7 +262,7 @@ def _admit_override_preflight(tmp_path, monkeypatch):
     # intentional override, and the override's version is what got installed.
     import tomllib
 
-    resolved = tomllib.loads((tmp_path / "staging" / "workspace" / "uv.lock").read_text())
+    resolved = tomllib.loads((tmp_path / "staging" / "workspace" / "uv.lock").read_text(encoding="utf-8-sig"))
     overrides = resolved.get("manifest", {}).get("overrides", [])
     assert any(entry.get("name") == "fixturedep" for entry in overrides), \
         "the resolved workspace lock lost the intentional override"
@@ -288,11 +290,11 @@ def test_offline_preflight_refuses_a_missing_configured_plugin_before_mutation(
     _home_using_removed_core_feature(home)
     config_before = (home / "config.yaml").read_bytes()
     installed_state = installed / "application-state"
-    installed_state.write_text("unchanged\n")
+    installed_state.write_text("unchanged\n", encoding="utf-8")
     with pytest.raises(RuntimeError, match="Configured plugin 'spotify' is unavailable locally"):
         stage_local_inputs(source, installed, tmp_path / "missing-plugin-admission", [])
     assert (home / "config.yaml").read_bytes() == config_before
-    assert installed_state.read_text() == "unchanged\n"
+    assert installed_state.read_text(encoding="utf-8-sig") == "unchanged\n"
 
 
 # ── Offline completion: removed-core migration must stay offline, fail loud ───
@@ -334,7 +336,7 @@ class _RecordingCatalog:
                     payload = json.dumps({
                         "entries": [recorder.serve_entry("spotify")],
                         "removed": [],
-                        "generated_at": datetime.now(timezone.utc).isoformat(),
+                        "generated_at": datetime.now(UTC).isoformat(),
                     }).encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")

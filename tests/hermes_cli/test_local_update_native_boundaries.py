@@ -47,11 +47,11 @@ def test_source_script_child_adopts_retained_kernel_claim(tmp_path, monkeypatch)
         with child_spawn(env) as spawn:
             calibration = subprocess.run([str(bin_dir / "node"), str(script)],
                                          cwd=root, env=env, capture_output=True,
-                                         text=True, timeout=15, **spawn)
+                                         text=True, timeout=15, check=False, **spawn)
         assert calibration.returncode == 0, calibration.stderr
         proof.unlink()
         run_source_script(root, "scripts/build/probe.py", env=env, label="Fixture child")
-        assert proof.read_text() == "adopted"
+        assert proof.read_text(encoding="utf-8-sig") == "adopted"
 
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize("caller", ["source", "git", "completion"])
@@ -106,8 +106,8 @@ def test_mutating_caller_retains_claim_after_parent_loss(tmp_path, caller):
             "sys.stdout.buffer.write(content)\n"
         )
         _git(root, "init", "-b", "main")
-        (root / ".gitattributes").write_text("tracked filter=hold\n")
-        (root / "tracked").write_text("owned Git mutation\n")
+        (root / ".gitattributes").write_text("tracked filter=hold\n", encoding="utf-8")
+        (root / "tracked").write_text("owned Git mutation\n", encoding="utf-8")
         _git(root, "config", "filter.hold.smudge", shlex.quote(str(child)))
         _git(root, "config", "filter.hold.clean", "cat")
         _git(root, "config", "filter.hold.required", "true")
@@ -156,7 +156,7 @@ def test_mutating_caller_retains_claim_after_parent_loss(tmp_path, caller):
                HERMES_INSTALL_ROOT=str(root),
                PATH=str(fixture_bin) + os.pathsep + os.environ.get("PATH", os.defpath))
     unheld = subprocess.run([sys.executable, "-I", "-S", "-c", contender],
-                            env=env, capture_output=True, text=True, timeout=15)
+                            env=env, capture_output=True, text=True, timeout=15, check=False)
     assert unheld.returncode == 0, unheld.stderr
     libc = ctypes.CDLL(None, use_errno=True)
     previous = ctypes.c_int()
@@ -187,7 +187,7 @@ def test_mutating_caller_retains_claim_after_parent_loss(tmp_path, caller):
                 os.kill(owner.pid, signal.SIGKILL)
                 owner.wait(timeout=10)
                 refused = subprocess.run([sys.executable, "-I", "-S", "-c", contender],
-                                         env=env, capture_output=True, text=True, timeout=15)
+                                         env=env, capture_output=True, text=True, timeout=15, check=False)
                 assert refused.returncode != 0, f"{caller} child lost kernel ownership"
                 with gate.open("wb") as release:
                     release.write(b"x")
@@ -200,7 +200,7 @@ def test_mutating_caller_retains_claim_after_parent_loss(tmp_path, caller):
                         os.close(git_fd)
                     os.waitpid(git_pid, 0)
                     git_pid = None
-                    assert (root / "tracked").read_text() == "owned Git mutation\n"
+                    assert (root / "tracked").read_text(encoding="utf-8-sig") == "owned Git mutation\n"
             finally:
                 os.close(fd)
                 try:
@@ -217,7 +217,7 @@ def test_mutating_caller_retains_claim_after_parent_loss(tmp_path, caller):
                         if caller != "git":
                             raise
         admitted = subprocess.run([sys.executable, "-I", "-S", "-c", contender],
-                                  env=env, capture_output=True, text=True, timeout=15)
+                                  env=env, capture_output=True, text=True, timeout=15, check=False)
         assert admitted.returncode == 0, admitted.stderr
     finally:
         assert libc.prctl(36, previous.value, 0, 0, 0) == 0
@@ -266,7 +266,7 @@ def test_cancelled_offline_completion_keeps_request_while_selected_descendant_wr
         "    assert proc.stdout.readline().strip() == 'selected-ready'\n"
         "    print('prepared', flush=True)\n"
     )
-    (root / "hermes_cli/update_completion.py").write_text(preparation)
+    (root / "hermes_cli/update_completion.py").write_text(preparation, encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_INSTALL_ROOT", str(root))
     monkeypatch.setenv("HERMES_RUNTIME_DIR", str(tmp_path / "tools"))
@@ -297,7 +297,7 @@ def test_cancelled_offline_completion_keeps_request_while_selected_descendant_wr
     env = {key: value for key, value in os.environ.items()
            if key != "HERMES_RETAINED_WRITER_CLAIMS"}
     unheld = subprocess.run([sys.executable, "-I", "-S", "-c", contender],
-                            env=env, capture_output=True, text=True, timeout=15)
+                            env=env, capture_output=True, text=True, timeout=15, check=False)
     assert unheld.returncode == 0, unheld.stderr
     libc = ctypes.CDLL(None, use_errno=True)
     previous = ctypes.c_int()
@@ -309,22 +309,22 @@ def test_cancelled_offline_completion_keeps_request_while_selected_descendant_wr
                 scoped.setattr(sys, "stdout", InterruptOnPreparation())
                 with pytest.raises(KeyboardInterrupt, match="owned cancellation"):
                     run_completion(request)
-        live = json.loads(proof.read_text())
+        live = json.loads(proof.read_text(encoding="utf-8-sig"))
         request_path = Path(live["request"])
         os.kill(live["pid"], 0)
         refused = subprocess.run([sys.executable, "-I", "-S", "-c", contender],
-                                 env=env, capture_output=True, text=True, timeout=15)
+                                 env=env, capture_output=True, text=True, timeout=15, check=False)
         assert refused.returncode != 0, "selected descendant no longer owns the writer domains"
-        retained = json.loads(request_path.read_text())
+        retained = json.loads(request_path.read_text(encoding="utf-8-sig"))
         assert retained["staged_tools"] == str(tmp_path / "staged-tools")
     finally:
         if proof.exists():
-            owned_pid = json.loads(proof.read_text())["pid"]
+            owned_pid = json.loads(proof.read_text(encoding="utf-8-sig"))["pid"]
             os.kill(owned_pid, signal.SIGKILL)
             os.waitpid(owned_pid, 0)
         assert libc.prctl(36, previous.value, 0, 0, 0) == 0
     admitted = subprocess.run([sys.executable, "-I", "-S", "-c", contender],
-                              env=env, capture_output=True, text=True, timeout=15)
+                              env=env, capture_output=True, text=True, timeout=15, check=False)
     assert admitted.returncode == 0, admitted.stderr
 
 
@@ -368,7 +368,7 @@ def test_selected_completion_retention_survives_process_transport(tmp_path, monk
         "            __file__, str(request_path), str(result_path), '--prepared'],\n"
         "            cwd=request['source'], env=env, **handed))\n"
     )
-    (root / "hermes_cli/update_completion.py").write_text(script)
+    (root / "hermes_cli/update_completion.py").write_text(script, encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_INSTALL_ROOT", str(root))
     monkeypatch.setenv("HERMES_RUNTIME_DIR", str(tmp_path / "tools"))
@@ -382,15 +382,15 @@ def test_selected_completion_retention_survives_process_transport(tmp_path, monk
     }
     if failure == "retained_cancellation":
         request["local_rollback_manifest"] = str(tmp_path / "rollback.json")
-        Path(request["local_rollback_manifest"]).write_text("{}")
+        Path(request["local_rollback_manifest"]).write_text("{}", encoding="utf-8")
 
     try:
         with writer_claim(install=root):
             with pytest.raises(ProcessStillRunning) as caught:
                 run_completion(request)
 
-        request_path = Path(proof.read_text())
-        result = json.loads((request_path.parent / "result.json").read_text())
+        request_path = Path(proof.read_text(encoding="utf-8-sig"))
+        result = json.loads((request_path.parent / "result.json").read_text(encoding="utf-8-sig"))
         assert request_path.is_file()
         assert request_path.parent in caught.value.retained_paths
         assert result["not_quiescent"] == []
@@ -399,7 +399,7 @@ def test_selected_completion_retention_survives_process_transport(tmp_path, monk
             assert result["cancelled"] is True
     finally:
         if proof.exists():
-            shutil.rmtree(Path(proof.read_text()).parent, ignore_errors=True)
+            shutil.rmtree(Path(proof.read_text(encoding="utf-8-sig")).parent, ignore_errors=True)
 
 
 @pytest.mark.platforms("linux")
@@ -448,17 +448,19 @@ def test_cancelled_local_entry_does_not_seal_while_escaped_completion_owns_input
         "    assert proc.stdout.readline().strip() == 'selected-ready'\n"
         "    print('prepared', flush=True)\n"
     )
-    (root / "hermes_cli/update_completion.py").write_text(preparation)
-    (root / "version.txt").write_text("before\n")
+    (root / "hermes_cli/update_completion.py").write_text(preparation, encoding="utf-8")
+    (root / "version.txt").write_text("before\n", encoding="utf-8")
     _git(root, "init", "-b", "main")
     _git(root, "add", ".")
     _git(root, "commit", "-m", "before")
     _git(tmp_path, "clone", "--no-local", str(root), str(source))
-    (source / "version.txt").write_text("after\n")
+    (source / "version.txt").write_text("after\n", encoding="utf-8")
     _git(source, "add", ".")
     _git(source, "commit", "-m", "target")
     target = _git(source, "rev-parse", "HEAD")
 
+    # Capsule convenience paths must stay inside this test, not the runner's HOME.
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_INSTALL_ROOT", str(root))
     # An installed host has its runtime and gateway lock directories; capture
@@ -480,13 +482,13 @@ def test_cancelled_local_entry_does_not_seal_while_escaped_completion_owns_input
 
     def capture_quick_snapshot(_):
         quick_snapshot.mkdir(parents=True)
-        (quick_snapshot / "state").write_text("before\n")
+        (quick_snapshot / "state").write_text("before\n", encoding="utf-8")
         return "fixture"
 
     def stage_inputs(_source, _root, staging, _extras):
         tools = staging / "tools"
         tools.mkdir()
-        (tools / "input").write_text("selected tool\n")
+        (tools / "input").write_text("selected tool\n", encoding="utf-8")
         return []
 
     monkeypatch.setattr(main, "_run_pre_update_backup", capture_quick_snapshot)
@@ -516,7 +518,7 @@ def test_cancelled_local_entry_does_not_seal_while_escaped_completion_owns_input
            if key not in ("HERMES_RETAINED_WRITER_CLAIMS", "HERMES_OWNED_LIVENESS_FDS")}
     unheld = subprocess.run(
         [sys.executable, "-I", "-S", "-c", contender], env=env,
-        capture_output=True, text=True, timeout=15,
+        capture_output=True, text=True, timeout=15, check=False,
     )
     assert unheld.returncode == 0, unheld.stderr
     libc = ctypes.CDLL(None, use_errno=True)
@@ -540,9 +542,9 @@ def test_cancelled_local_entry_does_not_seal_while_escaped_completion_owns_input
                         )
         assert caught.value.code == 130
         retained = caught.value.retained_paths
-        live = json.loads(proof.read_text())
+        live = json.loads(proof.read_text(encoding="utf-8-sig"))
         request_path = Path(live["request"])
-        request = json.loads(request_path.read_text())
+        request = json.loads(request_path.read_text(encoding="utf-8-sig"))
         stage = Path(request["staged_tools"]).parent
         capsule = Path(request["local_rollback_manifest"])
         assert {request_path.parent, stage, capsule, snapshot_stage} <= set(retained)
@@ -552,20 +554,22 @@ def test_cancelled_local_entry_does_not_seal_while_escaped_completion_owns_input
         assert request["source"] == str(root)
         assert request["snapshot_id"] == "fixture"
         assert request["staged_tools"] == str(stage / "tools")
-        assert (stage / "tools" / "input").read_text() == "selected tool\n"
-        assert (snapshot_stage / "snapshot" / "version.txt").read_text() == "after\n"
-        assert (quick_snapshot / "state").read_text() == "before\n"
-        assert json.loads(capsule.read_text())["state"] == "captured"
-        assert json.loads(local_transaction_marker(root).read_text())["capsule"] == str(capsule)
+        assert (stage / "tools" / "input").read_text(encoding="utf-8-sig") == "selected tool\n"
+        assert (snapshot_stage / "snapshot" / "version.txt").read_text(encoding="utf-8-sig") == "after\n"
+        assert (quick_snapshot / "state").read_text(encoding="utf-8-sig") == "before\n"
+        captured = json.loads(capsule.read_text(encoding="utf-8-sig"))
+        assert captured["state"] == "captured"
+        assert all(Path(record["path"]).is_relative_to(tmp_path) for record in captured["roots"])
+        assert json.loads(local_transaction_marker(root).read_text(encoding="utf-8-sig"))["capsule"] == str(capsule)
         os.kill(live["pid"], 0)
         refused = subprocess.run(
             [sys.executable, "-I", "-S", "-c", contender], env=env,
-            capture_output=True, text=True, timeout=15,
+            capture_output=True, text=True, timeout=15, check=False,
         )
         assert refused.returncode != 0, "escaped descendant lost the writer claim"
     finally:
         if proof.exists():
-            owned_pid = json.loads(proof.read_text())["pid"]
+            owned_pid = json.loads(proof.read_text(encoding="utf-8-sig"))["pid"]
             os.kill(owned_pid, signal.SIGKILL)
             os.waitpid(owned_pid, 0)
         assert libc.prctl(36, previous.value, 0, 0, 0) == 0
@@ -578,7 +582,7 @@ def test_cancelled_local_entry_does_not_seal_while_escaped_completion_owns_input
                 shutil.rmtree(path)
     admitted = subprocess.run(
         [sys.executable, "-I", "-S", "-c", contender], env=env,
-        capture_output=True, text=True, timeout=15,
+        capture_output=True, text=True, timeout=15, check=False,
     )
     assert admitted.returncode == 0, admitted.stderr
 
@@ -608,7 +612,7 @@ def test_frozen_entry_imports_snapshot_bootstrap_under_hostile_git_env(tmp_path,
     snapshot.mkdir()
     for name in ("hermes_bootstrap.py", "hermes_constants.py", "hermes_startup_watchdog.py"):
         shutil.copy2(ROOT / name, snapshot / name)
-    for name in ("pm", "hermes_cli", "hermes_platform"):
+    for name in ("pm", "hermes_cli", "hermes_platform", "hermes_agent"):
         shutil.copytree(ROOT / name, snapshot / name, ignore=shutil.ignore_patterns("__pycache__"))
     _git(snapshot, "init", "-b", "main")
     _git(snapshot, "add", ".")
@@ -623,13 +627,13 @@ def test_frozen_entry_imports_snapshot_bootstrap_under_hostile_git_env(tmp_path,
         "raise RuntimeError('installed bootstrap was imported')\n")
     hook_ran = tmp_path / "fsmonitor-executed"
     hook = tmp_path / "fsmonitor"
-    hook.write_text(f"#!/bin/sh\nprintf executed > '{hook_ran}'\nexit 1\n")
+    hook.write_text(f"#!/bin/sh\nprintf executed > '{hook_ran}'\nexit 1\n", encoding="utf-8")
     hook.chmod(0o700)
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_RUNTIME_DIR", str(tmp_path / "tools"))
     generation = install_state_dir(installed) / "environments" / "selected" / "venv"
     site_packages(generation).mkdir(parents=True)
-    (generation / "pyvenv.cfg").write_text("home = fixture\n")
+    (generation / "pyvenv.cfg").write_text("home = fixture\n", encoding="utf-8")
     facts = runtime_facts_path(installed)
     facts.parent.mkdir(parents=True, exist_ok=True)
     facts.write_text(json.dumps({"schema": 1, "packages": {
@@ -652,7 +656,7 @@ def test_frozen_entry_imports_snapshot_bootstrap_under_hostile_git_env(tmp_path,
                    "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.fsmonitor",
                    "GIT_CONFIG_VALUE_0": str(hook)}
     subprocess.run(["git", "-C", str(snapshot), "status", "--porcelain=v1"],
-                   env=control_env, capture_output=True, text=True, timeout=15)
+                   env=control_env, capture_output=True, text=True, timeout=15, check=False)
     assert hook_ran.exists()
     hook_ran.unlink()
     with UpdateLock(install_root=installed):
@@ -663,7 +667,7 @@ def test_frozen_entry_imports_snapshot_bootstrap_under_hostile_git_env(tmp_path,
             result = subprocess.run(
                 [sys.executable, "-I", "-c", code, str(snapshot / "hermes_cli/local_update_entry.py"),
                  str(installed), str(home), str(snapshot), target],
-                env=environment, capture_output=True, text=True, timeout=45, **spawn)
+                env=environment, capture_output=True, text=True, timeout=45, check=False, **spawn)
     assert result.returncode == 0, result.stderr
     assert "frozen bootstrap reached" in result.stdout
     assert not poison.exists()
@@ -714,12 +718,12 @@ def test_held_installation_cannot_be_borrowed_through_free_other_store(tmp_path,
     with UpdateLock(install_root=install):
         environment = {**os.environ, "HERMES_RUNTIME_DIR": str(tmp_path / "store-b" / "tools")}
         result = subprocess.run([sys.executable, "-I", "-S", "-c", child_code],
-                                env=environment, capture_output=True, text=True, timeout=15)
+                                env=environment, capture_output=True, text=True, timeout=15, check=False)
         assert result.returncode != 0, result.stderr
         assert (home / ".hermes-update-in-progress").is_file()
     result = subprocess.run([sys.executable, "-I", "-S", "-c", child_code],
                             env={**os.environ, "HERMES_RUNTIME_DIR": str(tmp_path / "store-b" / "tools")},
-                            capture_output=True, text=True, timeout=15)
+                            capture_output=True, text=True, timeout=15, check=False)
     assert result.returncode == 0, result.stderr
 
 @pytest.mark.platforms("posix")
@@ -751,7 +755,7 @@ def test_inherited_claim_requires_held_expected_inode(tmp_path, monkeypatch, for
             " print('admitted')\n"
         )
         result = subprocess.run([sys.executable, "-I", "-S", "-c", code],
-                                env=env, pass_fds=fds, capture_output=True, text=True, timeout=15)
+                                env=env, pass_fds=fds, capture_output=True, text=True, timeout=15, check=False)
         assert result.returncode != 0
         assert "admitted" not in result.stdout
     finally:
@@ -767,15 +771,15 @@ def test_native_intent_skips_pending_ordinary_completion_before_marker(tmp_path,
     root.mkdir()
     for name in ("hermes_bootstrap.py", "hermes_constants.py", "hermes_startup_watchdog.py"):
         shutil.copy2(ROOT / name, root / name)
-    for name in ("pm", "hermes_cli", "hermes_platform"):
+    for name in ("pm", "hermes_cli", "hermes_platform", "hermes_agent"):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
-    (root / "pyproject.toml").write_text("[project]\nname='hermes-agent'\nversion='1.0'\n")
+    (root / "pyproject.toml").write_text("[project]\nname='hermes-agent'\nversion='1.0'\n", encoding="utf-8")
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     pending = completion_pending_path(root)
     pending.parent.mkdir(parents=True)
-    pending.write_text("ordinary completion still owed\n")
+    pending.write_text("ordinary completion still owed\n", encoding="utf-8")
     env = {**os.environ, "HERMES_RUNTIME_DIR": str(tmp_path / "tools")}
     env.pop("HERMES_LOCAL_UPDATE_CONTEXT", None)
     for argv in (("--source-repo", str(tmp_path / "reviewed"), "--target", "a" * 40),
@@ -784,9 +788,9 @@ def test_native_intent_skips_pending_ordinary_completion_before_marker(tmp_path,
                 "sys.argv=['hermes', 'update', *sys.argv[2:]]; "
                 "import hermes_bootstrap; print('bootstrap reached')")
         result = subprocess.run([sys.executable, "-I", "-c", code, str(root), *argv],
-                                cwd=root, env=env, capture_output=True, text=True, timeout=30)
+                                cwd=root, env=env, capture_output=True, text=True, timeout=30, check=False)
         assert result.returncode == 0, result.stderr
         assert "bootstrap reached" in result.stdout
-        assert pending.read_text() == "ordinary completion still owed\n"
+        assert pending.read_text(encoding="utf-8-sig") == "ordinary completion still owed\n"
         assert not (root / ".update-incomplete").exists()
 

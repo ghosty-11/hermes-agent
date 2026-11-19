@@ -8,7 +8,7 @@ from gateway.relay.egress import declined_send
 
 
 class _TurnRefusals:
-    __slots__ = ("receipts", "active")
+    __slots__ = ("active", "receipts")
 
     def __init__(self) -> None:
         self.receipts: dict[tuple[str, str], Any] = {}

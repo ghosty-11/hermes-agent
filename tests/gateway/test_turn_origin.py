@@ -209,7 +209,7 @@ class TestShapingPolicy:
     @pytest.mark.asyncio
     async def test_machinery_display_kind_lane_is_unchanged(self):
         runner = _Runner()
-        response, silent, _ = await self._shape(
+        _response, silent, _ = await self._shape(
             runner,
             {"final_response": "[SILENT]", "messages": [], "api_calls": 1},
             persist_user_display_kind="internal_notification",

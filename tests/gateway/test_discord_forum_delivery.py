@@ -23,8 +23,8 @@ async def test_forum_followup_retains_warning_contract_without_parent_replay(
     adapter = DiscordAdapter(PlatformConfig(enabled=True, token="***"))
     adapter.MAX_MESSAGE_LENGTH = 160
     content = "forum word " * 55
-    chunks = adapter._cap_split_chunks(
-        adapter.truncate_message(adapter.format_message(content), adapter.MAX_MESSAGE_LENGTH))
+    chunks = adapter.truncate_message(
+        adapter.format_message(content), adapter.MAX_MESSAGE_LENGTH)
     assert len(chunks) >= 3
     thread_sends = []
 

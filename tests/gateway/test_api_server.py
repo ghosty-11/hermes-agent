@@ -2735,7 +2735,7 @@ class TestModelRoutesModelsEndpoint:
         adapter = _make_routing_adapter({
             "avatar": {"model": "bb-avatar", "provider": "custom:gateway"}
         })
-        monkeypatch.setattr("hermes_cli.config.load_config", lambda: {})
+        monkeypatch.setattr("hermes_cli.config.load_config", dict)
         lookups = []
 
         def catalog(provider, model, *, allow_network=False):

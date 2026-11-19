@@ -9,19 +9,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from tools import terminal_tool_sudo
-from tools.environments.base import BaseEnvironment, _load_json_store
+from tools.environments.base import BaseEnvironment
 from tools.environments.base_output import _BoundedOutputCollector
-
-
-def test_snapshot_store_reads_dict_and_tolerates_missing_or_damaged_file(tmp_path):
-    path = tmp_path / "snapshots.json"
-    assert _load_json_store(path) == {}
-    path.write_text('{"task": "snapshot"}', encoding="utf-8")
-    assert _load_json_store(path) == {"task": "snapshot"}
-    path.write_text('["not a mapping"]', encoding="utf-8")
-    assert _load_json_store(path) == {}
-    path.write_text("{bad json", encoding="utf-8")
-    assert _load_json_store(path) == {}
 
 
 class _TestableEnv(BaseEnvironment):
@@ -104,68 +93,76 @@ class TestBoundedOutputCollector:
 
 
 class TestAtomicSnapshotWrite:
-    """Regression for #38249: concurrent terminal calls in one session both
-    source AND rewrite the shared env snapshot. A non-atomic ``export -p >
-    snap`` truncates-then-writes in place, so a concurrent ``source snap`` can
-    read a half-written file and embed ``declare -x``/``export`` fragments into
-    PATH, breaking ``ls``/``git``/``tr`` with command-not-found. The write must
-    assemble in a temp file and ``mv -f`` it into place (mv is atomic on POSIX
-    same-fs), so a reader sees the old-or-new complete file, never a torn one.
+    """#38249: publication preserves readers of the old snapshot.
+
+    Both native publication paths preserve an already-open generation and
+    expose the new exported value to fresh readers under noclobber.
+    Snapshot privacy and user umask remain TestSnapshotFileModes' contract.
     """
 
-    def test_wrap_command_uses_atomic_temp_then_mv(self):
-        env = _TestableEnv()
-        env._snapshot_ready = True
-        wrapped = env._wrap_command("echo hi", "/tmp")
-        # Env dump goes to a temp file, not directly over the live snapshot.
-        assert "export -p" in wrapped and "> " in wrapped
-        assert ".tmp." in wrapped
-        # Then an atomic rename onto the real snapshot path.
-        assert "mv -f " in wrapped
-        # The env-dump must NOT write the live snapshot in place (the bug).
-        snap = env._snapshot_path
-        assert f"> {snap} " not in wrapped
-        assert f"> '{snap}'" not in wrapped
-        assert f"> {snap}\n" not in wrapped
+    @pytest.mark.platforms("linux", "macos")
+    @pytest.mark.parametrize("publisher", ["bootstrap", "wrapped"],
+                             ids=["init-bootstrap", "command-wrapper"])
+    def test_snapshot_publish_is_atomic(self, tmp_path, publisher):
+        import os
+        import shlex
+        import shutil
+        import subprocess
 
-    def test_temp_path_uses_mktemp_not_pid_variables(self):
-        """The temp name MUST be allocated by ``mktemp`` — never ``$$`` (in
-        ``&``-launched concurrent subshells it stays the parent shell's PID, so
-        two writers would pick the same temp name and publish a torn file) and
-        never ``$BASHPID`` (macOS ships bash 3.2, which lacks it — the name
-        expands empty, collapsing every writer onto one temp path and
-        reopening the #38249 race).  Regression for PR #54314."""
-        env = _TestableEnv()
-        env._snapshot_ready = True
-        wrapped = env._wrap_command("echo hi", "/tmp")
-        assert "mktemp " in wrapped
-        assert ".tmp.XXXXXXXXXX" in wrapped
-        assert "$BASHPID" not in wrapped
-        # The bare $$ temp form must be gone.
-        assert ".tmp.$$" not in wrapped
+        from tools.environments.base_session_env import (
+            _SNAP_TMP_SUFFIX, _snapshot_bootstrap_script, _wrap_command_script)
 
+        bash = shutil.which("bash")
+        if not bash:
+            pytest.skip("bash required")
 
-    def test_init_session_bootstrap_also_atomic_and_mktemp(self):
-        """The init_session bootstrap (first snapshot write) is the same shared
-        file a concurrent command could source — it must be atomic and use
-        ``mktemp`` too (no ``$BASHPID``: absent on macOS bash 3.2)."""
-        env = _TestableEnv()
-        captured = {}
+        snap_dir = tmp_path / "snapshot dir with spaces"
+        snap_dir.mkdir()
+        snap = snap_dir / "session-snapshot.sh"
+        old_generation = b"export SNAPSHOT_VALUE=old\n"
+        snap.write_bytes(old_generation)
 
-        def fake_run_bash(cmd_string, *, login=False, timeout=120, stdin_data=None):
-            captured.setdefault("cmd", cmd_string)  # only the bootstrap; ignore the failure-path probe
-            raise RuntimeError("stop after capture")
-
-        env._run_bash = fake_run_bash  # type: ignore[assignment]
+        # The concurrent consumer: opens before publication, reads afterwards.
+        reader = snap.open("rb")
         try:
-            env.init_session()
-        except Exception:
-            pass
-        boot = captured.get("cmd", "")
-        assert ".tmp." in boot and "mv -f " in boot, boot
-        assert "mktemp " in boot
-        assert "$BASHPID" not in boot
-        assert ".tmp.$$" not in boot
+            if publisher == "bootstrap":
+                script = "export SNAPSHOT_VALUE=new\n" + _snapshot_bootstrap_script(
+                    quoted_cwd=shlex.quote(str(tmp_path)),
+                    quoted_snap=shlex.quote(str(snap)),
+                    snap_tmp_template=shlex.quote(str(snap) + _SNAP_TMP_SUFFIX),
+                    excluded_names=(),
+                    cwd_marker="__HERMES_CWD_test__")
+            else:
+                script = _wrap_command_script(
+                    "export SNAPSHOT_VALUE=new",
+                    quoted_cwd=shlex.quote(str(tmp_path)),
+                    quoted_snap=shlex.quote(str(snap)),
+                    snap_tmp_template=shlex.quote(str(snap) + _SNAP_TMP_SUFFIX),
+                    passthrough_names=(),
+                    snapshot_ready=True,
+                    cwd_marker="__HERMES_CWD_test__")
+
+            # Plain overwrites of existing files fail under noclobber.
+            subprocess.run(
+                [bash, "-C", "-c", script],
+                env={"PATH": os.defpath, "HOME": str(tmp_path)},
+                cwd=str(tmp_path),
+                capture_output=True, text=True, encoding="utf-8",
+                check=True, timeout=30)
+
+            # A reader opened before publication retains the old generation.
+            assert reader.read() == old_generation
+        finally:
+            reader.close()
+
+        source_cmd = f"source {shlex.quote(str(snap))} && printf '%s' \"$SNAPSHOT_VALUE\""
+        fresh = subprocess.run(
+            [bash, "-c", source_cmd],
+            env={"PATH": os.defpath, "HOME": str(tmp_path)},
+            cwd=str(tmp_path),
+            capture_output=True, text=True, encoding="utf-8",
+            check=True, timeout=30)
+        assert fresh.stdout == "new"
 
 
 

@@ -1,10 +1,9 @@
 """Behavior contracts for explicit, offline local-update rollback."""
 
-from contextlib import closing, contextmanager
+from contextlib import closing
 import json
 import os
 import shutil
-import signal
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -27,6 +26,7 @@ from pm.cli import _gc_store
 from pm.lock import Facts
 from pm.runtime import collect_runtime_generations
 from pm.store import Store
+from tests._fixtures.fifo import substituted_fifo
 
 
 def git(repo, *args):
@@ -75,25 +75,6 @@ def transaction(tmp_path, monkeypatch):
 def advance(install, source, target):
     git(install, "fetch", "--no-tags", str(source), target)
     git(install, "checkout", "--detach", target)
-
-@contextmanager
-def substituted_fifo(path):
-    original = path.read_bytes()
-    path.unlink()
-    os.mkfifo(path, 0o600)
-
-    def timeout(_signum, _frame):
-        pytest.fail(f"rollback blocked on FIFO input: {path}")
-
-    previous = signal.signal(signal.SIGALRM, timeout)
-    try:
-        signal.alarm(5)
-        yield
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, previous)
-        path.unlink()
-        path.write_bytes(original)
 
 
 def _link_group(members, content, *, mode=0o640, mtime_ns=1_700_000_000_123456789):
@@ -150,7 +131,7 @@ def test_roundtrip_multiple_homes_and_wal(transaction):
 
 
 def test_linked_worktree_source_preserves_install_history(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     linked = source.parent / "linked"
     git(source, "worktree", "add", "--detach", str(linked), target)
     manifest = capture_local_update_capsule(install, home, linked, target)
@@ -163,7 +144,7 @@ def test_linked_worktree_source_preserves_install_history(transaction):
 
 
 def test_postimage_drift_refuses_before_any_mutation(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, sibling, _before, target = transaction
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     (home / "config.yaml").write_bytes(b"postimage\n")
@@ -251,21 +232,21 @@ def test_automatic_known_good_config_copies_do_not_block_rollback(transaction, r
 def test_relaunch_bootstrap_records_do_not_block_rollback(transaction):
     """Every launch rewrites installs/<id>/bootstrap/<profile>.json (rehearsal 430). It names
     the running code; restored old code re-bootstraps on the identity mismatch."""
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     records = install_state_dir(install) / "bootstrap"
     records.mkdir(parents=True)
-    (records / "default.json").write_text('{"identity": "old"}')
+    (records / "default.json").write_text('{"identity": "old"}', encoding="utf-8")
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
-    (records / "default.json").write_text('{"identity": "target", "at": 1}')
+    (records / "default.json").write_text('{"identity": "target", "at": 1}', encoding="utf-8")
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
-    (records / "default.json").write_text('{"identity": "target", "at": 2}')
-    (records / "work.json").write_text('{"identity": "target", "at": 2}')
+    (records / "default.json").write_text('{"identity": "target", "at": 2}', encoding="utf-8")
+    (records / "work.json").write_text('{"identity": "target", "at": 2}', encoding="utf-8")
     restore_local_update_capsule(
         manifest, expected_install_root=install, expected_hermes_home=home,
         acknowledge_data_rollback=True)
     assert git(install, "rev-parse", "HEAD") == before
-    assert (records / "default.json").read_text() == '{"identity": "old"}'
+    assert (records / "default.json").read_text(encoding="utf-8-sig") == '{"identity": "old"}'
     assert not (records / "work.json").exists()
 
 
@@ -300,7 +281,7 @@ def test_discharged_host_obligation_does_not_block_rollback(transaction, tmp_pat
 
 
 def test_good_copy_created_with_backup_directory_and_after_seal_is_removed(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     copies = home / "backups" / "config"
     assert not copies.exists()
     manifest = capture_local_update_capsule(install, home, source, target)
@@ -319,7 +300,7 @@ def test_good_copy_created_with_backup_directory_and_after_seal_is_removed(trans
 
 
 def test_manually_named_good_backup_is_protected_from_later_history(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, sibling, _before, target = transaction
     copy = sibling / "backups" / "config" / "config.yaml.good.operator-copy"
     copy.parent.mkdir(parents=True)
     copy.write_bytes(b"operator original\n")
@@ -360,7 +341,7 @@ def test_planted_generated_good_backup_is_removed_and_pre_copy_restored(transact
     assert git(install, "rev-parse", "HEAD") == before
 
 def test_generated_backup_in_directory_created_after_seal_is_removed(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     copies = home / "backups" / "config"
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
@@ -375,7 +356,7 @@ def test_generated_backup_in_directory_created_after_seal_is_removed(transaction
 
 
 def test_generated_backup_name_as_link_is_protected(transaction, tmp_path):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, sibling, _before, target = transaction
     copies = sibling / "backups" / "config"
     copies.mkdir(parents=True)
     manifest = capture_local_update_capsule(install, home, source, target)
@@ -424,7 +405,7 @@ def test_parked_receipt_and_recorded_latch_created_after_seal_are_removed(transa
     the capsule seals: the parked receipt (``pending_updates/<update_id>.json``) and the
     recorded latch (``recorded_updates/<update_id>``). Both producer shapes restore away
     with their freshly created directories, so a rolled-back run is never counted."""
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
@@ -448,7 +429,7 @@ def test_captured_metric_receipts_restore_to_their_preimage_and_replants_are_rem
     """Receipts and latches captured before the update are owned data: restore returns
     their exact preimage bytes, mode and mtime, while producer-shaped records planted
     after the seal are removed instead of refused."""
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     shared = home / "telemetry" / "shared_metrics"
     receipt = shared / "pending_updates" / f"{_UPDATE_ID}.json"
     receipt.parent.mkdir(parents=True)
@@ -479,7 +460,7 @@ def test_captured_metric_receipts_restore_to_their_preimage_and_replants_are_rem
 def test_wrongly_named_pending_file_refuses_rollback(transaction):
     """Only ``<update_id>.json`` is the producer's shape; any other name parked in the
     pending directory stays foreign postimage drift that refuses the restore."""
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
@@ -498,7 +479,7 @@ def test_receipt_shape_outside_the_producer_directories_refuses_rollback(transac
     """A producer-shaped name is only tolerated in its producer's directory: the same
     name directly under ``shared_metrics`` stays drift, so shared-metrics records the
     rollback never owned cannot be silently deleted."""
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
@@ -516,7 +497,7 @@ def test_receipt_shape_outside_the_producer_directories_refuses_rollback(transac
 def test_metric_receipt_name_as_link_refuses_rollback(transaction, tmp_path):
     """Classification admits regular files only: a receipt name that is a link is
     foreign drift, and the link's outside target is never touched."""
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
@@ -536,7 +517,7 @@ def test_metric_receipt_name_as_link_refuses_rollback(transaction, tmp_path):
 def test_metric_receipt_name_as_directory_refuses_rollback(transaction):
     """Classification admits regular files only: a directory occupying a receipt name is
     foreign drift, and its contents survive the refusal."""
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
@@ -557,7 +538,7 @@ def test_metrics_store_created_after_seal_refuses_rollback(transaction):
     """The shared-metrics database is durable user data, not a per-run producer record:
     rows an enabled profile records after the seal stay drift that refuses rollback
     instead of a store restore would have to rebuild or destroy."""
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
@@ -574,7 +555,7 @@ def test_metrics_store_created_after_seal_refuses_rollback(transaction):
 
 
 def test_bootstrap_tmp_link_refuses_but_rewritten_record_restores(transaction, tmp_path):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     records = install_state_dir(install) / "bootstrap"
     records.mkdir(parents=True)
     record = records / "default.json"
@@ -604,7 +585,7 @@ def test_bootstrap_tmp_link_refuses_but_rewritten_record_restores(transaction, t
 
 def test_external_selection_returned_to_file_preimage_skips_type_restore(
         transaction, tmp_path, monkeypatch):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     locks = tmp_path / "gateway-locks"
     locks.mkdir()
     monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(locks))
@@ -643,7 +624,7 @@ def test_in_home_host_obligation_is_independent_selection(
     monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(locks))
     manifest = capture_local_update_capsule(install, home, source, target)
     choice = host_obligation_path()
-    rows = json.loads(manifest.read_text())["roots"]
+    rows = json.loads(manifest.read_text(encoding="utf-8-sig"))["roots"]
     assert any(row["kind"] == "selection" and row["include"] == [str(choice)] for row in rows)
     root_record = next(row for row in rows if row["kind"] == "home" and row["path"] == str(home))
     assert any(row["path"] == locks.relative_to(home).as_posix()
@@ -671,7 +652,7 @@ def test_in_home_host_obligation_is_independent_selection(
     "config.yaml", "cache/images/saved.png", "directory.lock/owner.dat",
 ])
 def test_protected_home_data_still_refuses_later_history(transaction, changed):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, sibling, _before, target = transaction
     protected = sibling / changed
     protected.parent.mkdir(parents=True, exist_ok=True)
     protected.write_bytes(b"before\n")
@@ -693,7 +674,7 @@ def test_capture_creates_host_obligation_owner_before_anchoring(
         transaction, tmp_path, monkeypatch, location):
     from hermes_cli.update_host_obligation import host_obligation_path, write_host_obligation
 
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     account = tmp_path / "account"
     account.mkdir()
     monkeypatch.setattr(Path, "home", lambda: account)
@@ -724,7 +705,7 @@ def test_capture_creates_host_obligation_owner_before_anchoring(
 
 
 def test_capture_refuses_symlink_in_host_obligation_owner(transaction, tmp_path, monkeypatch):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     real = tmp_path / "real"
     real.mkdir()
     linked = tmp_path / "linked"
@@ -736,7 +717,7 @@ def test_capture_refuses_symlink_in_host_obligation_owner(transaction, tmp_path,
 
 
 def test_capsule_corruption_and_later_history_refuse(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
@@ -756,19 +737,19 @@ def test_capsule_corruption_and_later_history_refuse(transaction):
 
 
 def test_artifact_and_archive_path_tampering_refuse_without_data_loss(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
-    payload = manifest.read_text()
+    payload = manifest.read_text(encoding="utf-8-sig")
     capsule = json.loads(payload)
     capsule["roots"][0]["pre"][0]["path"] = "../outside"
-    manifest.write_text(json.dumps(capsule))
+    manifest.write_text(json.dumps(capsule), encoding="utf-8")
     with pytest.raises(ValueError):
         restore_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home, acknowledge_data_rollback=True)
     assert git(install, "rev-parse", "HEAD") == target
     assert (home / "config.yaml").read_bytes() == b"old config\n"
-    manifest.write_text(payload)
+    manifest.write_text(payload, encoding="utf-8")
     # A damaged bundle must be refused before even checking mutable postimages.
     bundle = manifest.parent / "code.bundle"
     with bundle.open("ab") as stream:
@@ -779,7 +760,7 @@ def test_artifact_and_archive_path_tampering_refuse_without_data_loss(transactio
 
 
 def test_symlink_parent_and_missing_source_objects_refuse(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, sibling, _before, target = transaction
     outside = home.parent / "outside"
     outside.mkdir()
     (sibling / "external").symlink_to(outside, target_is_directory=True)
@@ -795,6 +776,7 @@ def test_symlink_parent_and_missing_source_objects_refuse(transaction):
     assert git(install, "rev-parse", "HEAD") == target
 
 
+@pytest.mark.platforms("posix")
 def test_metadata_roundtrip_and_attribute_drift(transaction):
     install, source, home, sibling, before, target = transaction
     file = sibling / "skills" / "sample.md"
@@ -856,12 +838,13 @@ def test_pre_target_failure_seals_actual_head_and_restores_data(transaction):
 
 
 def test_abbreviated_target_refused_before_admission(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     with pytest.raises(ValueError, match="exact"):
         capture_local_update_capsule(install, home, source, target[:12])
     assert git(install, "rev-parse", "HEAD") == before
 
 
+@pytest.mark.platforms("posix")
 def test_named_access_and_default_acl_roundtrip(transaction):
     if not shutil.which("setfacl") or not hasattr(os, "getxattr"):
         pytest.skip("named POSIX access/default ACL fixtures require setfacl and xattr support")
@@ -870,7 +853,8 @@ def test_named_access_and_default_acl_roundtrip(transaction):
     directory = sibling / "skills"
     named_user = os.getuid() + 1
     for path, rule in ((file, f"u:{named_user}:r--"), (directory, f"d:u:{named_user}:r--")):
-        result = subprocess.run(["setfacl", "-m", rule, str(path)], capture_output=True, text=True)
+        result = subprocess.run(["setfacl", "-m", rule, str(path)],
+                                capture_output=True, text=True, check=False)
         if result.returncode:
             pytest.skip(f"named POSIX ACL fixture unavailable: {result.stderr.strip()}")
     access = os.getxattr(file, "system.posix_acl_access")
@@ -894,7 +878,7 @@ def test_named_access_and_default_acl_roundtrip(transaction):
 
 
 def test_seal_refuses_unrelated_head(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     manifest = capture_local_update_capsule(install, home, source, target)
     (install / "app.py").write_bytes(b"unrelated code\n")
     git(install, "add", ".")
@@ -903,11 +887,11 @@ def test_seal_refuses_unrelated_head(transaction):
     with pytest.raises(ValueError, match="neither"):
         seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
     assert git(install, "rev-parse", "HEAD") == later
-    assert json.loads(manifest.read_text())["state"] == "captured"
+    assert json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "captured"
 
 
 def test_updater_marker_and_generation_leases_are_not_sealed_data(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     generation = install_state_dir(install) / "environments" / "old"
     generation.mkdir(parents=True)
     (generation / ".lease-managed").touch()
@@ -932,7 +916,7 @@ def test_updater_marker_and_generation_leases_are_not_sealed_data(transaction):
 
 
 def test_generated_products_launchers_and_source_identity_restore(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     outputs = {
         "node_modules/.hermes-node-deps": b"old dependency receipt\n",
         "ui-tui/dist/main.js": b"old terminal bundle\n",
@@ -943,7 +927,7 @@ def test_generated_products_launchers_and_source_identity_restore(transaction):
         file = install / name
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_bytes(content)
-    (install / ".git/info/exclude").write_text("apps/desktop/dist-webapp/\n")
+    (install / ".git/info/exclude").write_text("apps/desktop/dist-webapp/\n", encoding="utf-8")
     receipt = install / ".hermes-bootstrap-complete"
     receipt.write_text(json.dumps({"schemaVersion": 1, "pinnedCommit": before,
                                    "pinnedBranch": git(install, "symbolic-ref", "--short", "HEAD")}))
@@ -971,7 +955,7 @@ def test_generated_products_launchers_and_source_identity_restore(transaction):
         assert mint_launcher(name, install, launcher_dir, new_python, None) is not None
         assert new_python.as_posix().encode() in launcher.read_bytes()
     assert write_source_stamp(install)["commit"] == target
-    assert json.loads(receipt.read_text())["pinnedCommit"] == target
+    assert json.loads(receipt.read_text(encoding="utf-8-sig"))["pinnedCommit"] == target
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
     restore_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home, acknowledge_data_rollback=True)
     assert git(install, "rev-parse", "HEAD") == before
@@ -985,7 +969,7 @@ def test_generated_products_launchers_and_source_identity_restore(transaction):
 
 
 def test_external_runtime_selection_and_retained_generation_restore(transaction, tmp_path, monkeypatch):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     store = tmp_path / "external-runtime"
     store.mkdir()
     monkeypatch.setenv("HERMES_RUNTIME_DIR", str(store))
@@ -993,7 +977,7 @@ def test_external_runtime_selection_and_retained_generation_restore(transaction,
     old_generation = state / "environments" / "old"
     old_venv = old_generation / "venv"
     old_venv.mkdir(parents=True)
-    (old_venv / "pyvenv.cfg").write_text("home = old\n")
+    (old_venv / "pyvenv.cfg").write_text("home = old\n", encoding="utf-8")
     old_workspace = old_generation / "workspace" / "uv.lock"
     old_workspace.parent.mkdir()
     old_workspace.write_bytes(b"old resolved dependency graph\n")
@@ -1003,7 +987,7 @@ def test_external_runtime_selection_and_retained_generation_restore(transaction,
     old_pm = pm_root / "generations" / "old"
     old_pm.mkdir(parents=True)
     (old_pm / ".lease-managed").touch()
-    (old_pm / "pm-runtime.json").write_text(json.dumps({"inputs": "old-inputs"}))
+    (old_pm / "pm-runtime.json").write_text(json.dumps({"inputs": "old-inputs"}), encoding="utf-8")
     (pm_root / "selected.json").write_text(json.dumps({
         "inputs": "old-inputs", "generation": "generations/old"}))
     old_tool = store / "python-old" / "bin" / "python3"
@@ -1021,7 +1005,7 @@ def test_external_runtime_selection_and_retained_generation_restore(transaction,
     new_generation = state / "environments" / "new"
     new_venv = new_generation / "venv"
     new_venv.mkdir(parents=True)
-    (new_venv / "pyvenv.cfg").write_text("home = new\n")
+    (new_venv / "pyvenv.cfg").write_text("home = new\n", encoding="utf-8")
     new_workspace = new_generation / "workspace" / "uv.lock"
     new_workspace.parent.mkdir()
     new_workspace.write_bytes(b"new resolved dependency graph\n")
@@ -1030,7 +1014,7 @@ def test_external_runtime_selection_and_retained_generation_restore(transaction,
     new_pm = pm_root / "generations" / "new"
     new_pm.mkdir(parents=True)
     (new_pm / ".lease-managed").touch()
-    (new_pm / "pm-runtime.json").write_text(json.dumps({"inputs": "new-inputs"}))
+    (new_pm / "pm-runtime.json").write_text(json.dumps({"inputs": "new-inputs"}), encoding="utf-8")
     (pm_root / "selected.json").write_text(json.dumps({
         "inputs": "new-inputs", "generation": "generations/new"}))
     new_tool = store / "python-new" / "bin" / "python3"
@@ -1047,7 +1031,7 @@ def test_external_runtime_selection_and_retained_generation_restore(transaction,
     assert selected_venv(install) == old_venv
     assert project_python(install).is_relative_to(old_venv)
     assert old_workspace.read_bytes() == b"old resolved dependency graph\n"
-    assert json.loads((pm_root / "selected.json").read_text()) == {
+    assert json.loads((pm_root / "selected.json").read_text(encoding="utf-8-sig")) == {
         "inputs": "old-inputs", "generation": "generations/old"}
     assert (old_pm / "pm-runtime.json").is_file()
     assert Facts(store / "facts.json", strict=True).get("python")["entry"] == "python-old"
@@ -1060,14 +1044,14 @@ def test_external_runtime_selection_and_retained_generation_restore(transaction,
 
 def test_computed_external_state_owner_restores_without_parent_authority(
         transaction, tmp_path, monkeypatch):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     owner = tmp_path / "other-pm-home"
     owner.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(owner))
     state = install_state_dir(install)
     old = state / "environments" / "old"
     (old / "venv").mkdir(parents=True)
-    (old / "venv" / "pyvenv.cfg").write_text("home = old\n")
+    (old / "venv" / "pyvenv.cfg").write_text("home = old\n", encoding="utf-8")
     facts_path = runtime_facts_path(install)
     Facts(facts_path).record_state("venv", "old", [], environment=old / "venv")
     unrelated = owner / "unrelated-user-file"
@@ -1076,7 +1060,7 @@ def test_computed_external_state_owner_restores_without_parent_authority(
     advance(install, source, target)
     new = state / "environments" / "new"
     (new / "venv").mkdir(parents=True)
-    (new / "venv" / "pyvenv.cfg").write_text("home = new\n")
+    (new / "venv" / "pyvenv.cfg").write_text("home = new\n", encoding="utf-8")
     Facts(facts_path).record_state("venv", "new", [], environment=new / "venv")
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
     unrelated.write_bytes(b"later external data\n")
@@ -1089,7 +1073,7 @@ def test_computed_external_state_owner_restores_without_parent_authority(
 
 
 def test_external_store_facts_later_history_refuses_restore(transaction, tmp_path, monkeypatch):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     store = tmp_path / "external-runtime"
     store.mkdir()
     monkeypatch.setenv("HERMES_RUNTIME_DIR", str(store))
@@ -1110,12 +1094,12 @@ def test_external_store_facts_later_history_refuses_restore(transaction, tmp_pat
 
 
 def test_old_dependency_generation_survives_collection_until_restore(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     state = install_state_dir(install)
     old = state / "environments" / "old"
     venv = old / "venv"
     venv.mkdir(parents=True)
-    (venv / "pyvenv.cfg").write_text("home = old\n")
+    (venv / "pyvenv.cfg").write_text("home = old\n", encoding="utf-8")
     (old / ".lease-managed").touch()
     workspace = old / "workspace" / "uv.lock"
     workspace.parent.mkdir()
@@ -1127,7 +1111,7 @@ def test_old_dependency_generation_survives_collection_until_restore(transaction
     new = state / "environments" / "new"
     new_venv = new / "venv"
     new_venv.mkdir(parents=True)
-    (new_venv / "pyvenv.cfg").write_text("home = new\n")
+    (new_venv / "pyvenv.cfg").write_text("home = new\n", encoding="utf-8")
     Facts(runtime_facts_path(install)).record_state("venv", "new-stamp", [], environment=new_venv)
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
     collect_generations(install, min_age_seconds=0)
@@ -1138,7 +1122,7 @@ def test_old_dependency_generation_survives_collection_until_restore(transaction
 
 def test_unselected_home_generation_referenced_by_node_survives_collection_or_refuses(
         transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     state = install_state_dir(install)
     old = state / "environments" / "old-extra"
     package = old / "package"
@@ -1148,7 +1132,7 @@ def test_unselected_home_generation_referenced_by_node_survives_collection_or_re
     selected = state / "environments" / "selected"
     venv = selected / "venv"
     venv.mkdir(parents=True)
-    (venv / "pyvenv.cfg").write_text("home = selected\n")
+    (venv / "pyvenv.cfg").write_text("home = selected\n", encoding="utf-8")
     Facts(runtime_facts_path(install)).record_state("venv", "selected", [], environment=venv)
     link = install / "node_modules" / "package"
     link.parent.mkdir()
@@ -1172,7 +1156,7 @@ def test_unselected_home_generation_referenced_by_node_survives_collection_or_re
 
 def test_skills_referent_excluded_from_home_needs_effective_owner_or_capture_refusal(
         transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     referent = home / "tools" / "custom-skills"
     referent.mkdir(parents=True)
     skill = referent / "SKILL.md"
@@ -1195,7 +1179,7 @@ def test_skills_referent_excluded_from_home_needs_effective_owner_or_capture_ref
 
 
 def test_unsupported_external_skills_root_refuses_capture(transaction, tmp_path):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     external = tmp_path / "external-skills"
     external.mkdir()
     (external / "bundled").mkdir()
@@ -1210,7 +1194,7 @@ def test_unsupported_external_skills_root_refuses_capture(transaction, tmp_path)
 
 @pytest.mark.parametrize("collision", ["file", "directory"])
 def test_ignored_later_code_collision_refuses_without_overwriting(transaction, collision):
-    install, source, home, sibling, _, _ = transaction
+    install, source, home, _sibling, _, _ = transaction
     tracked = "app.py" if collision == "file" else "owned/old.txt"
     if collision == "directory":
         (install / "owned").mkdir()
@@ -1222,7 +1206,7 @@ def test_ignored_later_code_collision_refuses_without_overwriting(transaction, c
     git(source, "checkout", "--detach", before)
     git(source, "rm", "-r", "app.py" if collision == "file" else "owned")
     ignore = "app.py\n" if collision == "file" else "owned/\n"
-    (source / ".gitignore").write_text(ignore)
+    (source / ".gitignore").write_text(ignore, encoding="utf-8")
     git(source, "add", ".gitignore")
     git(source, "commit", "-m", "drop and ignore previously tracked path")
     target = git(source, "rev-parse", "HEAD")
@@ -1239,7 +1223,7 @@ def test_ignored_later_code_collision_refuses_without_overwriting(transaction, c
 
 
 def test_restore_recovers_original_branch_attachment(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     branch = git(install, "symbolic-ref", "--short", "HEAD")
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
@@ -1270,13 +1254,13 @@ def test_scope_mismatch_and_captured_input_drift_refuse_before_checkout(transact
 
 
 def test_unmanaged_interpreter_drift_refuses_before_restoring_data(transaction, tmp_path):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     external = tmp_path / "unmanaged-python"
     external.write_bytes(b"old interpreter\n")
     generation = install_state_dir(install) / "environments" / "old"
     venv = generation / "venv"
     (venv / "bin").mkdir(parents=True)
-    (venv / "pyvenv.cfg").write_text("home = unmanaged\n")
+    (venv / "pyvenv.cfg").write_text("home = unmanaged\n", encoding="utf-8")
     (venv / "bin" / "python3").symlink_to(external)
     Facts(runtime_facts_path(install)).record_state(
         "venv", "old", [], environment=venv)
@@ -1294,14 +1278,14 @@ def test_unmanaged_interpreter_drift_refuses_before_restoring_data(transaction, 
 
 
 def test_external_executable_dependency_refuses_before_capture(transaction, tmp_path):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     external = tmp_path / "unmanaged-python"
     external.write_bytes(b"#!/bin/sh\nexit 0\n")
     external.chmod(0o755)
     generation = install_state_dir(install) / "environments" / "old"
     venv = generation / "venv"
     (venv / "bin").mkdir(parents=True)
-    (venv / "pyvenv.cfg").write_text("home = unmanaged\n")
+    (venv / "pyvenv.cfg").write_text("home = unmanaged\n", encoding="utf-8")
     (venv / "bin" / "python3").symlink_to(external)
     Facts(runtime_facts_path(install)).record_state("venv", "old", [], environment=venv)
 
@@ -1312,7 +1296,7 @@ def test_external_executable_dependency_refuses_before_capture(transaction, tmp_
 
 
 def test_owned_new_exposure_removed_without_touching_foreign_command(transaction, tmp_path):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     user_bin = tmp_path / ".local" / "bin"
     user_bin.mkdir(parents=True)
     foreign = user_bin / "hermes-agent"
@@ -1320,7 +1304,7 @@ def test_owned_new_exposure_removed_without_touching_foreign_command(transaction
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     exposed = user_bin / "hermes"
-    exposed.write_text(f'#!/bin/sh\nexec {install}/.hermes/bin/hermes \"$@\"\n')
+    exposed.write_text(f'#!/bin/sh\nexec {install}/.hermes/bin/hermes "$@"\n', encoding="utf-8")
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
     restore_local_update_capsule(
         manifest, expected_install_root=install, expected_hermes_home=home,
@@ -1331,7 +1315,7 @@ def test_owned_new_exposure_removed_without_touching_foreign_command(transaction
 
 
 def test_native_fast_forward_restores_branch_and_preserves_target(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     branch = git(install, "symbolic-ref", "HEAD")
     manifest = capture_local_update_capsule(install, home, source, target)
     git(install, "fetch", "--no-tags", str(source), target)
@@ -1350,7 +1334,7 @@ def test_native_fast_forward_restores_branch_and_preserves_target(transaction):
 
 
 def test_detached_restore_refuses_later_original_branch_movement(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     branch = git(install, "symbolic-ref", "HEAD")
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
@@ -1372,12 +1356,12 @@ def test_detached_restore_refuses_later_original_branch_movement(transaction):
 def test_self_consistent_foreign_root_has_no_authority(transaction, tmp_path, kind):
     from hermes_cli.local_update_rollback import _filters, _image, _metadata, _record_path
 
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     (home / "config.yaml").write_bytes(b"updated data\n")
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
-    data = json.loads(manifest.read_text())
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
     foreign = tmp_path / "foreign-data"
     foreign.mkdir()
     foreign_file = foreign / "config.yaml"
@@ -1398,7 +1382,7 @@ def test_self_consistent_foreign_root_has_no_authority(transaction, tmp_path, ki
         **_metadata(foreign), "kind": "dir", "mode": foreign.stat().st_mode & 0o7777,
     }
     foreign_bytes = foreign_file.read_bytes()
-    manifest.write_text(json.dumps(data))
+    manifest.write_text(json.dumps(data), encoding="utf-8")
     refs_before = git(install, "for-each-ref", "--format=%(refname) %(objectname)")
     with pytest.raises((ValueError, RuntimeError)):
         restore_local_update_capsule(
@@ -1417,7 +1401,7 @@ def test_filtered_owner_rejects_foreign_member_before_mutation(
         transaction, tmp_path, owner, phase):
     from hermes_cli.local_update_rollback import _image
 
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     if owner == "convenience":
         foreign = tmp_path / ".ssh" / "authorized_keys"
         selected = tmp_path / ".local" / "bin" / "hermes"
@@ -1431,7 +1415,7 @@ def test_filtered_owner_rejects_foreign_member_before_mutation(
     advance(install, source, target)
     (home / "config.yaml").write_bytes(b"target config\n")
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
-    data = json.loads(manifest.read_text())
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
     record = next(row for row in data["roots"]
                   if row["kind"] == owner and row["include"] == [str(selected)])
     assert Path(record["path"]) == (tmp_path if owner == "convenience" else state)
@@ -1457,7 +1441,7 @@ def test_filtered_owner_rejects_foreign_member_before_mutation(
     else:
         foreign.write_bytes(b"private at target\n")
     foreign_bytes = foreign.read_bytes()
-    manifest.write_text(json.dumps(data))
+    manifest.write_text(json.dumps(data), encoding="utf-8")
     refs_before = git(install, "for-each-ref", "--format=%(refname) %(objectname)")
     with pytest.raises((ValueError, RuntimeError)):
         restore_local_update_capsule(
@@ -1470,14 +1454,14 @@ def test_filtered_owner_rejects_foreign_member_before_mutation(
 
 
 def test_recorded_symlink_ancestor_cannot_write_outside_home(transaction, tmp_path):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, sibling, _before, target = transaction
     (sibling / "internal-link").symlink_to("skills", target_is_directory=True)
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
     external = tmp_path / "external"
     external.mkdir()
-    data = json.loads(manifest.read_text())
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
     record = next(row for row in data["roots"] if row["kind"] == "home" and row["path"] == str(home))
     original_link = next(row for row in record["pre"] if row["path"] == "profiles/work/internal-link")
     original_file = next(row for row in record["pre"] if row["path"] == "profiles/work/skills/sample.md")
@@ -1493,7 +1477,7 @@ def test_recorded_symlink_ancestor_cannot_write_outside_home(transaction, tmp_pa
         {**original_file, "path": "profiles/work/a/file", "object": str(file_index),
          "xattrs_object": f"x-{file_index}"},
     ])
-    manifest.write_text(json.dumps(data))
+    manifest.write_text(json.dumps(data), encoding="utf-8")
     refs_before = git(install, "for-each-ref", "--format=%(refname) %(objectname)")
     with pytest.raises((ValueError, RuntimeError)):
         restore_local_update_capsule(
@@ -1520,7 +1504,7 @@ def test_internal_directory_ancestor_restores_new_file_once(transaction):
 
 
 def test_hardlinked_sqlite_destination_refuses_before_restore(transaction, tmp_path):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, sibling, _before, target = transaction
     db = sibling / "state.db"
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
@@ -1558,7 +1542,7 @@ def test_pm_uv_cache_hardlinks_are_outside_rollback_image_and_coverage(
     os.link(archived, alias)
 
     manifest = capture_local_update_capsule(install, home, source, target)
-    data = json.loads(manifest.read_text())
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
     assert not any(
         (Path(root["path"]) / member["path"]).is_relative_to(cache)
         for root in data["roots"] for member in root["pre"]
@@ -1571,7 +1555,7 @@ def test_pm_uv_cache_hardlinks_are_outside_rollback_image_and_coverage(
     advance(install, source, target)
     archived.write_bytes(b"later cached bytes\n")
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
-    sealed = json.loads(manifest.read_text())
+    sealed = json.loads(manifest.read_text(encoding="utf-8-sig"))
     assert not any(
         (Path(root["path"]) / member["path"]).is_relative_to(cache)
         for root in sealed["roots"] for member in root.get("post", ())
@@ -1625,7 +1609,7 @@ def test_closed_hardlink_group_roundtrip_restores_shared_inode(transaction, coun
     manifest = capture_local_update_capsule(install, home, source, target)
     verify_local_update_preimage(
         manifest, expected_install_root=install, expected_hermes_home=home)
-    manifest_version = json.loads(manifest.read_text())["version"]
+    manifest_version = json.loads(manifest.read_text(encoding="utf-8-sig"))["version"]
 
     advance(install, source, target)
     if postimage == "in-place":
@@ -1650,7 +1634,7 @@ def test_closed_hardlink_group_roundtrip_restores_shared_inode(transaction, coun
         acknowledge_data_rollback=True)
     assert restored["state"] == "restored"
     assert git(install, "rev-parse", "HEAD") == before
-    assert json.loads(manifest.read_text())["version"] == manifest_version
+    assert json.loads(manifest.read_text(encoding="utf-8-sig"))["version"] == manifest_version
     inodes = set()
     for member in members:
         current = member.stat()
@@ -1666,7 +1650,7 @@ def test_closed_hardlink_group_roundtrip_restores_shared_inode(transaction, coun
 def test_product_root_closed_group_roundtrip(transaction):
     """The npm-style esbuild aliases spanning several product directories are one
     closed group inside the single mutable product image."""
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     members = [install / "node_modules" / ".bin" / "esbuild",
                install / "node_modules" / "@esbuild" / "linux-x64" / "bin" / "esbuild",
                install / "ui-tui" / "node_modules" / ".bin" / "esbuild"]
@@ -1674,7 +1658,7 @@ def test_product_root_closed_group_roundtrip(transaction):
     _link_group(members, payload, mode=0o755)
     mtime_ns = members[0].stat().st_mtime_ns
     stamp = install / "install-stamp.json"
-    stamp.write_text("{}")
+    stamp.write_text("{}", encoding="utf-8")
 
     manifest = capture_local_update_capsule(install, home, source, target)
     verify_local_update_preimage(
@@ -1689,7 +1673,7 @@ def test_product_root_closed_group_roundtrip(transaction):
         manifest, expected_install_root=install, expected_hermes_home=home,
         acknowledge_data_rollback=True)
     assert git(install, "rev-parse", "HEAD") == before
-    assert stamp.read_text() == "{}"
+    assert stamp.read_text(encoding="utf-8-sig") == "{}"
     assert len({member.stat().st_ino for member in members}) == 1
     for member in members:
         assert member.read_bytes() == payload
@@ -1729,11 +1713,11 @@ def test_historical_plain_capsule_restores_under_current_reader(transaction):
     reader arms, seals and restores them without altering their manifest version."""
     from hermes_cli.local_update_attestation import publish
 
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     manifest = capture_local_update_capsule(install, home, source, target)
-    data = json.loads(manifest.read_text())
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
     data["version"] = 4
-    manifest.write_text(json.dumps(data))
+    manifest.write_text(json.dumps(data), encoding="utf-8")
     ref = f"refs/hermes/local-update-attestations/{manifest.parent.name}/capture"
     git(install, "update-ref", "-d", ref)
     publish(install, manifest, data, "capture")
@@ -1742,13 +1726,13 @@ def test_historical_plain_capsule_restores_under_current_reader(transaction):
     advance(install, source, target)
     (home / "config.yaml").write_bytes(b"target config\n")
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
-    assert json.loads(manifest.read_text())["version"] == 4
+    assert json.loads(manifest.read_text(encoding="utf-8-sig"))["version"] == 4
     restore_local_update_capsule(
         manifest, expected_install_root=install, expected_hermes_home=home,
         acknowledge_data_rollback=True)
     assert git(install, "rev-parse", "HEAD") == before
     assert (home / "config.yaml").read_bytes() == b"old config\n"
-    assert json.loads(manifest.read_text())["version"] == 4
+    assert json.loads(manifest.read_text(encoding="utf-8-sig"))["version"] == 4
 
 
 @pytest.mark.parametrize("marker", ["singleton", "paired"])
@@ -1757,7 +1741,7 @@ def test_group_markers_in_historical_manifest_refuse_restore(transaction, marker
     capsule before restoring anything, whatever the marker shape."""
     from hermes_cli.local_update_attestation import publish
 
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     twins = [home / "twin-a.bin", home / "twin-b.bin"]
     for twin in twins:
         twin.write_bytes(b"twin payload\n")
@@ -1765,7 +1749,7 @@ def test_group_markers_in_historical_manifest_refuse_restore(transaction, marker
     advance(install, source, target)
     (home / "config.yaml").write_bytes(b"target config\n")
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
-    data = json.loads(manifest.read_text())
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
     data["version"] = 4
     record = next(row for row in data["roots"]
                   if row["kind"] == "home" and row["path"] == str(home))
@@ -1775,7 +1759,7 @@ def test_group_markers_in_historical_manifest_refuse_restore(transaction, marker
     else:
         items["twin-a.bin"]["hardlink_group"] = "twin-a.bin"
         items["twin-b.bin"]["hardlink_group"] = "twin-a.bin"
-    manifest.write_text(json.dumps(data))
+    manifest.write_text(json.dumps(data), encoding="utf-8")
     for phase in ("capture", "seal"):
         ref = f"refs/hermes/local-update-attestations/{manifest.parent.name}/{phase}"
         git(install, "update-ref", "-d", ref)
@@ -1786,7 +1770,7 @@ def test_group_markers_in_historical_manifest_refuse_restore(transaction, marker
             acknowledge_data_rollback=True)
     assert git(install, "rev-parse", "HEAD") == target
     assert (home / "config.yaml").read_bytes() == b"target config\n"
-    assert json.loads(manifest.read_text())["state"] == "sealed"
+    assert json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "sealed"
 
 
 @pytest.mark.parametrize("malformation",
@@ -1796,7 +1780,7 @@ def test_forged_group_marker_refuses_attestation_consistent_restore(transaction,
     attestations agree still refuses malformed group markers before any mutation."""
     from hermes_cli.local_update_attestation import publish
 
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     twins = [home / "twin-a.bin", home / "twin-b.bin"]
     for twin in twins:
         twin.write_bytes(b"twin payload\n")
@@ -1804,7 +1788,7 @@ def test_forged_group_marker_refuses_attestation_consistent_restore(transaction,
     advance(install, source, target)
     (home / "config.yaml").write_bytes(b"target config\n")
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
-    data = json.loads(manifest.read_text())
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
     record = next(row for row in data["roots"]
                   if row["kind"] == "home" and row["path"] == str(home))
     items = {item["path"]: item for item in record["pre"]}
@@ -1822,7 +1806,7 @@ def test_forged_group_marker_refuses_attestation_consistent_restore(transaction,
     else:
         items["twin-a.bin"]["hardlink_group"] = "twin-c.bin"
         items["twin-b.bin"]["hardlink_group"] = "twin-c.bin"
-    manifest.write_text(json.dumps(data))
+    manifest.write_text(json.dumps(data), encoding="utf-8")
     for phase in ("capture", "seal"):
         ref = f"refs/hermes/local-update-attestations/{manifest.parent.name}/{phase}"
         git(install, "update-ref", "-d", ref)
@@ -1833,7 +1817,7 @@ def test_forged_group_marker_refuses_attestation_consistent_restore(transaction,
             acknowledge_data_rollback=True)
     assert git(install, "rev-parse", "HEAD") == target
     assert (home / "config.yaml").read_bytes() == b"target config\n"
-    assert json.loads(manifest.read_text())["state"] == "sealed"
+    assert json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "sealed"
     for twin in twins:
         assert twin.read_bytes() == b"twin payload\n"
 
@@ -1841,7 +1825,7 @@ def test_forged_group_marker_refuses_attestation_consistent_restore(transaction,
 def test_unknown_external_alias_refuses_capture_without_mutation(transaction, tmp_path):
     """A group with an alias outside every admitted image is not closed and never
     enters a capsule."""
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     durable = home / "user-data.bin"
     durable.write_bytes(b"durable payload\n")
     external = tmp_path / "external-user-data.bin"
@@ -1857,7 +1841,7 @@ def test_unknown_external_alias_refuses_capture_without_mutation(transaction, tm
 def test_excluded_cache_alias_refuses_capture_and_preserves_cache(transaction):
     """An alias inside an excluded path leaves the observed group incomplete; the
     cache it hides in is never touched."""
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     durable = home / "user-data.bin"
     durable.write_bytes(b"durable payload\n")
     cached = home / "cache" / "alias.bin"
@@ -1875,7 +1859,7 @@ def test_excluded_cache_alias_refuses_capture_and_preserves_cache(transaction):
 def test_cross_owner_hardlink_group_refuses_capture(transaction, other_owner):
     """Aliases spanning two independently restored roots cannot preserve one shared
     mutable inode, so capture refuses them outright."""
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     member = home / "data" / "home-side.bin"
     member.parent.mkdir(parents=True)
     if other_owner == "product":
@@ -1887,7 +1871,7 @@ def test_cross_owner_hardlink_group_refuses_capture(transaction, other_owner):
         generation = install_state_dir(install) / "environments" / "old"
         venv = generation / "venv"
         venv.mkdir(parents=True)
-        (venv / "pyvenv.cfg").write_text("home = old\n")
+        (venv / "pyvenv.cfg").write_text("home = old\n", encoding="utf-8")
         Facts(runtime_facts_path(install)).record_state("venv", "old", [], environment=venv)
         foreign = runtime_facts_path(install)
         os.link(foreign, member)
@@ -1944,7 +1928,7 @@ def test_preimage_group_topology_drift_refuses_arming(transaction, change):
 def test_postimage_group_drift_after_seal_refuses_restore(transaction, tmp_path, change):
     """Link changes between seal and restore are postimage drift: nothing is
     restored and every byte and inode stays as the update left it."""
-    install, source, home, sibling, before, target = transaction
+    install, source, home, sibling, _before, target = transaction
     members = [home / "data" / "alpha.bin", sibling / "assets" / "beta.bin"]
     _link_group(members, b"closed group payload\n")
     manifest = capture_local_update_capsule(install, home, source, target)
@@ -1978,7 +1962,7 @@ def test_postimage_group_drift_after_seal_refuses_restore(transaction, tmp_path,
         assert added.read_bytes() == postimage[members[0]][1]
     if change == "external-alias":
         assert external.read_bytes() == postimage[members[0]][1]
-    assert json.loads(manifest.read_text())["state"] == "sealed"
+    assert json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "sealed"
 
 
 @pytest.mark.parametrize("change", ["add-alias", "replace-member", "remove-alias"])
@@ -1987,7 +1971,7 @@ def test_hardlink_group_changed_during_capture_refuses(transaction, monkeypatch,
     capture instead of sealing inconsistent group state."""
     from hermes_cli import local_update_rollback as rollback
 
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     group_dir = home / "data"
     members = [group_dir / "m-alpha.bin", group_dir / "m-beta.bin"]
     _link_group(members, b"race payload\n")
@@ -2021,7 +2005,7 @@ def test_failed_alias_hardlink_restoration_refuses_without_copy_or_truncation(
         transaction, monkeypatch):
     """When alias linking fails, restore refuses: no member is silently copied into
     place and the live postimage inodes are never rewritten."""
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     members = [home / "data" / "alpha.bin", home / "data" / "beta.bin",
                home / "data" / "gamma.bin"]
     payload = b"closed group payload\n"
@@ -2052,14 +2036,14 @@ def test_failed_alias_hardlink_restoration_refuses_without_copy_or_truncation(
     for member in members:
         if member not in replaced:
             assert (member.stat().st_ino, member.read_bytes()) == postimage[member]
-    assert json.loads(manifest.read_text())["state"] == "sealed"
+    assert json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "sealed"
 
 
 def test_cross_directory_link_failure_refuses_capture_before_publication(transaction, monkeypatch):
     """Creating local files and local links does not prove aliases can cross parents."""
     import errno
 
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     members = [home / "data" / "alpha.bin", home / "assets" / "beta.bin"]
     payload = b"cross-directory group payload\n"
     _link_group(members, payload)
@@ -2090,7 +2074,7 @@ def test_link_probe_collision_preserves_existing_user_file(transaction, monkeypa
     """An exclusive-create failure never authorizes removing the colliding file."""
     from hermes_cli import local_update_rollback as rollback
 
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     members = [home / "data" / "alpha.bin", home / "data" / "beta.bin"]
     _link_group(members, b"closed group payload\n")
     nonce = "c" * 32
@@ -2109,11 +2093,13 @@ def test_link_probe_collision_preserves_existing_user_file(transaction, monkeypa
     assert all(member.read_bytes() == b"closed group payload\n" for member in members)
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory mode checks")
+@pytest.mark.platforms("posix")
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0,
+                    reason="root bypasses directory mode checks")
 def test_unwritable_alias_parent_refuses_capture_then_roundtrip_after_repair(transaction):
     """Capture never seals a group whose alias parent cannot receive new links;
     once the parent is writable again the same group completes a full rollback."""
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     members = [home / "data" / "alpha.bin", home / "locked" / "beta.bin"]
     payload = b"locked parent payload\n"
     _link_group(members, payload)
@@ -2141,7 +2127,7 @@ def test_unwritable_alias_parent_refuses_capture_then_roundtrip_after_repair(tra
 
 
 def test_nested_external_skill_category_refuses_capture(transaction, tmp_path):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     external = tmp_path / "outside-skills"
     external.mkdir()
     skill = external / "SKILL.md"
@@ -2159,7 +2145,7 @@ def test_nested_external_skill_category_refuses_capture(transaction, tmp_path):
 @pytest.mark.parametrize("cycle", [False, True])
 def test_internal_skill_alias_chain_refuses_external_descendant_at_capture(
         transaction, tmp_path, cycle):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     external = tmp_path / "foreign-category"
     external.mkdir()
     skill = external / "SKILL.md"
@@ -2180,7 +2166,7 @@ def test_internal_skill_alias_chain_refuses_external_descendant_at_capture(
 
 
 def test_nested_internal_skill_category_restores_with_home(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     actual = home / "internal-category"
     actual.mkdir()
     (actual / "existing.md").write_bytes(b"old internal skill\n")
@@ -2202,10 +2188,10 @@ def test_nested_internal_skill_category_restores_with_home(transaction):
 
 @pytest.mark.platforms("posix")
 def test_protected_git_never_runs_configured_fsmonitor(transaction, tmp_path):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     marker = tmp_path / "fsmonitor-executed"
     monitor = tmp_path / "fsmonitor"
-    monitor.write_text(f"#!/bin/sh\nprintf executed > '{marker}'\n")
+    monitor.write_text(f"#!/bin/sh\nprintf executed > '{marker}'\n", encoding="utf-8")
     monitor.chmod(0o700)
     git(install, "config", "core.fsmonitor", str(monitor))
     manifest = capture_local_update_capsule(install, home, source, target)
@@ -2223,7 +2209,7 @@ def test_protected_git_never_runs_configured_fsmonitor(transaction, tmp_path):
 
 
 def test_protected_git_ignores_object_directory_redirection(transaction, tmp_path, monkeypatch):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     bogus_objects = tmp_path / "bogus-objects"
     bogus_objects.mkdir()
     with monkeypatch.context() as env:
@@ -2247,7 +2233,7 @@ def test_protected_git_ignores_object_directory_redirection(transaction, tmp_pat
 
 @pytest.mark.platforms("posix")
 def test_non_utf8_tracked_path_roundtrips_through_binary_git_inventory(transaction):
-    install, source, home, sibling, _, _ = transaction
+    install, source, home, _sibling, _, _ = transaction
     name = os.fsdecode(b"non-utf8-\xff\npath")
     original = install / name
     original.write_bytes(b"old bytes\n")
@@ -2271,7 +2257,7 @@ def test_non_utf8_tracked_path_roundtrips_through_binary_git_inventory(transacti
 
 
 def test_failed_artifact_fsync_never_publishes_capsule(transaction, monkeypatch):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
 
     def fail_flush(_fd):
         raise OSError("injected fsync failure")
@@ -2285,7 +2271,7 @@ def test_failed_artifact_fsync_never_publishes_capsule(transaction, monkeypatch)
 
 
 def test_failed_capture_resource_flush_never_publishes_capsule(transaction, monkeypatch):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     from pm import environments
 
     def fail_flush():
@@ -2300,18 +2286,18 @@ def test_failed_capture_resource_flush_never_publishes_capsule(transaction, monk
 
 
 def test_failed_resource_flush_does_not_publish_restored_selection(transaction, monkeypatch):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     state = install_state_dir(install)
     old = state / "environments" / "old"
     (old / "venv").mkdir(parents=True)
-    (old / "venv" / "pyvenv.cfg").write_text("home = old\n")
+    (old / "venv" / "pyvenv.cfg").write_text("home = old\n", encoding="utf-8")
     facts_path = runtime_facts_path(install)
     Facts(facts_path).record_state("venv", "old-stamp", [], environment=old / "venv")
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     new = state / "environments" / "new"
     (new / "venv").mkdir(parents=True)
-    (new / "venv" / "pyvenv.cfg").write_text("home = new\n")
+    (new / "venv" / "pyvenv.cfg").write_text("home = new\n", encoding="utf-8")
     Facts(facts_path).record_state("venv", "new-stamp", [], environment=new / "venv")
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
     from pm import environments
@@ -2325,11 +2311,11 @@ def test_failed_resource_flush_does_not_publish_restored_selection(transaction, 
             manifest, expected_install_root=install, expected_hermes_home=home,
             acknowledge_data_rollback=True)
     assert Facts(facts_path, strict=True).get("venv")["environment"] == str(new / "venv")
-    assert json.loads(manifest.read_text())["state"] == "sealed"
+    assert json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "sealed"
 
 
 def test_internal_symlinked_skills_have_one_restore_owner(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     real_skills = home / "real-skills"
     real_skills.mkdir()
     (real_skills / "existing.md").write_bytes(b"existing skill\n")
@@ -2345,51 +2331,50 @@ def test_internal_symlinked_skills_have_one_restore_owner(transaction):
     assert (real_skills / "existing.md").read_bytes() == b"existing skill\n"
     assert not (real_skills / "new.md").exists()
     assert (home / "skills").is_symlink()
-    assert json.loads(manifest.read_text())["state"] == "restored"
+    assert json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "restored"
 
 
 def test_new_side_environment_selection_removed_but_generation_retained(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     side = home / "environments" / "new-tool"
     generation = side / ("gen-" + "a" * 32)
     (generation / "venv").mkdir(parents=True)
-    (generation / "venv" / "pyvenv.cfg").write_text("home = retained\n")
-    (side / "active.json").write_text(json.dumps({"generation": generation.name}))
+    (generation / "venv" / "pyvenv.cfg").write_text("home = retained\n", encoding="utf-8")
+    (side / "active.json").write_text(json.dumps({"generation": generation.name}), encoding="utf-8")
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
     restore_local_update_capsule(
         manifest, expected_install_root=install, expected_hermes_home=home,
         acknowledge_data_rollback=True)
     assert git(install, "rev-parse", "HEAD") == before
     assert not (side / "active.json").exists()
-    assert (generation / "venv" / "pyvenv.cfg").read_text() == "home = retained\n"
-    assert json.loads(manifest.read_text())["state"] == "restored"
+    assert (generation / "venv" / "pyvenv.cfg").read_text(encoding="utf-8-sig") == "home = retained\n"
+    assert json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "restored"
 
 
 def test_owner_created_side_environment_keeps_lock_and_generation_on_rollback(
         transaction, tmp_path, monkeypatch):
-    from pm import _uv, operations
+    from pm.environments import venv_python
+    from tests.pm._fixtures import owner_generation
 
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     base = tmp_path / "base" / "python"
     base.parent.mkdir()
     base.touch()
-    monkeypatch.setattr(_uv, "_toolchain", lambda **kwargs: (None, base))
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     side = home / "environments" / "new-tool"
 
     def build(generation, base_python):
         venv = generation / "venv"
-        python = operations._python(venv)
+        python = venv_python(venv)
         python.parent.mkdir(parents=True)
         python.write_bytes(b"retained placeholder interpreter\n")
-        (venv / "pyvenv.cfg").write_text(f"home = {base_python.parent}\n")
+        (venv / "pyvenv.cfg").write_text(f"home = {base_python.parent}\n", encoding="utf-8")
         return python
 
-    python = operations._ensure_generation(
-        "new-tool", side, {}, build, record={}, explicit=True)
+    python = owner_generation(monkeypatch, "new-tool", side, base_python=base, build=build)
     generation = python.parent.parent.parent
     assert generation.parent == side
     assert (side / ".install.lock").is_file()
@@ -2409,7 +2394,7 @@ def test_owner_created_side_environment_keeps_lock_and_generation_on_rollback(
     "backups", "state-snapshots", "browser-profile", "browser-profiles",
 ])
 def test_durable_profile_data_refuses_later_history(transaction, name):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, sibling, _before, target = transaction
     file = sibling / name / "user-data.bin"
     file.parent.mkdir()
     file.write_bytes(b"private old data\n")
@@ -2427,16 +2412,16 @@ def test_durable_profile_data_refuses_later_history(transaction, name):
 
 
 def test_user_logs_remain_live_without_rewinding_update_audit(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     logs = home / "logs"
     receipt = logs / "update_receipts" / "latest.json"
     receipt.parent.mkdir(parents=True)
-    receipt.write_text('{"update": "before"}')
+    receipt.write_text('{"update": "before"}', encoding="utf-8")
     user_log = logs / "user-notes.log"
     user_log.write_bytes(b"old user notes\n")
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
-    receipt.write_text('{"update": "target"}')
+    receipt.write_text('{"update": "target"}', encoding="utf-8")
     user_log.write_bytes(b"target user notes\n")
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
     restore_local_update_capsule(
@@ -2444,11 +2429,11 @@ def test_user_logs_remain_live_without_rewinding_update_audit(transaction):
         acknowledge_data_rollback=True)
     assert git(install, "rev-parse", "HEAD") == before
     assert user_log.read_bytes() == b"target user notes\n"
-    assert receipt.read_text() == '{"update": "target"}'
+    assert receipt.read_text(encoding="utf-8-sig") == '{"update": "target"}'
 
 
 def test_audit_only_logs_parent_retained_when_ordinary_log_arrives(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     logs = home / "logs"
     receipt = logs / "update_receipts" / "latest.json"
     receipt.parent.mkdir(parents=True)
@@ -2522,7 +2507,7 @@ def test_nested_sqlite_roundtrip_keeps_database_inodes_without_creating_runtime_
 @pytest.mark.parametrize("consumer", ["application", "copied-python", "pm-runtime", "node-package"])
 def test_selected_dependency_closure_survives_real_store_collection_or_refuses_capture(
         transaction, tmp_path, monkeypatch, consumer):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     store = tmp_path / "external-store"
     store.mkdir()
     monkeypatch.setenv("HERMES_RUNTIME_DIR", str(store))
@@ -2537,7 +2522,7 @@ def test_selected_dependency_closure_survives_real_store_collection_or_refuses_c
         (old / "bin").mkdir()
         executable = old / "bin" / "python3"
         executable.write_bytes(b"old python bytes\n")
-        (venv / "pyvenv.cfg").write_text(f"home = {old / 'bin'}\n")
+        (venv / "pyvenv.cfg").write_text(f"home = {old / 'bin'}\n", encoding="utf-8")
         if consumer == "application":
             (venv / "bin" / "python3").symlink_to(executable)
         else:
@@ -2550,9 +2535,9 @@ def test_selected_dependency_closure_survives_real_store_collection_or_refuses_c
         (runtime / "venv" / "bin").mkdir(parents=True)
         (old / "bin").mkdir()
         (old / "bin" / "python3").write_bytes(b"old python bytes\n")
-        (runtime / "venv" / "pyvenv.cfg").write_text(f"home = {old / 'bin'}\n")
+        (runtime / "venv" / "pyvenv.cfg").write_text(f"home = {old / 'bin'}\n", encoding="utf-8")
         (runtime / "venv" / "bin" / "python3").symlink_to(old / "bin" / "python3")
-        (runtime / "pm-runtime.json").write_text(json.dumps({"inputs": "old"}))
+        (runtime / "pm-runtime.json").write_text(json.dumps({"inputs": "old"}), encoding="utf-8")
         (pm_root / "selected.json").write_text(json.dumps({
             "inputs": "old", "generation": "generations/old"}))
     else:
@@ -2596,7 +2581,7 @@ def test_all_admitted_directory_mtimes_restore_after_selection_publication(
     state = install_state_dir(install)
     old = state / "environments" / "old"
     (old / "venv").mkdir(parents=True)
-    (old / "venv" / "pyvenv.cfg").write_text("home = old\n")
+    (old / "venv" / "pyvenv.cfg").write_text("home = old\n", encoding="utf-8")
     Facts(runtime_facts_path(install)).record_state("venv", "old", [], environment=old / "venv")
     Facts(store / "facts.json").record("python", "old", "python-old", {}, store)
     (store / "python-old").mkdir()
@@ -2604,8 +2589,8 @@ def test_all_admitted_directory_mtimes_restore_after_selection_publication(
     side = home / "environments" / "tool"
     generation = side / ("gen-" + "b" * 32)
     (generation / "venv").mkdir(parents=True)
-    (generation / "venv" / "pyvenv.cfg").write_text("home = old\n")
-    (side / "active.json").write_text(json.dumps({"generation": generation.name}))
+    (generation / "venv" / "pyvenv.cfg").write_text("home = old\n", encoding="utf-8")
+    (side / "active.json").write_text(json.dumps({"generation": generation.name}), encoding="utf-8")
     product = install / "ui-tui" / "dist"
     product.mkdir(parents=True)
     (product / "main.js").write_bytes(b"old product\n")
@@ -2623,7 +2608,7 @@ def test_all_admitted_directory_mtimes_restore_after_selection_publication(
     (home / "config.yaml").write_bytes(b"new config\n")
     Facts(runtime_facts_path(install)).record_state("venv", "new", [], environment=old / "venv")
     Facts(store / "facts.json").record("python", "new", "python-old", {}, store)
-    (side / "active.json").write_text(json.dumps({"generation": generation.name, "updated": True}))
+    (side / "active.json").write_text(json.dumps({"generation": generation.name, "updated": True}), encoding="utf-8")
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
     restore_local_update_capsule(
         manifest, expected_install_root=install, expected_hermes_home=home,
@@ -2632,16 +2617,16 @@ def test_all_admitted_directory_mtimes_restore_after_selection_publication(
     for directory, mtime_ns in expected.items():
         assert directory.stat().st_mtime_ns == mtime_ns, directory
     assert (product / "main.js").read_bytes() == b"old product\n"
-    assert (side / "active.json").read_text() == json.dumps({"generation": generation.name})
+    assert (side / "active.json").read_text(encoding="utf-8-sig") == json.dumps({"generation": generation.name})
 
 
 def test_collected_application_and_pm_generation_container_mtimes_restore(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     state = install_state_dir(install)
     applications = state / "environments"
     old_app = applications / "old"
     (old_app / "venv").mkdir(parents=True)
-    (old_app / "venv" / "pyvenv.cfg").write_text("home = old\n")
+    (old_app / "venv" / "pyvenv.cfg").write_text("home = old\n", encoding="utf-8")
     (old_app / ".lease-managed").touch()
     Facts(runtime_facts_path(install)).record_state(
         "venv", "old", [], environment=old_app / "venv")
@@ -2650,7 +2635,7 @@ def test_collected_application_and_pm_generation_container_mtimes_restore(transa
     old_pm = generations / "old"
     old_pm.mkdir(parents=True)
     (old_pm / ".lease-managed").touch()
-    (old_pm / "pm-runtime.json").write_text(json.dumps({"inputs": "old"}))
+    (old_pm / "pm-runtime.json").write_text(json.dumps({"inputs": "old"}), encoding="utf-8")
     (pm_root / "selected.json").write_text(json.dumps({
         "inputs": "old", "generation": "generations/old"}))
     original_mtimes = {directory: directory.stat().st_mtime_ns
@@ -2659,12 +2644,12 @@ def test_collected_application_and_pm_generation_container_mtimes_restore(transa
     advance(install, source, target)
     new_app = applications / "new"
     (new_app / "venv").mkdir(parents=True)
-    (new_app / "venv" / "pyvenv.cfg").write_text("home = new\n")
+    (new_app / "venv" / "pyvenv.cfg").write_text("home = new\n", encoding="utf-8")
     Facts(runtime_facts_path(install)).record_state(
         "venv", "new", [], environment=new_app / "venv")
     new_pm = generations / "new"
     new_pm.mkdir()
-    (new_pm / "pm-runtime.json").write_text(json.dumps({"inputs": "new"}))
+    (new_pm / "pm-runtime.json").write_text(json.dumps({"inputs": "new"}), encoding="utf-8")
     (pm_root / "selected.json").write_text(json.dumps({
         "inputs": "new", "generation": "generations/new"}))
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
@@ -2676,8 +2661,8 @@ def test_collected_application_and_pm_generation_container_mtimes_restore(transa
         acknowledge_data_rollback=True)
     assert git(install, "rev-parse", "HEAD") == before
     assert selected_venv(install) == old_app / "venv"
-    assert json.loads((pm_root / "selected.json").read_text())["generation"] == "generations/old"
-    assert (old_app / "venv" / "pyvenv.cfg").read_text() == "home = old\n"
+    assert json.loads((pm_root / "selected.json").read_text(encoding="utf-8-sig"))["generation"] == "generations/old"
+    assert (old_app / "venv" / "pyvenv.cfg").read_text(encoding="utf-8-sig") == "home = old\n"
     assert (old_pm / "pm-runtime.json").is_file()
     for directory, mtime_ns in original_mtimes.items():
         assert directory.stat().st_mtime_ns == mtime_ns, directory
@@ -2701,7 +2686,7 @@ def test_unreferenced_self_authorizing_store_resource_refuses_before_checkout(
         transaction, tmp_path, monkeypatch):
     from hermes_cli.local_update_rollback import _record_path
 
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     store = tmp_path / "external-store"
     store.mkdir()
     monkeypatch.setenv("HERMES_RUNTIME_DIR", str(store))
@@ -2714,12 +2699,12 @@ def test_unreferenced_self_authorizing_store_resource_refuses_before_checkout(
     rogue.mkdir()
     (rogue / "payload").write_bytes(b"forged retained payload\n")
     (rogue / "back").symlink_to(rogue, target_is_directory=True)
-    data = json.loads(manifest.read_text())
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
     _record_path(rogue, "resource", data["roots"], manifest.parent,
                  [Path(path) for path in data["homes"]], install)
     assert {row["path"] for row in data["roots"] if row["kind"] == "resource"} == {str(rogue)}
     shutil.rmtree(rogue)
-    manifest.write_text(json.dumps(data))
+    manifest.write_text(json.dumps(data), encoding="utf-8")
 
     refs = git(install, "for-each-ref", "--format=%(refname) %(objectname)")
     with pytest.raises((ValueError, RuntimeError)):
@@ -2735,7 +2720,7 @@ def test_unreferenced_self_authorizing_store_resource_refuses_before_checkout(
 def test_widened_absent_launcher_anchor_cannot_change_account_home(transaction, tmp_path):
     from hermes_cli.local_update_rollback import _attributes, _metadata
 
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     user_bin = tmp_path / ".local" / "bin"
     user_bin.mkdir(parents=True)
     manifest = capture_local_update_capsule(install, home, source, target)
@@ -2743,7 +2728,7 @@ def test_widened_absent_launcher_anchor_cannot_change_account_home(transaction, 
     launcher = user_bin / "hermes"
     (home / "config.yaml").write_bytes(b"target config\n")
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
-    data = json.loads(manifest.read_text())
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
     record = next(row for row in data["roots"] if row.get("command_path") == str(launcher))
     assert record["path"] == str(user_bin) and record["pre"] == record["post"] == []
     account_mode = tmp_path.stat().st_mode & 0o7777
@@ -2753,7 +2738,7 @@ def test_widened_absent_launcher_anchor_cannot_change_account_home(transaction, 
     record["pre_metadata"] = {**metadata, "kind": "dir", "xattrs_object": "x-root",
                               "mode": 0o700 if account_mode != 0o700 else 0o755}
     record["post_metadata"] = {**metadata, "mode": account_mode}
-    manifest.write_text(json.dumps(data))
+    manifest.write_text(json.dumps(data), encoding="utf-8")
 
     refs = git(install, "for-each-ref", "--format=%(refname) %(objectname)")
     with pytest.raises((ValueError, RuntimeError)):
@@ -2768,19 +2753,19 @@ def test_widened_absent_launcher_anchor_cannot_change_account_home(transaction, 
 
 
 def test_omitted_created_launcher_owner_refuses_before_checkout(transaction, tmp_path):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     user_bin = tmp_path / ".local" / "bin"
     user_bin.mkdir(parents=True)
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     launcher = user_bin / "hermes"
-    launcher.write_text(f'#!/bin/sh\nexec {install}/.hermes/bin/hermes "$@"\n')
+    launcher.write_text(f'#!/bin/sh\nexec {install}/.hermes/bin/hermes "$@"\n', encoding="utf-8")
     (home / "config.yaml").write_bytes(b"target config\n")
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
-    data = json.loads(manifest.read_text())
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
     omitted = next(row for row in data["roots"] if row.get("command_path") == str(launcher))
     omit_capsule_owners(manifest, data, omitted)
-    manifest.write_text(json.dumps(data))
+    manifest.write_text(json.dumps(data), encoding="utf-8")
 
     refs = git(install, "for-each-ref", "--format=%(refname) %(objectname)")
     launcher_bytes = launcher.read_bytes()
@@ -2795,7 +2780,7 @@ def test_omitted_created_launcher_owner_refuses_before_checkout(transaction, tmp
 
 
 def test_omitted_excluded_mutation_referent_refuses_before_checkout(transaction, monkeypatch):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     monkeypatch.setenv("HERMES_RUNTIME_DIR", str(home / "tools"))
     referent = home / "tools" / "custom-skills"
     referent.mkdir(parents=True)
@@ -2807,11 +2792,11 @@ def test_omitted_excluded_mutation_referent_refuses_before_checkout(transaction,
     skill.write_bytes(b"target skill\n")
     (home / "config.yaml").write_bytes(b"target config\n")
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
-    data = json.loads(manifest.read_text())
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
     omitted = next(row for row in data["roots"]
                    if row["kind"] == "convenience" and row["include"] == [str(referent)])
     omit_capsule_owners(manifest, data, omitted)
-    manifest.write_text(json.dumps(data))
+    manifest.write_text(json.dumps(data), encoding="utf-8")
 
     refs = git(install, "for-each-ref", "--format=%(refname) %(objectname)")
     with pytest.raises((ValueError, RuntimeError)):
@@ -2826,32 +2811,32 @@ def test_omitted_excluded_mutation_referent_refuses_before_checkout(transaction,
 
 
 def test_existing_side_selection_cannot_be_relabelled_as_new(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     side = home / "environments" / "tool"
     old = side / ("gen-" + "a" * 32)
     (old / "venv").mkdir(parents=True)
-    (old / "venv" / "pyvenv.cfg").write_text("home = old\n")
+    (old / "venv" / "pyvenv.cfg").write_text("home = old\n", encoding="utf-8")
     pointer = side / "active.json"
     before_pointer = json.dumps({"generation": old.name})
-    pointer.write_text(before_pointer)
+    pointer.write_text(before_pointer, encoding="utf-8")
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     new = side / ("gen-" + "b" * 32)
     (new / "venv").mkdir(parents=True)
-    (new / "venv" / "pyvenv.cfg").write_text("home = new\n")
+    (new / "venv" / "pyvenv.cfg").write_text("home = new\n", encoding="utf-8")
     after_pointer = json.dumps({"generation": new.name})
-    pointer.write_text(after_pointer)
+    pointer.write_text(after_pointer, encoding="utf-8")
     (home / "config.yaml").write_bytes(b"target config\n")
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
 
-    data = json.loads(manifest.read_text())
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
     selection = next(row for row in data["roots"]
                      if row["kind"] == "selection" and row["include"] == [str(pointer)])
     data["new_selections"].append({"path": str(pointer), "post": selection["post"]})
     old_resource = next(row for row in data["roots"]
                         if row["kind"] == "resource" and row["path"] == str(old))
     omit_capsule_owners(manifest, data, selection, old_resource)
-    manifest.write_text(json.dumps(data))
+    manifest.write_text(json.dumps(data), encoding="utf-8")
 
     refs = git(install, "for-each-ref", "--format=%(refname) %(objectname)")
     with pytest.raises((ValueError, RuntimeError)):
@@ -2860,9 +2845,9 @@ def test_existing_side_selection_cannot_be_relabelled_as_new(transaction):
             acknowledge_data_rollback=True)
     assert git(install, "rev-parse", "HEAD") == target
     assert git(install, "for-each-ref", "--format=%(refname) %(objectname)") == refs
-    assert pointer.read_text() == after_pointer
-    assert (old / "venv" / "pyvenv.cfg").read_text() == "home = old\n"
-    assert (new / "venv" / "pyvenv.cfg").read_text() == "home = new\n"
+    assert pointer.read_text(encoding="utf-8-sig") == after_pointer
+    assert (old / "venv" / "pyvenv.cfg").read_text(encoding="utf-8-sig") == "home = old\n"
+    assert (new / "venv" / "pyvenv.cfg").read_text(encoding="utf-8-sig") == "home = new\n"
     assert (home / "config.yaml").read_bytes() == b"target config\n"
 
 
@@ -2870,7 +2855,7 @@ def test_existing_side_selection_cannot_be_relabelled_as_new(transaction):
 @pytest.mark.parametrize("owner", ["home", "state"])
 def test_owned_directory_dependency_checks_external_executable_descendants(
         transaction, tmp_path, owner):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     external = tmp_path / "unmanaged-helper"
     external.write_bytes(b"#!/bin/sh\nexit 0\n")
     external.chmod(0o755)
@@ -2894,7 +2879,7 @@ def test_owned_directory_dependency_checks_external_executable_descendants(
 @pytest.mark.platforms("posix")
 def test_product_pycache_directory_link_to_external_tree_refuses_capture(
         transaction, tmp_path):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     external = tmp_path / "external-tree"
     external.mkdir()
     (external / "module.py").write_bytes(b"outside\n")
@@ -2910,30 +2895,29 @@ def test_product_pycache_directory_link_to_external_tree_refuses_capture(
 @pytest.mark.platforms("posix")
 def test_preexisting_empty_side_parent_keeps_metadata_and_new_generation(
         transaction, monkeypatch):
-    from pm import _uv, operations
+    from pm.environments import venv_python
+    from tests.pm._fixtures import owner_generation
     import sys
 
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     side = home / "environments" / "tool"
     side.mkdir(parents=True)
     side.chmod(0o750)
     os.utime(side, ns=(1_700_000_000_000_000_000,) * 2)
     original = side.stat()
     base = Path(sys.executable).resolve()
-    monkeypatch.setattr(_uv, "_toolchain", lambda **kwargs: (None, base))
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
 
     def build(generation, base_python):
         venv = generation / "venv"
-        python = operations._python(venv)
+        python = venv_python(venv)
         python.parent.mkdir(parents=True)
         python.symlink_to(base_python)
-        (venv / "pyvenv.cfg").write_text(f"home = {base_python.parent}\n")
+        (venv / "pyvenv.cfg").write_text(f"home = {base_python.parent}\n", encoding="utf-8")
         return python
 
-    python = operations._ensure_generation(
-        "tool", side, {}, build, record={}, explicit=True)
+    python = owner_generation(monkeypatch, "tool", side, base_python=base, build=build)
     generation = python.parent.parent.parent
     assert generation.parent == side and (side / ".install.lock").is_file()
     assert (side / "active.json").is_file()
@@ -2952,7 +2936,7 @@ def test_preexisting_empty_side_parent_keeps_metadata_and_new_generation(
 
 
 def test_receipt_metadata_restores_without_rewinding_live_logs(transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     logs = home / "logs"
     receipts = logs / "update_receipts"
     receipts.mkdir(parents=True)
@@ -2990,7 +2974,7 @@ def test_forged_retained_lease_descendants_refuse_before_checkout(
         transaction, tmp_path):
     from hermes_cli.local_update_rollback import _image
 
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     staging = tmp_path / "lease-stage"
     forged = staging / ".leases" / "forged"
     forged.parent.mkdir(parents=True)
@@ -3000,19 +2984,19 @@ def test_forged_retained_lease_descendants_refuse_before_checkout(
     old = install_state_dir(install) / "environments" / "old"
     venv = old / "venv"
     venv.mkdir(parents=True)
-    (venv / "pyvenv.cfg").write_text("home = old\n")
+    (venv / "pyvenv.cfg").write_text("home = old\n", encoding="utf-8")
     (old / ".lease-managed").touch()
     Facts(runtime_facts_path(install)).record_state("venv", "old", [], environment=venv)
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     new = old.parent / "new"
     (new / "venv").mkdir(parents=True)
-    (new / "venv" / "pyvenv.cfg").write_text("home = new\n")
+    (new / "venv" / "pyvenv.cfg").write_text("home = new\n", encoding="utf-8")
     Facts(runtime_facts_path(install)).record_state("venv", "new", [], environment=new / "venv")
     (home / "config.yaml").write_bytes(b"target config\n")
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
 
-    data = json.loads(manifest.read_text())
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
     resource = next(row for row in data["roots"]
                     if row["kind"] == "resource" and row["path"] == str(old))
     assert any(item["path"] == ".lease-managed" for item in resource["pre"])
@@ -3027,7 +3011,7 @@ def test_forged_retained_lease_descendants_refuse_before_checkout(
             (artifacts / item["object"]).write_bytes(
                 (staged_objects / member["object"]).read_bytes())
         resource["pre"].append(item)
-    manifest.write_text(json.dumps(data))
+    manifest.write_text(json.dumps(data), encoding="utf-8")
     assert old in collect_generations(install, min_age_seconds=0)
     assert not old.exists()
 
@@ -3039,7 +3023,7 @@ def test_forged_retained_lease_descendants_refuse_before_checkout(
     assert git(install, "rev-parse", "HEAD") == target
     assert git(install, "for-each-ref", "--format=%(refname) %(objectname)") == refs
     assert not old.exists() and not (old / ".leases" / "forged").exists()
-    assert (new / "venv" / "pyvenv.cfg").read_text() == "home = new\n"
+    assert (new / "venv" / "pyvenv.cfg").read_text(encoding="utf-8-sig") == "home = new\n"
     assert (home / "config.yaml").read_bytes() == b"target config\n"
 
 
@@ -3065,7 +3049,7 @@ def test_capsule_write_after_artifact_check_never_restores_unverified_input(
             conn.execute("INSERT INTO events VALUES ('after')")
     seal_local_update_capsule(
         manifest, expected_install_root=install, expected_hermes_home=home)
-    data = json.loads(manifest.read_text())
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
     if artifact_kind == "bundle":
         artifact = manifest.parent / "code.bundle"
     else:
@@ -3105,7 +3089,7 @@ def test_capsule_write_after_artifact_check_never_restores_unverified_input(
             acknowledge_data_rollback=True)
     except (ValueError, RuntimeError, OSError):
         assert injected
-        assert json.loads(manifest.read_text())["state"] == "sealed"
+        assert json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "sealed"
         assert git(install, "rev-parse", "HEAD") == target
         assert git(install, "for-each-ref", "--format=%(refname) %(objectname)") == refs
         assert git(install, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
@@ -3119,7 +3103,7 @@ def test_capsule_write_after_artifact_check_never_restores_unverified_input(
                     ("before",), ("after",)]
     else:
         assert injected
-        assert result["state"] == json.loads(manifest.read_text())["state"] == "restored"
+        assert result["state"] == json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "restored"
         assert git(install, "rev-parse", "HEAD") == before
         assert git(install, "symbolic-ref", "--short", "HEAD") == branch
         assert git(install, "rev-parse", branch) == before
@@ -3145,7 +3129,7 @@ def test_node_directory_reference_requires_effective_image_coverage(
         old = install_state_dir(install) / "environments" / "old"
         venv = old / "venv"
         venv.mkdir(parents=True)
-        (venv / "pyvenv.cfg").write_text("home = old\n")
+        (venv / "pyvenv.cfg").write_text("home = old\n", encoding="utf-8")
         (old / ".lease-managed").touch()
         Facts(runtime_facts_path(install)).record_state(
             "venv", "old", [], environment=venv)
@@ -3182,7 +3166,7 @@ def test_node_directory_reference_requires_effective_image_coverage(
     restored = restore_local_update_capsule(
         manifest, expected_install_root=install, expected_hermes_home=home,
         acknowledge_data_rollback=True)
-    assert restored["state"] == json.loads(manifest.read_text())["state"] == "restored"
+    assert restored["state"] == json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "restored"
     assert git(install, "rev-parse", "HEAD") == before
     assert git(install, "symbolic-ref", "HEAD") == branch
     assert (install / "app.py").read_bytes() == b"old code\n"
@@ -3195,7 +3179,7 @@ def test_capture_artifact_destination_cannot_write_capsule_writer_victim(
         transaction, tmp_path, monkeypatch, artifact_kind):
     from hermes_cli import local_update_rollback as rollback
 
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     original = home / "config.yaml"
     if artifact_kind == "xattrs":
         try:
@@ -3203,7 +3187,7 @@ def test_capture_artifact_destination_cannot_write_capsule_writer_victim(
         except (AttributeError, OSError) as exc:
             pytest.skip(f"user extended attributes unavailable: {exc}")
     positive = capture_local_update_capsule(install, home, source, target)
-    baseline = json.loads(positive.read_text())
+    baseline = json.loads(positive.read_text(encoding="utf-8-sig"))
     root = next(row for row in baseline["roots"] if row["path"] == str(home))
     item = next(row for row in root["pre"] if row["path"] == "config.yaml")
     object_name = item["xattrs_object"] if artifact_kind == "xattrs" else item["object"]
@@ -3264,12 +3248,12 @@ def test_capture_artifact_destination_cannot_write_capsule_writer_victim(
     except (ValueError, RuntimeError, OSError):
         pass
     else:
-        data = json.loads(attacked.read_text())
+        data = json.loads(attacked.read_text(encoding="utf-8-sig"))
         assert data["state"] == "captured"
         assert not (attacked.parent / root["id"] / object_name).is_symlink()
     assert injected
     assert (victim.read_bytes(), victim.stat().st_mode & 0o777) == saved
-    assert json.loads(positive.read_text())["state"] == "captured"
+    assert json.loads(positive.read_text(encoding="utf-8-sig"))["state"] == "captured"
     assert original.read_bytes() == b"old config\n"
     assert git(install, "rev-parse", "HEAD") == before
 
@@ -3278,7 +3262,7 @@ def test_capture_artifact_destination_cannot_write_capsule_writer_victim(
 
 def test_manifest_stage_name_swap_cannot_chmod_unrelated_file(
         transaction, tmp_path, monkeypatch):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     victim = tmp_path / "ordinary-writable-manifest-victim"
@@ -3318,10 +3302,10 @@ def test_manifest_stage_name_swap_cannot_chmod_unrelated_file(
             manifest, expected_install_root=install, expected_hermes_home=home)
     except (ValueError, RuntimeError, OSError):
         if not manifest.is_symlink():
-            assert json.loads(manifest.read_text())["state"] == "captured"
+            assert json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "captured"
     else:
         assert not manifest.is_symlink()
-        assert json.loads(manifest.read_text())["state"] == "sealed"
+        assert json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "sealed"
     assert substituted
     assert (victim.read_bytes(), victim.stat().st_mode & 0o777) == saved
     assert git(install, "rev-parse", "HEAD") == target
@@ -3331,7 +3315,7 @@ def test_restored_manifest_publication_cannot_follow_replaced_capsule_directory(
         transaction, tmp_path, monkeypatch):
     from hermes_cli import local_update_rollback as rollback
 
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     (home / "config.yaml").write_bytes(b"updated config\n")
@@ -3360,10 +3344,10 @@ def test_restored_manifest_publication_cannot_follow_replaced_capsule_directory(
             manifest, expected_install_root=install, expected_hermes_home=home,
             acknowledge_data_rollback=True)
     except (ValueError, RuntimeError, OSError):
-        assert json.loads((parked / "manifest.json").read_text())["state"] == "sealed"
+        assert json.loads((parked / "manifest.json").read_text(encoding="utf-8-sig"))["state"] == "sealed"
     else:
         assert result["state"] == "restored"
-        assert json.loads((parked / "manifest.json").read_text())["state"] == "restored"
+        assert json.loads((parked / "manifest.json").read_text(encoding="utf-8-sig"))["state"] == "restored"
     assert substituted
     assert (victim.read_bytes(), victim.stat().st_mode & 0o777) == saved
     assert manifest.parent.is_symlink()
@@ -3371,7 +3355,7 @@ def test_restored_manifest_publication_cannot_follow_replaced_capsule_directory(
 
 def test_retained_resource_capsule_named_subtree_survives_collection_and_executes(
         transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     state = install_state_dir(install)
     old = state / "environments" / "old"
     package = old / "local-update-capsules" / "package"
@@ -3383,7 +3367,7 @@ def test_retained_resource_capsule_named_subtree_survives_collection_and_execute
     selected = state / "environments" / "selected"
     venv = selected / "venv"
     venv.mkdir(parents=True)
-    (venv / "pyvenv.cfg").write_text("home = selected\n")
+    (venv / "pyvenv.cfg").write_text("home = selected\n", encoding="utf-8")
     Facts(runtime_facts_path(install)).record_state(
         "venv", "selected", [], environment=venv)
     link = install / "node_modules" / "package"
@@ -3399,7 +3383,7 @@ def test_retained_resource_capsule_named_subtree_survives_collection_and_execute
     restored = restore_local_update_capsule(
         manifest, expected_install_root=install, expected_hermes_home=home,
         acknowledge_data_rollback=True)
-    assert restored["state"] == json.loads(manifest.read_text())["state"] == "restored"
+    assert restored["state"] == json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "restored"
     assert git(install, "rev-parse", "HEAD") == before
     assert selected_venv(install) == venv
     assert entry.read_bytes() == b"#!/bin/sh\nprintf 'original package runs\\n'\n"
@@ -3409,13 +3393,13 @@ def test_retained_resource_capsule_named_subtree_survives_collection_and_execute
 @pytest.mark.parametrize("change", ["bytecode", "file"])
 def test_bytecode_written_into_a_selected_resource_does_not_block_seal(transaction, change):
     """Resource bytecode may be regenerated during the update; other changes refuse."""
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     state = install_state_dir(install)
     venv = state / "environments" / "selected" / "venv"
     module = venv / "lib" / "pkg" / "mod.py"
     module.parent.mkdir(parents=True)
-    module.write_text("VALUE = 1\n")
-    (venv / "pyvenv.cfg").write_text("home = selected\n")
+    module.write_text("VALUE = 1\n", encoding="utf-8")
+    (venv / "pyvenv.cfg").write_text("home = selected\n", encoding="utf-8")
     Facts(runtime_facts_path(install)).record_state("venv", "selected", [], environment=venv)
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
@@ -3424,9 +3408,9 @@ def test_bytecode_written_into_a_selected_resource_does_not_block_seal(transacti
         (module.parent / "__pycache__" / "mod.cpython-314.pyc").write_bytes(b"\x00" * 16)
         seal_local_update_capsule(
             manifest, expected_install_root=install, expected_hermes_home=home)
-        assert json.loads(manifest.read_text())["state"] == "sealed"
+        assert json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "sealed"
     else:
-        (module.parent / "added.py").write_text("VALUE = 2\n")
+        (module.parent / "added.py").write_text("VALUE = 2\n", encoding="utf-8")
         with pytest.raises(ValueError, match="selected resource changed during update"):
             seal_local_update_capsule(
                 manifest, expected_install_root=install, expected_hermes_home=home)
@@ -3437,13 +3421,13 @@ def test_planted_valid_resource_bytecode_is_purged_on_restore(transaction):
     import py_compile
     import sys
 
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     venv = install_state_dir(install) / "environments" / "selected" / "venv"
     stdlib = venv / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}"
     stdlib.mkdir(parents=True)
     module = stdlib / "rollback_probe.py"
     module.write_bytes(b"VALUE = 1\n")
-    (venv / "pyvenv.cfg").write_text("home = selected\n")
+    (venv / "pyvenv.cfg").write_text("home = selected\n", encoding="utf-8")
     Facts(runtime_facts_path(install)).record_state("venv", "selected", [], environment=venv)
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
@@ -3464,12 +3448,12 @@ def test_resource_bytecode_purge_failure_refuses_restore_before_code_or_data(tra
     if os.geteuid() == 0:
         pytest.skip("root can unlink entries in a read-only directory")
 
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     venv = install_state_dir(install) / "environments" / "selected" / "venv"
     module = venv / "lib" / "module.py"
     module.parent.mkdir(parents=True)
     module.write_bytes(b"VALUE = 1\n")
-    (venv / "pyvenv.cfg").write_text("home = selected\n")
+    (venv / "pyvenv.cfg").write_text("home = selected\n", encoding="utf-8")
     Facts(runtime_facts_path(install)).record_state("venv", "selected", [], environment=venv)
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
@@ -3493,7 +3477,7 @@ def test_resource_bytecode_purge_failure_refuses_restore_before_code_or_data(tra
                 acknowledge_data_rollback=True)
         assert git(install, "rev-parse", "HEAD") == target
         assert (home / "config.yaml").read_bytes() == b"post config\n"
-        assert json.loads(manifest.read_text())["state"] == "sealed"
+        assert json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "sealed"
         assert index.read_bytes() == index_before
         assert {p.relative_to(objects) for p in objects.rglob("*") if p.is_file()} == objects_before
     finally:
@@ -3511,12 +3495,12 @@ def test_resource_bytecode_purge_failure_refuses_restore_before_code_or_data(tra
 @pytest.mark.parametrize("cache_type", ["symlink", "file"])
 def test_non_directory_resource_pycache_is_unlinked_without_following(
         transaction, tmp_path, cache_type):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     venv = install_state_dir(install) / "environments" / "selected" / "venv"
     module = venv / "lib" / "module.py"
     module.parent.mkdir(parents=True)
     module.write_bytes(b"VALUE = 1\n")
-    (venv / "pyvenv.cfg").write_text("home = selected\n")
+    (venv / "pyvenv.cfg").write_text("home = selected\n", encoding="utf-8")
     Facts(runtime_facts_path(install)).record_state("venv", "selected", [], environment=venv)
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
@@ -3543,13 +3527,13 @@ def test_oversized_artifact_is_refused_before_initial_validation_hash(
         transaction, monkeypatch):
     from hermes_cli import local_update_rollback as rollback
 
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     (home / "config.yaml").write_bytes(b"target config\n")
     seal_local_update_capsule(
         manifest, expected_install_root=install, expected_hermes_home=home)
-    data = json.loads(manifest.read_text())
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
     root = next(row for row in data["roots"] if row["path"] == str(home))
     item = next(row for row in root["pre"] if row["path"] == "config.yaml")
     artifact = manifest.parent / root["id"] / item["object"]
@@ -3567,7 +3551,7 @@ def test_oversized_artifact_is_refused_before_initial_validation_hash(
         restore_local_update_capsule(
             manifest, expected_install_root=install, expected_hermes_home=home,
             acknowledge_data_rollback=True)
-    assert json.loads(manifest.read_text())["state"] == "sealed"
+    assert json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "sealed"
     assert git(install, "rev-parse", "HEAD") == target
     assert (home / "config.yaml").read_bytes() == b"target config\n"
 
@@ -3578,13 +3562,13 @@ def test_snapshot_never_reads_beyond_attested_file_length(
     from contextlib import contextmanager
     from hermes_cli import local_update_rollback as rollback
 
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     (home / "config.yaml").write_bytes(b"target config\n")
     seal_local_update_capsule(
         manifest, expected_install_root=install, expected_hermes_home=home)
-    data = json.loads(manifest.read_text())
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
     root = next(row for row in data["roots"] if row["path"] == str(home))
     item = next(row for row in root["pre"] if row["path"] == "config.yaml")
     artifact = manifest.parent / root["id"] / item["object"]
@@ -3649,7 +3633,7 @@ def test_snapshot_never_reads_beyond_attested_file_length(
     if change == "after-fstat":
         assert grew
     assert reads <= item["size"] + 1
-    assert json.loads(manifest.read_text())["state"] == "sealed"
+    assert json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "sealed"
     assert git(install, "rev-parse", "HEAD") == target
     assert (home / "config.yaml").read_bytes() == b"target config\n"
 
@@ -3668,7 +3652,7 @@ def test_fifo_capsule_input_refused_without_blocking_or_publishing(
         seal_local_update_capsule(
             manifest, expected_install_root=install, expected_hermes_home=home)
 
-    data = json.loads(manifest.read_text())
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
     root = next(row for row in data["roots"] if row["kind"] == "home"
                 and row["path"] == str(home))
     if artifact_kind == "bundle":
@@ -3699,7 +3683,7 @@ def test_fifo_capsule_input_refused_without_blocking_or_publishing(
         assert artifact.is_fifo()
 
     assert manifest.read_bytes() == original_manifest
-    assert json.loads(manifest.read_text())["state"] == (
+    assert json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == (
         "sealed" if phase == "restore" else "captured")
     assert git(install, "rev-parse", "HEAD") == (before if phase == "verify" else target)
     assert (install / "app.py").read_bytes() == (
@@ -3712,7 +3696,7 @@ def test_fifo_capsule_input_refused_without_blocking_or_publishing(
 
 def test_sqlite_sidecar_product_dependency_survives_collection_or_refuses_capture(
         transaction):
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     state = install_state_dir(install)
     old = state / "environments" / "old"
     package = old / "package"
@@ -3726,7 +3710,7 @@ def test_sqlite_sidecar_product_dependency_survives_collection_or_refuses_captur
     sidecar.write_bytes(sidecar_bytes)
     venv = old / "venv"
     venv.mkdir()
-    (venv / "pyvenv.cfg").write_text("home = old\n")
+    (venv / "pyvenv.cfg").write_text("home = old\n", encoding="utf-8")
     (old / ".lease-managed").touch()
     Facts(runtime_facts_path(install)).record_state(
         "venv", "old", [], environment=venv)
@@ -3748,7 +3732,7 @@ def test_sqlite_sidecar_product_dependency_survives_collection_or_refuses_captur
     advance(install, source, target)
     new = state / "environments" / "new"
     (new / "venv").mkdir(parents=True)
-    (new / "venv" / "pyvenv.cfg").write_text("home = new\n")
+    (new / "venv" / "pyvenv.cfg").write_text("home = new\n", encoding="utf-8")
     Facts(runtime_facts_path(install)).record_state(
         "venv", "new", [], environment=new / "venv")
     seal_local_update_capsule(
@@ -3759,7 +3743,7 @@ def test_sqlite_sidecar_product_dependency_survives_collection_or_refuses_captur
     restored = restore_local_update_capsule(
         manifest, expected_install_root=install, expected_hermes_home=home,
         acknowledge_data_rollback=True)
-    assert restored["state"] == json.loads(manifest.read_text())["state"] == "restored"
+    assert restored["state"] == json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "restored"
     assert git(install, "rev-parse", "HEAD") == before
     assert link.is_symlink() and link.read_bytes() == sidecar_bytes
     with closing(sqlite3.connect(db)) as conn:
@@ -3769,7 +3753,7 @@ def test_sqlite_sidecar_product_dependency_survives_collection_or_refuses_captur
 @pytest.mark.parametrize("producer", ["config-backup", "metric-receipt", "metric-latch", "bootstrap"])
 def test_regenerated_member_hardlink_group_refuses_capture(transaction, producer):
     """Independently regenerated aliases cannot belong to a restorable closed group."""
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, before, target = transaction
     if producer == "bootstrap":
         owner = install_state_dir(install)
         alias = owner / "bootstrap" / "default.json"
@@ -3796,7 +3780,7 @@ def test_forged_regenerated_group_refuses_restore_before_mutation(transaction, o
     """Attestation-consistent group metadata cannot grant coupled regeneration rights."""
     from hermes_cli.local_update_attestation import publish
 
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     owner = home if owner_kind == "home" else install_state_dir(install)
     stable = owner / "durable.json"
     alias = (home / "backups/config/config.yaml.good.20261021-170707"
@@ -3811,14 +3795,14 @@ def test_forged_regenerated_group_refuses_restore_before_mutation(transaction, o
     stable.write_bytes(b'{"new": true}\n')
     alias.write_bytes(b'{"new": true}\n')
     seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
-    data = json.loads(manifest.read_text())
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
     record = next(row for row in data["roots"] if row["kind"] == owner_kind)
     base = Path(record["path"])
     members = {path.relative_to(base).as_posix() for path in (stable, alias)}
     for item in record["pre"]:
         if item["path"] in members:
             item["hardlink_group"] = min(members)
-    manifest.write_text(json.dumps(data))
+    manifest.write_text(json.dumps(data), encoding="utf-8")
     for phase in ("capture", "seal"):
         git(install, "update-ref", "-d",
             f"refs/hermes/local-update-attestations/{manifest.parent.name}/{phase}")
@@ -3829,14 +3813,14 @@ def test_forged_regenerated_group_refuses_restore_before_mutation(transaction, o
             acknowledge_data_rollback=True)
     assert git(install, "rev-parse", "HEAD") == target
     assert stable.read_bytes() == alias.read_bytes() == b'{"new": true}\n'
-    assert json.loads(manifest.read_text())["state"] == "sealed"
+    assert json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "sealed"
 
 
 def test_interrupted_completion_defers_receipt_until_local_capsule_seal(transaction, monkeypatch, tmp_path):
     """A quiet local cancellation keeps its receipt open until the parent seals the capsule."""
     from hermes_cli import update_completion, update_receipt
 
-    install, source, home, sibling, before, target = transaction
+    install, source, home, _sibling, _before, target = transaction
     manifest = capture_local_update_capsule(install, home, source, target)
     advance(install, source, target)
     receipt = update_receipt.UpdateReceipt().data
@@ -3855,13 +3839,13 @@ def test_interrupted_completion_defers_receipt_until_local_capsule_seal(transact
     try:
         assert update_completion._finish(request, result_path) == 130
         assert update_receipt.finalized_receipt(receipt["update_id"]) is None
-        assert json.loads(manifest.read_text())["state"] == "captured"
-        assert json.loads(result_path.read_text())["seal_pending"] is True
+        assert json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "captured"
+        assert json.loads(result_path.read_text(encoding="utf-8-sig"))["seal_pending"] is True
         assert update_completion._seal(request, result_path) == 130
         terminal = update_receipt.finalized_receipt(receipt["update_id"])
         assert terminal["outcome"] == "interrupted"
         assert terminal["exit_code"] == 130
-        assert json.loads(manifest.read_text())["state"] == "sealed"
+        assert json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "sealed"
         assert git(install, "rev-parse", "HEAD") == target
     finally:
         update_receipt._current.set(original)
