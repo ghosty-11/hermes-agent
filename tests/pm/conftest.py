@@ -3,6 +3,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.pm._fixtures import per_test_install_identity
+
 
 def pytest_configure(config):
     config.addinivalue_line(
@@ -25,23 +27,6 @@ def isolated_machine_home(request, tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("HERMES_HOME", str(home))
-
-
-@pytest.fixture(autouse=True)
-def per_test_install_identity(tmp_path, monkeypatch):
-    """Every test claims its own install identity, never the shared checkout.
-
-    Writer claims key off ``install_root()``: unset, every parallel pytest process
-    claims the checkout's ``.git/hermes-native-update.lock`` and slow real operations
-    (installs, bootstraps, staged builds) fail fast on each other across files.
-    A test-local ``HERMES_INSTALL_ROOT`` without ``.git`` moves each test's claims to
-    ``<dependency home>/install-claims/<identity>.lock``; the home is per-test too, so
-    exclusive non-blocking semantics and inherited joins are unchanged. Deliberately
-    outside ``isolated_machine_home``: ``real_machine_home`` opt-outs still need it.
-    """
-    install = tmp_path / "install-identity"
-    install.mkdir()
-    monkeypatch.setenv("HERMES_INSTALL_ROOT", str(install))
 
 
 @pytest.fixture(autouse=True)

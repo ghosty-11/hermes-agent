@@ -24,7 +24,8 @@ from tests.tui_gateway.test_hosted_room_attachment_routes import (
     _run_until_settled_or_error,
     _server_module,
 )
-from tests.tui_gateway.test_hosted_room_driver_runtime import BINDING, PROFILE, ROOM_ID
+from tests.tui_gateway.test_hosted_room_driver_runtime.fakes import PROFILE, ROOM_ID
+from tests.tui_gateway.test_hosted_room_driver_runtime.test_runtime import BINDING
 import tui_gateway.server as srv
 from tui_gateway import methods_groups
 from tui_gateway.hosted_room_server_rpc import HostedRoomServerRPC
@@ -65,7 +66,7 @@ def home(tmp_path, monkeypatch):
     path = tmp_path / ".hermes"
     path.mkdir()
     (path / "profiles" / "ops").mkdir(parents=True)
-    (path / "profiles" / "ops" / "config.yaml").write_text("{}\n")
+    (path / "profiles" / "ops" / "config.yaml").write_text("{}\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(path))
     monkeypatch.setattr(srv, "_run_idempotency_store", DurableRunStore(), raising=False)
     methods_groups.stop_hosted_room_service(timeout=1.0)

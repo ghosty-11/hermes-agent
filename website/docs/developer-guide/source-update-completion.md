@@ -139,6 +139,35 @@ If every writer has stopped, the parent seals the capsule before finalizing the
 receipt as `interrupted` with exit code 130. Retained writers keep the capsule
 unsealed and its inputs available for recovery.
 
+## Frozen local update custody transport
+
+The frozen-target local update runs its entry from a frozen snapshot in a real
+child process. The invariant: the executing update parent provides that child
+with writer-claim and liveness custody AND the checkout lock descriptor, in the
+same spawn arguments ahead of the owned-scope spawn. Custody is held by
+descriptor, so the checkout stays kernel-locked while the child runs and after
+the parent's death, and a contender that inherits no checkout descriptor stays
+refused for as long as the update tree runs. A child that receives no checkout
+descriptor cannot take the custody itself: it is refused, never admitted
+unlocked.
+The same executing parent owns the snapshot's lifecycle: it freezes the target
+commit into a retained temporary and keeps that input retained until the child
+proves quiescence.
+
+The transport is provided by the executing parent, so target code cannot
+retrofit a caller that is already running or not yet repaired. An unchanged
+installed caller keeps refusing its frozen child with the checkout unchanged;
+obtaining a repaired executing parent requires an explicit reviewed bootstrap,
+and merely retrying the update under the unchanged caller repeats the refusal
+instead of installing the fix.
+
+Mocked-apply command tests own temporary install roots instead of the real
+checkout, so the real checkout never becomes a mocked update target. Native
+PM domain derivation stays unchanged: a spawned worker independently
+rederives its writer-claim domains from its install root and refuses a
+custody claim whose inherited domains differ from that derivation, which
+keeps parent and worker claims identical.
+
 ## Local transaction extensions
 
 `--update-extension-context` supplies a caller-owned mode-0600 JSON context.

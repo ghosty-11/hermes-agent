@@ -12,11 +12,13 @@ from pathlib import Path
 import pytest
 
 from gateway import hosted_rooms
-from tests.tui_gateway.test_hosted_room_driver_runtime import (
-    BINDING,
+from tests.tui_gateway.test_hosted_room_driver_runtime.fakes import (
     PROFILE,
     ROOM_ID,
     FakeSessionRPC,
+)
+from tests.tui_gateway.test_hosted_room_driver_runtime.test_runtime import (
+    BINDING,
     _admit,
     _identity,
     _runtime,

@@ -18,11 +18,13 @@ import pytest
 
 from gateway import hosted_room_driver as state
 from gateway import hosted_rooms
-from tests.tui_gateway.test_hosted_room_driver_runtime import (
-    BINDING,
+from tests.tui_gateway.test_hosted_room_driver_runtime.fakes import (
     FakeSessionRPC,
     PROFILE,
     ROOM_ID,
+)
+from tests.tui_gateway.test_hosted_room_driver_runtime.test_runtime import (
+    BINDING,
     _identity,
     _runtime,
 )

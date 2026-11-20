@@ -59,13 +59,13 @@ def _suppress_concurrent_hermes_gate(request, monkeypatch):
 @pytest.fixture(autouse=True)
 def _private_repo_checkout_lock(monkeypatch, tmp_path_factory):
     """``cmd_update`` locks the checkout it runs from: in tests, this repository, whose git
-    common dir every parallel test process (and, from a linked worktree, the live install's
-    ``hermes update``) shares. Give each test its own lock file for THIS repo; lock tests on
-    fixture checkouts are unaffected."""
+    common dir every parallel test process shares. Give each test its own lock file for THIS
+    repo; lock tests on fixture checkouts are unaffected. Workers derive native writer-claim
+    domains independently, so the real repository must not become a mocked update target:
+    command tests own a private ``PROJECT_ROOT``."""
     from pathlib import Path
 
     from hermes_cli import update_lock
-
     repo = Path(update_lock.__file__).resolve().parents[1]
     real = update_lock.checkout_lock_path
     private = tmp_path_factory.mktemp("checkout-lock") / "hermes-update.lock"

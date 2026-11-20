@@ -12,7 +12,7 @@ from gateway.session_hosted_transport import HostedRoomOwnerRPC, install_hosted_
 from hermes_state import SessionDB
 from hermes_state_runtime import begin_runtime_epoch, list_session_admissions
 from tests.gateway.test_session_hosted_transport import _server
-from tests.tui_gateway.test_hosted_room_driver_runtime import FakeSessionRPC
+from tests.tui_gateway.test_hosted_room_driver_runtime.fakes import FakeSessionRPC
 
 
 @pytest.mark.parametrize('retry_during_wait', [False, True])

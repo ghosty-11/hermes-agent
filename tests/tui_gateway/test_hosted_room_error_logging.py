@@ -6,9 +6,10 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_state_runtime import RuntimeStoreError
-from tests.tui_gateway import test_hosted_room_driver_runtime as runtime_fixtures
-from tests.tui_gateway.test_hosted_room_driver_runtime import (
-    BINDING, FakeSessionRPC, _admit, _identity, _runtime,
+from tests.tui_gateway.test_hosted_room_driver_runtime import test_runtime as runtime_fixtures
+from tests.tui_gateway.test_hosted_room_driver_runtime.fakes import FakeSessionRPC
+from tests.tui_gateway.test_hosted_room_driver_runtime.test_runtime import (
+    BINDING, _admit, _identity, _runtime,
 )
 
 db = runtime_fixtures.db

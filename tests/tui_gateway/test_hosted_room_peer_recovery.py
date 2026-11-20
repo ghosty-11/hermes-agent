@@ -9,9 +9,9 @@ from gateway import hosted_room_driver as driver
 from tui_gateway.hosted_room_peer_http import PeerRunsHTTPError
 from tui_gateway.hosted_room_service import HostedRoomService
 
-from tests.tui_gateway.test_hosted_room_driver_runtime import (
+from tests.tui_gateway.test_hosted_room_driver_runtime.fakes import FakeSessionRPC
+from tests.tui_gateway.test_hosted_room_driver_runtime.test_runtime import (
     db as db_fixture,
-    FakeSessionRPC,
     _admit,
     _identity,
     _runtime,

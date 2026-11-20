@@ -1779,27 +1779,10 @@ def _cmd_local_update(args, *, gateway_mode: bool) -> None:
     if getattr(args, "source_repo", None) and os.environ.get("HERMES_LOCAL_UPDATE_CONTEXT") != "1":
         if getattr(args, "update_extension_context", None):
             raise RuntimeError("update extension context requires the guard's claimed frozen scope")
-        from hermes_cli.local_update_snapshot import freeze_target
-        from pm.writer_claim import child_spawn
-        from pm.process_scope import retained_directory, owned_spawn, require_child_quiescence
+        from hermes_cli.local_update_snapshot import run_frozen_update
 
-        source, target = Path(args.source_repo).resolve(), args.target
-        prepare_local_source(root, source, target)
-        with retained_directory(prefix="hermes-target-snapshot-") as temporary:
-            snapshot = freeze_target(source, target, Path(temporary) / "snapshot")
-            command = [sys.executable, "-I", "-S", str(snapshot / "hermes_cli/local_update_entry.py"),
-                       str(root), str(home), str(snapshot), target, *getattr(args, "required_extra", [])]
-            environment = dict(os.environ, HERMES_INSTALL_ROOT=str(root))
-            status = snapshot.parent / "not-quiescent.json"
-            environment["HERMES_LOCAL_RETAINED_STATUS"] = str(status)
-            with child_spawn(environment) as spawn, \
-                    owned_spawn(spawn, environment, retained=[snapshot]) as scope:
-                proc = scope.spawn(command, cwd=root, env=environment)
-                result = proc.wait()
-                scope.finish()
-            require_child_quiescence(status, [snapshot])
-            if result:
-                raise RuntimeError(f"frozen local update exited {result}")
+        run_frozen_update(root, home, Path(args.source_repo).resolve(), args.target,
+                          getattr(args, "required_extra", []))
         return
     operation = git_operation_in_progress(root)
     if operation:

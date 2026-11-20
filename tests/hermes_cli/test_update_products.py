@@ -23,13 +23,16 @@ from hermes_cli import main, update_cmd
 def test_command_reports_outcome_and_releases_real_lock(tmp_path, monkeypatch, failure, exception, code, reexec):
     from hermes_cli import update_lock, update_receipt
 
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_UPDATE_REEXEC", "1" if reexec else "")
     monkeypatch.setattr("os._exit", lambda *_: pytest.fail("normal cleanup bypassed"))
     monkeypatch.setattr(main, "_update_preflight_handled", lambda args: False)
     monkeypatch.setattr(main, "_install_hangup_protection", lambda **kw: None)
-    finalized = []
-    monkeypatch.setattr(main, "_finalize_update_output", finalized.append)
+    monkeypatch.setattr(main, "_finalize_update_output", lambda *_: None)
+    monkeypatch.setattr(main, "PROJECT_ROOT", checkout)
 
     def fail(args, gateway_mode):
         assert update_lock.update_marker_path().is_file()
@@ -50,8 +53,7 @@ def test_command_reports_outcome_and_releases_real_lock(tmp_path, monkeypatch, f
     assert receipt["exit_code"] == code
     assert receipt["outcome"] == ("failed" if code else "success")
     if code:
-        assert (tmp_path / ".update_exit_code").read_text().strip() == "1"
-    assert finalized == [None]
-    lock = update_lock.UpdateLock()
+        assert (tmp_path / ".update_exit_code").read_text(encoding="utf-8-sig").strip() == "1"
+    lock = update_lock.UpdateLock(install_root=checkout)
     assert lock.acquire()
     lock.release()

@@ -18,7 +18,8 @@ import pytest
 
 from gateway import hosted_room_driver as state
 from gateway import hosted_rooms
-from tests.tui_gateway.test_hosted_room_driver_runtime import BINDING, PROFILE, ROOM_ID, _identity
+from tests.tui_gateway.test_hosted_room_driver_runtime.fakes import PROFILE, ROOM_ID
+from tests.tui_gateway.test_hosted_room_driver_runtime.test_runtime import BINDING, _identity
 from tests.waiting import wait_until
 from tui_gateway.hosted_room_driver import HostedRoomRuntime
 from tui_gateway.hosted_room_server_rpc import HostedRoomServerRPC
@@ -166,24 +167,41 @@ def test_turn_is_fenced_before_submit_when_the_lease_is_taken_over_during_the_wa
 def test_ambiguous_submit_recovers_the_room_when_the_keeper_renewal_lands_late(db: Path, monkeypatch):
     """A keeper renewal committed before the turn's own renewal but cached after it must not
     roll the cached expiry back: the ambiguous deferral would end before the row expires, the
-    next scan would renew the same generation in place, and the attempt would stay running."""
+    next scan would renew the same generation in place, and the attempt would stay running.
+
+    The race is arranged causally on a logical clock instead of a wall-clock sleep: the
+    keeper's first renewal commits at logical 100.0 and is held between its SQLite commit and
+    its cache write until the turn's renewal has committed a later expiry and submitted; the
+    cached expiry that delayed write leaves behind must still be at least the turn renewal's
+    committed expiry, and the ambiguous attempt must still recover to indeterminate.
+    """
+    now = [100.0]  # logical lease clock: fixed except for test-caused causal advances
+
+    def clock() -> float:
+        return now[0]
+
     keeper_committed, submitted = threading.Event(), threading.Event()
+    keeper_cached = threading.Event()
+    turn_expiry = [None]  # the turn thread's committed renewal, recorded before Submitted
+    observed = [None]  # the actual cached lease the delayed keeper write left behind
     real_renew = state.renew_lease
 
     def renew(*args, **kwargs):
-        renewed = real_renew(*args, **kwargs)
-        if threading.current_thread().name.startswith("hosted-room-lease-") and not keeper_committed.is_set():
-            keeper_committed.set()
+        renewed = real_renew(*args, **kwargs)  # the actual SQLite renewal, or its failure surfaces
+        is_keeper = threading.current_thread().name.startswith("hosted-room-lease-")
+        if is_keeper and not keeper_committed.is_set():
+            keeper_committed.set()  # first keeper renewal commits before the clock is advanced
             submitted.wait(5.0)  # descheduled between its commit and its cache write
+        if not is_keeper and not submitted.is_set():
+            turn_expiry[0] = renewed.expires_at  # the actual committed expiry, not a recomputed one
         return renewed
 
     monkeypatch.setattr(state, "renew_lease", renew)
 
     @contextlib.contextmanager
-    def lock_released_after_the_keeper_tick(_profile):
-        keeper_committed.wait(5.0)
-        # health: allow HX013 -- the gap between the two committed expiries IS the race window under test
-        time.sleep(0.1)  # the turn's renewal commits a later expiry than the keeper's
+    def lock_released_after_the_keeper_commit(_profile):
+        assert keeper_committed.wait(5.0), "keeper's first renewal never committed"
+        now[0] += 0.1  # the turn's renewal commits a later expiry than the keeper's
         yield
 
     class AmbiguousSubmit:
@@ -195,22 +213,46 @@ def test_ambiguous_submit_recovers_the_room_when_the_keeper_renewal_lands_late(d
 
         def submit(self, **_kwargs):
             submitted.set()
+            keeper_cached.wait(5.0)  # the older keeper write is observed before the handler runs
             raise RuntimeError("connection reset after send")
 
     identity = _identity()
-    state.admit_task(db, identity, clock=time.time, payload={
+    state.admit_task(db, identity, clock=clock, payload={
         "target_profile": PROFILE, "target_member_id": "member-ops", "prompt": "Ship it.",
         "source_event_seq": 1})
     runtime = HostedRoomRuntime(
         db_path=db, rooms=[BINDING], rpc=HostedRoomServerRPC(_server([], finish_after=TTL)),
-        turn_lock=lock_released_after_the_keeper_tick, clock=time.time, lease_ttl_seconds=TTL,
+        turn_lock=lock_released_after_the_keeper_commit, clock=clock, lease_ttl_seconds=TTL,
         poll_interval_seconds=0.01, active_poll_interval_seconds=0.02)
     resolve = runtime._transport_for
     runtime._transport_for = lambda binding, task: AmbiguousSubmit(resolve(binding, task))
+    real_cache = runtime._cache_lease
+
+    def cache_observing_the_delayed_keeper_write(lease):
+        cached = real_cache(lease)  # the native guard-or-overwrite decision, whatever it is
+        if (submitted.is_set() and not keeper_cached.is_set()
+                and threading.current_thread().name.startswith("hosted-room-lease-")):
+            with runtime._status_lock:  # copy what this write actually left in the cache
+                observed[0] = runtime._leases.get(ROOM_ID)
+            keeper_cached.set()
+        return cached
+
+    runtime._cache_lease = cache_observing_the_delayed_keeper_write
+    deadline = time.monotonic() + TTL * 8  # one wall budget shared by every wait phase below
     runtime.start()
     try:
+        wait_until(lambda: (
+            runtime._ambiguous_rooms.get(ROOM_ID) is not None
+            and not any(t.name.startswith("hosted-room-lease-") for t in threading.enumerate())),
+            timeout=deadline - time.monotonic())
+        assert observed[0] is not None, "delayed keeper cache write never observed a cached lease"
+        assert observed[0].expires_at >= turn_expiry[0], (
+            f"cached lease expiry {observed[0].expires_at:.3f} regressed below the turn "
+            f"renewal committed at {turn_expiry[0]:.3f}")
+        now[0] = turn_expiry[0] + 0.1  # past the later committed expiry: the deferral may end
+        runtime.wakeup()
         wait_until(lambda: state.get_task(db, identity)["status"] != "running" and submitted.is_set(),
-                  timeout=TTL * 8)
+                  timeout=deadline - time.monotonic())
     finally:
         assert runtime.stop(timeout=5.0)
     assert state.get_task(db, identity)["status"] == "indeterminate"

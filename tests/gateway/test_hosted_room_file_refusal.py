@@ -18,7 +18,8 @@ from gateway.hosted_room_attachments import HostedRoomAttachmentStore
 from gateway.session_hosted_rpc import HostedRoomAuthorityRPC
 from tests.tui_gateway.test_hosted_room_attachment_routes import (
     _admit, _legacy_runtime, _run_until_settled_or_error, _server_module)
-from tests.tui_gateway.test_hosted_room_driver_runtime import BINDING, PROFILE, ROOM_ID
+from tests.tui_gateway.test_hosted_room_driver_runtime.fakes import PROFILE, ROOM_ID
+from tests.tui_gateway.test_hosted_room_driver_runtime.test_runtime import BINDING
 from tests.waiting import wait_until
 from tui_gateway.hosted_room_driver import HostedRoomBinding, HostedRoomRuntime
 from tui_gateway.hosted_room_server_rpc import HostedRoomServerRPC
