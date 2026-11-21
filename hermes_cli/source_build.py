@@ -64,6 +64,13 @@ def _normalized_source_build_env(base_env: dict | None = None, *, offline: bool 
         name = f"npm_config_{key.replace('-', '_').lower()}"
         if name.upper() not in inherited:  # an explicit setting wins, in any case
             env[name] = value
+    # Mutable products must not share file inodes with the excluded pnpm cache:
+    # those aliases would leave rollback capsule hardlink groups incomplete.
+    # Canonicalize the import policy even when a caller or npmrc requests links.
+    env = {key: value for key, value in env.items()
+           if key.lower() not in ("npm_config_package_import_method",
+                                  "pnpm_config_package_import_method")}
+    env["pnpm_config_package_import_method"] = "clone-or-copy"
     if offline:
         from pm.offline import offline_environment
         env = offline_environment(env)
@@ -123,9 +130,20 @@ def _install_args(explicit: bool) -> tuple[str, ...]:
 
 def prepare_source_dependencies(project_root: Path, workspaces: tuple[str, ...], *, env: dict,
                                 explicit: bool = False, offline: bool = False) -> None:
+    """Prepare the checkout's locked Node dependencies with the native producer.
+
+    The supplied *env* is normalized again at this public producer boundary, so
+    a caller that composed or edited it after ``source_build_env`` still gets
+    independent-inode imports and, offline, the effective offline flags. An
+    offline preparation may install only when explicit; an automatic one stays
+    reuse-only.
+    """
+    env = _normalized_source_build_env(env, offline=offline)
+    install_args = () if offline and explicit else (
+        ("--no-install",) if offline else _install_args(explicit))
     run_source_script(
         project_root, "scripts/build/node-deps.mjs", "--source", str(project_root), "--reuse",
-        *(("--no-install",) if offline else _install_args(explicit)),
+        *install_args,
         *(arg for workspace in workspaces for arg in ("--workspace", workspace)), env=env,
         label="Preparing Node dependencies",
     )
@@ -217,14 +235,19 @@ def _require_prepared_webapp(source_root: Path, installed_root: Path) -> bool:
 
 
 def validate_offline_products(source_root: Path, installed_root: Path, *,
-                              env: dict[str, str] | None = None) -> dict:
-    """Read-only admission against the installed preparation, not the new checkout's outputs.
+                              prepared_node_root: Path, env: dict[str, str] | None = None) -> dict:
+    """Read-only admission: the target's Node inputs as prepared, the installed tree's roles.
 
-    The caller stages selected tools privately when needed. This function never
-    ensures tools or publishes a dependency/application selection.
+    *source_root* is the frozen target, *prepared_node_root* the tree whose locked
+    Node preparation (the node-deps receipt and pnpm's installed lock) admission
+    checks, and *installed_root* the live installation whose mutation roots and
+    enabled-Webapp outputs admission still names. The caller stages selected tools
+    privately when needed. This function never ensures tools, installs, or
+    publishes a dependency/application selection.
     """
 
     source_root, installed_root = Path(source_root).resolve(), Path(installed_root).resolve()
+    prepared_node_root = Path(prepared_node_root).resolve()
     frontends = source_frontends(source_root)
     workspaces = frontends
     if source_root == installed_root:
@@ -234,19 +257,25 @@ def validate_offline_products(source_root: Path, installed_root: Path, *,
         return {"source_root": str(source_root), "installed_root": str(installed_root),
                 "workspaces": (), "products": ("webapp",) if webapp else (),
                 "mutation_roots": [str(installed_root / "apps/desktop/dist-webapp")] if webapp else []}
+    from hermes_platform.resolver import LookupContext, locate_command
+
     if env is None:
         from pm import env_for, installed_package
+        from pm.packages import pnpm_env
         selected = installed_package("node")
-        npm_selected = installed_package("npm")
-        if selected is None or selected.binary is None or npm_selected is None or npm_selected.binary is None:
-            raise RuntimeError("Offline products require selected Node and npm or a privately staged tool environment")
-        env = env_for("npm", base_env=dict(os.environ))
+        pnpm_selected = installed_package("pnpm")
+        if (selected is None or selected.binary is None
+                or pnpm_selected is None or pnpm_selected.binary is None):
+            raise RuntimeError("Offline products require selected Node and pnpm or a privately staged tool environment")
+        env = pnpm_env(env_for("pnpm", base_env=dict(os.environ)))
         node = str(selected.binary)
     else:
-        node = shutil.which("node", path=env.get("PATH", env.get("Path", "")))
+        node_command = locate_command(
+            "node", LookupContext(path=env.get("PATH", env.get("Path", "")))).command
+        node = node_command[0] if node_command else None
     tool_path = env.get("PATH", env.get("Path", ""))
-    if not node or not shutil.which("npm", path=tool_path):
-        raise RuntimeError("Offline products require prepared Node and npm tools")
+    if not node or not locate_command("pnpm", LookupContext(path=tool_path)).command:
+        raise RuntimeError("Offline products require prepared Node and pnpm tools")
     child_env = _normalized_source_build_env(env, offline=True)
     result = {
         "source_root": str(source_root), "installed_root": str(installed_root),
@@ -260,7 +289,7 @@ def validate_offline_products(source_root: Path, installed_root: Path, *,
     if workspaces:
         prepared = subprocess.run(
             [node, str(source_root / "scripts/build/node-deps.mjs"),
-             "--source", str(source_root), "--prepared-source", str(installed_root),
+             "--source", str(source_root), "--prepared-source", str(prepared_node_root),
              "--check-prepared", *(arg for workspace in workspaces for arg in ("--workspace", workspace))],
             cwd=source_root, env=child_env, capture_output=True, text=True,
             encoding="utf-8", errors="replace", check=True,

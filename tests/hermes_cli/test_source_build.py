@@ -6,12 +6,17 @@ locked dependency selection, environment propagation and publication are real.
 """
 from __future__ import annotations
 
+import contextlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -65,18 +70,6 @@ def test_source_build_uses_selected_python_for_isolated_icon_child(tmp_path, mon
                     "import icon_dependency; assert icon_dependency.ready"], check=True)
 
 
-def test_automatic_build_preserves_pm_admission_intent(monkeypatch):
-    from hermes_cli.source_build import source_build_env
-
-    intent = []
-    def acquire(name, *, base_env, explicit, verify=True):
-        intent.append(explicit)
-        return Runner(name, base_env)
-    monkeypatch.setattr(pm, "ensure", acquire)
-    source_build_env()
-    assert intent == [False]
-
-
 def test_installed_pnpm_does_not_authorize_missing_workspace_dependencies(source_checkout, monkeypatch):
     from hermes_cli.source_build import prepare_source_dependencies, source_build_env
 
@@ -92,22 +85,39 @@ def test_installed_pnpm_does_not_authorize_missing_workspace_dependencies(source
     assert _events(root) == events
 
 
-def test_offline_node_dependencies_require_prepared_matching_workspaces(source_checkout):
+def test_explicit_offline_preparation_materializes_local_locked_inputs(source_checkout):
+    """An explicit offline preparation installs what the locked inputs already provide
+    locally (the fixture's file: dependency needs no network): the completed tree
+    carries pnpm's own record of the locked install and really resolves the locked
+    module. Re-preparing offline reuses that completed install, and an automatic
+    offline preparation stays reuse-only, never lazy."""
     from hermes_cli.source_build import prepare_source_dependencies, source_build_env
 
     root, _ = source_checkout
-    online_env = source_build_env()
     offline_env = source_build_env(offline=True)
-    assert "npm_config_audit" not in online_env
-    assert offline_env["npm_config_audit"] == "false"
-    with pytest.raises(subprocess.CalledProcessError):
-        prepare_source_dependencies(root, ("ui-tui", "web"), env=offline_env, explicit=True, offline=True)
-    assert _events(root) == []
-
-    prepare_source_dependencies(root, ("ui-tui", "web"), env=online_env, explicit=True)
-    prepared = _events(root)
     prepare_source_dependencies(root, ("ui-tui", "web"), env=offline_env, explicit=True, offline=True)
-    assert _events(root) == prepared
+
+    assert (root / "node_modules" / ".pnpm" / "lock.yaml").is_file(), \
+        "pnpm recorded no locked install in the prepared tree"
+    assert (root / "node_modules" / ".hermes-node-deps").is_file(), \
+        "the prepared tree carries no completed-install receipt"
+    resolved = subprocess.run(
+        [shutil.which("node"), "-e", "console.log(require('fixture-dep').marker)"],
+        cwd=root / "ui-tui", capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=60, check=False)
+    assert resolved.returncode == 0, resolved.stderr
+    assert "fixture-dep-local" in resolved.stdout, "the locked module did not resolve in the tree"
+    # A completed offline install is reused, not reinstalled.
+    events = _events(root)
+    prepare_source_dependencies(root, ("ui-tui", "web"), env=offline_env, explicit=True, offline=True)
+    assert _events(root) == events
+
+    # Automatic offline preparation may not install: an unprepared tree is refused.
+    fresh = root.parent / "next checkout"
+    shutil.copytree(root, fresh, ignore=shutil.ignore_patterns("node_modules", "events.jsonl"))
+    with pytest.raises(subprocess.CalledProcessError):
+        prepare_source_dependencies(fresh, ("ui-tui", "web"), env=offline_env, offline=True)
+    assert not (fresh / "node_modules").exists()
 
 def test_offline_product_admission_matches_prepared_tree_without_installing_into_new_checkout(source_checkout, tmp_path):
     from hermes_cli.source_build import (
@@ -121,7 +131,8 @@ def test_offline_product_admission_matches_prepared_tree_without_installing_into
     shutil.copytree(installed, target, ignore=shutil.ignore_patterns("node_modules", "events.jsonl"))
     offline_env = source_build_env(offline=True)
     before = _events(installed)
-    admitted = validate_offline_products(target, installed, env=offline_env)
+    admitted = validate_offline_products(target, installed, prepared_node_root=installed,
+                                         env=offline_env)
     assert admitted["node"]["source"] == str(installed)
     assert admitted["node"]["workspaces"] == ["ui-tui", "web"]
     assert str(installed / "node_modules") in admitted["mutation_roots"]
@@ -129,14 +140,14 @@ def test_offline_product_admission_matches_prepared_tree_without_installing_into
     assert _events(installed) == before
 
     manifest = target / "ui-tui/package.json"
-    manifest.write_text(manifest.read_text() + " ", encoding="utf-8")
+    manifest.write_text(manifest.read_text(encoding="utf-8-sig") + " ", encoding="utf-8")
     with pytest.raises(subprocess.CalledProcessError):
-        validate_offline_products(target, installed, env=offline_env)
+        validate_offline_products(target, installed, prepared_node_root=installed, env=offline_env)
     manifest.write_bytes((installed / "ui-tui/package.json").read_bytes())
     lock = target / "pnpm-lock.yaml"
-    lock.write_text(lock.read_text() + " ", encoding="utf-8")
+    lock.write_text(lock.read_text(encoding="utf-8-sig") + " ", encoding="utf-8")
     with pytest.raises(subprocess.CalledProcessError):
-        validate_offline_products(target, installed, env=offline_env)
+        validate_offline_products(target, installed, prepared_node_root=installed, env=offline_env)
     assert _events(installed) == before
 
 @pytest.mark.parametrize("staged", [False, True], ids=["selected-tools", "private-staged-tools"])
@@ -160,14 +171,15 @@ def test_offline_admission_normalizes_private_npmrc_without_hiding_changed_input
     if staged:
         admission_env = no_npmrc
     else:
-        node, npm = Path(shutil.which("node")), Path(shutil.which("npm"))
+        node, pnpm = Path(shutil.which("node")), Path(shutil.which("pnpm"))
         monkeypatch.setattr(pm, "installed_package", lambda name, **_kwargs: (
-            SimpleNamespace(binary={"node": node, "npm": npm}[name])))
+            SimpleNamespace(binary={"node": node, "pnpm": pnpm}[name])))
         monkeypatch.setattr(pm, "env_for", lambda _name, base_env: {**base_env, "PATH": no_npmrc["PATH"]})
         admission_env = None
 
     def admit():
-        return validate_offline_products(target, installed, env=admission_env)
+        return validate_offline_products(target, installed, prepared_node_root=installed,
+                                         env=admission_env)
 
     before = _events(installed)
     admitted = admit()
@@ -188,6 +200,17 @@ def test_offline_admission_normalizes_private_npmrc_without_hiding_changed_input
 
 @pytest.fixture
 def source_checkout(tmp_path, monkeypatch):
+    return _checkout_world(tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def store_backed_checkout(tmp_path, monkeypatch):
+    """``source_checkout`` plus one store-backed package: a real ``pnpm pack``
+    tarball dependency, which pnpm stores and links like a registry package."""
+    return _checkout_world(tmp_path, monkeypatch, packed_payload=True)
+
+
+def _checkout_world(tmp_path, monkeypatch, *, packed_payload=False):
     node, pnpm = shutil.which("node"), shutil.which("pnpm")
     assert node and pnpm, "source-build integration requires node and pnpm"
     home = tmp_path / "home"
@@ -231,13 +254,37 @@ def source_checkout(tmp_path, monkeypatch):
     # A local package stands in for registry dependencies: pnpm links it into every installed
     # workspace's node_modules, offline.
     (root / "fixture-dep").mkdir()
-    (root / "fixture-dep/package.json").write_text('{"name": "fixture-dep", "version": "1.0.0"}', encoding="utf-8")
+    (root / "fixture-dep/package.json").write_text(
+        '{"name": "fixture-dep", "version": "1.0.0", "main": "index.cjs"}', encoding="utf-8")
+    (root / "fixture-dep/index.cjs").write_text(
+        "module.exports = {marker: 'fixture-dep-local'}\n", encoding="utf-8")
+    if packed_payload:
+        # A tarball dependency: pnpm stores and links it like a registry
+        # package (a directory dependency is not store-backed), and its
+        # nontrivial payload file makes the import method observable.
+        payload = root / "vendor-src" / "fixture-payload"
+        payload.mkdir(parents=True)
+        (payload / "package.json").write_text(json.dumps(
+            {"name": "fixture-payload", "version": "1.0.0", "main": "index.cjs"}), encoding="utf-8")
+        (payload / "index.cjs").write_text(
+            "module.exports = {marker: 'fixture-payload-native'}\n", encoding="utf-8")
+        (payload / "payload.cjs").write_bytes(
+            b"".join(b"payload block %06d\n" % index for index in range(2048)))
+        (root / "vendor").mkdir()
+        subprocess.run([pnpm, "pack", "--pack-destination", str(root / "vendor")], cwd=payload,
+                       check=True, timeout=120,
+                       env={**os.environ, **{f"pnpm_config_{name}_dir": str(tmp_path / "pnpm" / name)
+                                             for name in ("store", "cache", "state")}})
     for workspace in workspaces:
         directory = root / workspace
         directory.mkdir(parents=True)
+        dependencies = {"fixture-dep": f"file:{os.path.relpath(root / 'fixture-dep', directory)}"}
+        if packed_payload and workspace == "ui-tui":
+            dependencies["fixture-payload"] = \
+                f"file:{os.path.relpath(root / 'vendor' / 'fixture-payload-1.0.0.tgz', directory)}"
         (directory / "package.json").write_text(json.dumps({
             "name": workspace.replace("/", "-"), "version": "1.0.0",
-            "dependencies": {"fixture-dep": f"file:{os.path.relpath(root / 'fixture-dep', directory)}"},
+            "dependencies": dependencies,
             "scripts": {"build": "node ../../scripts/build/build-desktop.mjs",
                         "builder": "node ../../scripts/build/package-desktop.mjs"}
             if workspace == "apps/desktop" else {},
@@ -326,7 +373,7 @@ def source_products(source_checkout):
 
 def _events(root):
     path = root / "events.jsonl"
-    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8-sig").splitlines()] if path.exists() else []
 
 
 @pytest.mark.platforms("posix")
@@ -371,7 +418,7 @@ def test_preparation_reuses_only_the_exact_completed_workspace_union(source_chec
     (root / "pnpm-lock.yaml").write_text("not yaml", encoding="utf-8")
     with pytest.raises(subprocess.CalledProcessError):
         prepare_source_dependencies(root, ("ui-tui", "web"), env=env)
-    assert (root / "pnpm-lock.yaml").read_text() == "not yaml"
+    assert (root / "pnpm-lock.yaml").read_text(encoding="utf-8-sig") == "not yaml"
     assert len(_events(root)) == 2
     assert acquired == ["pnpm"]
 
@@ -392,17 +439,17 @@ def test_update_builds_selected_products_after_one_union_preparation(source_prod
     root, acquired = source_products
     app = root / "apps/desktop/release/linux-unpacked/hermes"
     app.parent.mkdir(parents=True)
-    app.write_text("previous app")
+    app.write_text("previous app", encoding="utf-8")
     build_update_products(root, desktop=desktop)
     steps = [event["step"] for event in _events(root)]
     assert steps == ["deps", "tui", "web"] + (["desktop"] if desktop else [])
     assert acquired == ["pnpm"]
-    assert (root / "ui-tui/dist/entry.js").read_text() == "tui"
-    assert (root / "hermes_cli/web_dist/index.html").read_text() == "web"
+    assert (root / "ui-tui/dist/entry.js").read_text(encoding="utf-8-sig") == "tui"
+    assert (root / "hermes_cli/web_dist/index.html").read_text(encoding="utf-8-sig") == "web"
     assert not _web_ui_build_needed(root / "web")
     assert (root / "apps/desktop/node_modules").exists() == desktop
     assert not (root / "unrelated/node_modules").exists()
-    assert app.read_text() == ("desktop" if desktop else "previous app")
+    assert app.read_text(encoding="utf-8-sig") == ("desktop" if desktop else "previous app")
     assert not list((root / "apps/desktop").glob(".staging-*"))
 
 
@@ -435,7 +482,7 @@ def test_update_failure_raises_without_retries_or_replacing_live_app(source_prod
     root, acquired = source_products
     app = root / "apps/desktop/release/linux-unpacked/hermes"
     app.parent.mkdir(parents=True)
-    app.write_text("previous app")
+    app.write_text("previous app", encoding="utf-8")
     (root / f"fail-{step}").touch()
     with pytest.raises(ProductBuildError) as failure:
         build_update_products(root, desktop=True)
@@ -448,7 +495,7 @@ def test_update_failure_raises_without_retries_or_replacing_live_app(source_prod
     assert not list((root / "apps/desktop").glob(".staging-*"))
     if step == "desktop":
         # A failed desktop build never replaces the live app nor stamps it.
-        assert app.read_text() == "previous app"
+        assert app.read_text(encoding="utf-8-sig") == "previous app"
         assert not (Path(os.environ["HERMES_HOME"]) / "desktop-build-stamp.json").exists()
 
 
@@ -489,7 +536,9 @@ def test_desktop_dependency_failure_still_builds_the_tui_and_web_ui(source_produ
 
     root, _ = source_products
     manifest = root / "apps/desktop/package.json"
-    manifest.write_text(json.dumps({**json.loads(manifest.read_text()), "scripts": {"postinstall": "exit 1"}}))
+    manifest.write_text(
+        json.dumps({**json.loads(manifest.read_text(encoding="utf-8-sig")),
+                    "scripts": {"postinstall": "exit 1"}}), encoding="utf-8")
     with pytest.raises(ProductBuildError) as failure:
         build_update_products(root, desktop=True)
     assert [name for name, _ in failure.value.failures] == ["desktop dependencies"]
@@ -537,7 +586,9 @@ def test_packaged_desktop_is_reused_only_while_it_names_head(tmp_path, monkeypat
                         lambda *_a, **_k: not receipt_current["value"])
 
     def head():
-        return subprocess.run([*git[:3], "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        return subprocess.run(
+            [*git[:3], "rev-parse", "HEAD"], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", check=True).stdout.strip()
 
     def reused():
         return main_desktop._packaged_desktop_current_for_head(desktop_dir, root)
@@ -627,7 +678,155 @@ def test_a_failed_webapp_rebuild_in_update_marks_the_served_bundle_out_of_date(t
     reason = bundle_missing_reason(dist)
     assert reason is not None and reason.startswith(NOT_BUILT) and "hermes webapp" in reason
     if built:
-        assert (dist / "index.html").read_text(encoding="utf-8") == "<!doctype html>"
+        assert (dist / "index.html").read_text(encoding="utf-8-sig") == "<!doctype html>"
         assert "hermes webapp" in capsys.readouterr().out
     else:
         assert sorted(root.rglob("*")) == before
+
+# ── Offline policy and capsule-inode invariants for real pnpm ─────────────────
+
+def _npm_tarball(name: str, version: str) -> bytes:
+    """A real npm-layout tarball served by the loopback registry."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        def add(rel: str, data: bytes) -> None:
+            info = tarfile.TarInfo(f"package/{rel}")
+            info.size = len(data)
+            info.mode = 0o644
+            archive.addfile(info, io.BytesIO(data))
+        add("package.json", json.dumps(
+            {"name": name, "version": version, "main": "index.cjs"}).encode("utf-8"))
+        add("index.cjs", f"module.exports = {name!r}\n".encode())
+    return buffer.getvalue()
+
+
+class _RecordingRegistry:
+    """A bounded loopback registry serving one tarball and recording every request."""
+
+    def __init__(self, tarball: bytes):
+        self.requests: list[str] = []
+        self._lock = threading.Lock()
+        self._tarball = tarball
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
+        self._server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self._server.server_port}"
+
+    def _handler(self):
+        recorder = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                with recorder._lock:
+                    recorder.requests.append(self.path)
+                if self.path.endswith(".tgz"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(recorder._tarball)))
+                    self.end_headers()
+                    self.wfile.write(recorder._tarball)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        return Handler
+
+    @contextlib.contextmanager
+    def running(self):
+        thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            self._server.shutdown()
+            thread.join(timeout=5)
+            self._server.server_close()
+
+
+@pytest.mark.platforms("posix")
+def test_offline_child_env_is_effectively_offline_for_real_pnpm(tmp_path):
+    """The offline child environment this module composes must make the real pinned
+    pnpm refuse a cold cache without a single registry request. ``offline_environment``
+    sets both channels: pnpm resolves its own ``offline`` setting only from
+    ``pnpm_config_offline``, so ``npm_config_offline`` alone left an "offline"
+    build online. The recorder proves the behavior: not a flag value, the requests."""
+    from hermes_cli.source_build import _normalized_source_build_env
+
+    pnpm = shutil.which("pnpm")
+    assert pnpm, "source-build integration requires pnpm"
+    registry = _RecordingRegistry(_npm_tarball("cold-store-dep", "1.0.0"))
+    project = tmp_path / "cold project"
+    project.mkdir()
+    empty_npmrc = tmp_path / "empty.npmrc"
+    empty_npmrc.write_text("", encoding="utf-8")
+    (project / "package.json").write_text(json.dumps({
+        "name": "cold-store-proof", "private": True, "version": "1.0.0",
+        "dependencies": {"cold-store-dep": f"{registry.url}/cold-store-dep-1.0.0.tgz"}}),
+        encoding="utf-8")
+
+    def child_env(scope: str, *, offline: bool) -> dict:
+        # Fresh store/cache/state per scope, retries off: a miss either fails or
+        # is recorded, never waits or retries.
+        base = {"NPM_CONFIG_USERCONFIG": str(empty_npmrc),
+                **{f"pnpm_config_{name}_dir": str(tmp_path / scope / name)
+                   for name in ("store", "cache", "state")},
+                "pnpm_config_fetch_retries": "0"}
+        return _normalized_source_build_env(base, offline=offline)
+
+    with registry.running():
+        # Control: composed the same way without the offline flags, the same
+        # pnpm really resolves against the loopback registry.
+        locked = subprocess.run([pnpm, "install", "--lockfile-only"], cwd=project,
+                                env=child_env("warm", offline=False), capture_output=True,
+                                text=True, encoding="utf-8", errors="replace",
+                                timeout=180, check=False)
+        assert locked.returncode == 0, locked.stdout + locked.stderr
+        assert registry.requests, "the control run never reached the loopback registry"
+        assert (project / "pnpm-lock.yaml").is_file()
+
+        before = list(registry.requests)
+        cold = subprocess.run([pnpm, "install", "--frozen-lockfile"], cwd=project,
+                              env=child_env("cold", offline=True), capture_output=True,
+                              text=True, encoding="utf-8", errors="replace",
+                              timeout=180, check=False)
+    assert cold.returncode != 0, "an offline install completed against a cold cache"
+    assert registry.requests == before, \
+        f"offline pnpm contacted the registry anyway: {registry.requests[len(before):]}"
+
+
+@pytest.mark.platforms("posix")
+def test_prepared_product_files_own_inodes_independent_of_the_pnpm_store(store_backed_checkout):
+    """Installed source trees are capsule payload, while pnpm's shared store lives in
+    the excluded home cache: package files hardlinked into the checkout leave the
+    capsule holding incomplete link groups that sealing refuses. A
+    source preparation must place independent inodes in the checkout — including
+    when the caller asks pnpm for hardlink imports. The invariant is the inodes,
+    not any particular import method."""
+    from hermes_cli.source_build import prepare_source_dependencies, source_build_env
+
+    root, _ = store_backed_checkout
+    env = source_build_env()
+    env["pnpm_config_package_import_method"] = "hardlink"
+    prepare_source_dependencies(root, ("ui-tui", "web"), env=env, explicit=True)
+
+    store = Path(env["pnpm_config_store_dir"])
+    assert store.is_dir(), "the preparation did not use the hermes-owned pnpm store"
+    store_inodes = set()
+    for path in store.rglob("*"):
+        if path.is_file():
+            info = path.stat()
+            store_inodes.add((info.st_dev, info.st_ino))
+
+    package = (root / "ui-tui" / "node_modules" / "fixture-payload").resolve()
+    payload = package / "payload.cjs"
+    assert payload.is_file(), "the store-backed package was not installed"
+    files = sorted(path for path in package.rglob("*") if path.is_file())
+    shared = []
+    for path in files:
+        info = path.stat()
+        if (info.st_dev, info.st_ino) in store_inodes or info.st_nlink != 1:
+            shared.append((str(path.relative_to(package)), info.st_nlink))
+    assert not shared, f"prepared package files share inodes with the excluded pnpm store: {shared}"

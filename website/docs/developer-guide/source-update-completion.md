@@ -39,8 +39,14 @@ fleet restart, Windows resume, dashboard deduplication and verification.
 Local-source completion carries `offline: true` in the correlated request through
 both interpreters. PM installs required pinned tools from verified archive cache
 entries only; missing entries refuse before a mirror request. Python resolution
-uses uv's offline mode. Node workspaces must match a prepared dependency receipt;
-the update never installs workspace dependencies (pnpm) offline. Configured extras
+uses uv's offline mode. Before changing the installed checkout, preflight uses
+target-pinned tools to prepare frontend workspaces in the retained frozen target.
+Explicit offline preparation may install locked dependencies from local inputs
+or a warmed pnpm store; a missing input refuses before application. Automatic
+offline preparation remains receipt-reuse-only. Read-only admission validates
+that prepared target, while the installed tree still defines mutation roots and
+enabled-Webapp compatibility checks. Completion performs explicit cache-only
+preparation in the updated checkout. Configured extras
 and local memory providers are required. Config migration and cron/model recovery
 checks must complete across all profile homes, or offline completion refuses.
 The offline tail records release-history fetch and optional new default-tool
@@ -51,6 +57,11 @@ Completion publishes the verified private tool closure into the writable store.
 It reuses entries that already match the target pin and digest without replacing
 their bytes, timestamps or other metadata. Those resources remain part of the
 rollback preimage. Build and preflight staging still produce independent copies.
+
+Source builds request pnpm's `clone-or-copy` import method to keep mutable
+dependency products independent from the excluded pnpm cache's file inodes.
+Capsule capture and sealing still refuse incomplete hardlink groups; source
+products receive no exception to that rule.
 
 The existing per-kind restart and abort-recovery algorithms remain; transient
 supervisor/process failures are real even without mixed-generation imports. Only

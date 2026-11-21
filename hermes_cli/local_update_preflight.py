@@ -48,13 +48,15 @@ def admitted_extras(source_root: Path, installed_root: Path,
 def stage_local_inputs(source_root: Path, installed_root: Path, staging: Path,
                        required_extras: list[str]) -> list[str]:
     """Prove the target graph with real offline builders before changing installed HEAD."""
-    from hermes_cli.source_build import validate_offline_products
+    from hermes_cli.source_build import (prepare_source_dependencies, source_frontends,
+                                          validate_offline_products)
     from hermes_cli.left_core_migration import validate_offline_home
     from hermes_cli.memory_provider_migration import _pending_provider
     from pm.plugin_declarations import manifest_version_error, read_python_declaration
     from pm.install import _install
     from pm.lock import Facts, Lockfile
     from pm.offline import offline_environment
+    from pm.packages import pnpm_env
     from pm.paths import writable_store_root, store_root
     from pm.registry import get_package, tool_roots
     from pm.store import Store, current_target
@@ -141,5 +143,15 @@ def stage_local_inputs(source_root: Path, installed_root: Path, staging: Path,
             out=candidate, workspace=workspace, source=source_root, python=python,
             env=environment, members=members, extras=extras,
             seed_lock=Path(seed) if seed else None)
-        validate_offline_products(source_root, installed_root, env=environment)
+        # The retained target proves its own locked Node inputs offline, explicitly,
+        # from local/cached artifacts: the staged Python workspace omits every Node
+        # input, and the installed tree is not this staging's to rewrite. Only then
+        # does the read-only admission run, naming the prepared target.
+        frontends = source_frontends(source_root)
+        node_env = pnpm_env(environment)
+        if frontends:
+            prepare_source_dependencies(source_root, frontends, env=node_env,
+                                        explicit=True, offline=True)
+        validate_offline_products(source_root, installed_root,
+                                  prepared_node_root=source_root, env=node_env)
     return extras
