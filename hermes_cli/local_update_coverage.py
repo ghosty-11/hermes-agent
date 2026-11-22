@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from hermes_cli.backup import _KEPT_CACHE_SUBDIRS
+from pm.testenv import NAME as _TESTENV_NAME
 
 
 _SQLITE_SUFFIXES = frozenset({".db", ".sqlite", ".sqlite3"})
@@ -73,6 +74,7 @@ class CoverageOwner:
     include: tuple[Path, ...] | None
     excluded: tuple[Path, ...]
     homes: tuple[Path, ...] = ()
+    testenv_namespaces: tuple[Path, ...] = ()
 
     def covers(self, path: Path, effect: str) -> bool:
         if self.kind == "metadata":
@@ -82,7 +84,7 @@ class CoverageOwner:
         if not path.is_relative_to(self.root):
             return False
         if excluded_member(path, kind=self.kind, root=self.root, homes=self.homes,
-                           excluded=self.excluded):
+                           excluded=self.excluded, testenv_namespaces=self.testenv_namespaces):
             return effect == "metadata" and self.kind == "home" and any(
                 path == home / "logs" / "update_receipts" for home in self.homes)
         if self.include is not None and not any(
@@ -93,9 +95,10 @@ class CoverageOwner:
 
 
 def excluded_member(path: Path, *, kind: str, root: Path, homes: tuple[Path, ...] | set[Path],
-                    excluded: tuple[Path, ...]) -> bool:
+                    excluded: tuple[Path, ...], testenv_namespaces: tuple[Path, ...] = ()) -> bool:
     """Apply the same byte exclusions to traversal and dependency ownership."""
     if (any(path == block or path.is_relative_to(block) for block in excluded)
+            or testenv_member(path, kind=kind, namespaces=testenv_namespaces)
             or retained_bookkeeping(path, resource_root=root if kind == "resource" else None)
             or _sqlite_sidecar(path)):
         return True
@@ -134,6 +137,65 @@ def _generation(name: str) -> bool:
     )
 
 
+def _install_key(name: str) -> bool:
+    return len(name) == 16 and all(digit in "0123456789abcdef" for digit in name)
+
+
+def testenv_namespace(path: Path, state: Path, homes: tuple[Path, ...] | list[Path]) -> bool:
+    """Recognize only native per-install test-environment namespaces."""
+    return path == state / _TESTENV_NAME or (
+        path.name == _TESTENV_NAME and _install_key(path.parent.name)
+        and any(path.parent.parent == home / "installs" for home in homes))
+
+
+def testenv_roots(state: Path, homes: list[Path]) -> tuple[Path, ...]:
+    """Enumerate real namespaces without selecting, building or retiring generations."""
+    candidates = {state / _TESTENV_NAME}
+    for home in homes:
+        installs = home / "installs"
+        if not installs.exists() and not installs.is_symlink():
+            continue
+        if installs.is_symlink() or not installs.is_dir() or installs.resolve() != installs:
+            raise ValueError(f"invalid install-state namespace: {installs}")
+        for entry in installs.iterdir():
+            if not _install_key(entry.name):
+                continue
+            if entry.is_symlink() or not entry.is_dir():
+                raise ValueError(f"invalid install-state key: {entry}")
+            candidates.add(entry / _TESTENV_NAME)
+    roots = []
+    for path in sorted(candidates):
+        if not path.exists() and not path.is_symlink():
+            continue
+        if path.is_symlink() or not path.is_dir() or path.resolve() != path:
+            raise ValueError(f"invalid test-environment namespace: {path}")
+        roots.append(path)
+    return tuple(roots)
+
+
+def testenv_member(path: Path, *, kind: str, namespaces: tuple[Path, ...],
+                   selection_only: bool = False) -> bool:
+    """Version 6 partitions only generated children and their selection pointer."""
+    for namespace in namespaces:
+        if not path.is_relative_to(namespace):
+            continue
+        parts = path.relative_to(namespace).parts
+        if kind == "home":
+            if len(parts) < 3 or not _install_key(parts[0]) or parts[1] != _TESTENV_NAME:
+                continue
+            name = parts[2]
+        elif kind == "state" and parts:
+            name = parts[0]
+        else:
+            continue
+        if selection_only:
+            if name == "active.json" and len(parts) == (3 if kind == "home" else 1):
+                return True
+        elif name == "active.json" or _generation(name):
+            return True
+    return False
+
+
 def retained_path(path: Path, homes: tuple[Path, ...] | set[Path]) -> bool:
     """Keep only the defined audit and generation bookkeeping outside home images."""
     for home in homes:
@@ -150,15 +212,37 @@ def retained_path(path: Path, homes: tuple[Path, ...] | set[Path]) -> bool:
     return False
 
 
-def retained_parent(path: Path, homes: tuple[Path, ...] | set[Path]) -> bool:
+def retained_parent(path: Path, homes: tuple[Path, ...] | set[Path], *,
+                    kind: str = "home", testenv_namespaces: tuple[Path, ...] = ()) -> bool:
     """A parent with excluded bookkeeping survives even with an empty image."""
     for home in homes:
         if path == home / "environments":
             return any(child.is_dir() and not child.is_symlink()
-                       and retained_parent(child, homes) for child in path.iterdir())
+                       and retained_parent(child, homes, kind=kind,
+                                           testenv_namespaces=testenv_namespaces)
+                       for child in path.iterdir())
         if path.parent == home / "environments" and path.is_dir() and not path.is_symlink():
             return any(child.name in {"active.json", ".install.lock"} or _generation(child.name)
                        for child in path.iterdir())
+    if not testenv_namespaces or not path.is_dir() or path.is_symlink():
+        return False
+    for namespace in testenv_namespaces:
+        if kind == "home":
+            if path == namespace:
+                return any(_install_key(child.name) and child.is_dir() and not child.is_symlink()
+                           and retained_parent(child, homes, kind=kind,
+                                               testenv_namespaces=testenv_namespaces)
+                           for child in path.iterdir())
+            if path.parent == namespace and _install_key(path.name):
+                return retained_parent(path / _TESTENV_NAME, homes, kind=kind,
+                                       testenv_namespaces=testenv_namespaces)
+            if (path.name != _TESTENV_NAME or not _install_key(path.parent.name)
+                    or path.parent.parent != namespace):
+                continue
+        elif kind != "state" or path != namespace:
+            continue
+        if any(child.name == "active.json" or _generation(child.name) for child in path.iterdir()):
+            return True
     return False
 
 
@@ -190,10 +274,12 @@ def dependency_coverage(homes: list[Path], install: Path, products: tuple[Path, 
     """Use the same image filters as capture, including transitive exclusions."""
     roots = [home for home in homes if not any(
         home != other and home.is_relative_to(other) for other in homes)]
+    namespaces = tuple(home / "installs" for home in homes)
     owners = [CoverageOwner("home", home, None, selection_exclusions(runtime, install, homes),
-                            tuple(homes)) for home in roots]
+                            tuple(homes), namespaces) for home in roots]
     owners.append(CoverageOwner("state", runtime["state"], (runtime["state"],),
-                                state_exclusions(runtime, install), tuple(homes)))
+                                state_exclusions(runtime, install), tuple(homes),
+                                (runtime["state"] / _TESTENV_NAME,)))
     owners.append(CoverageOwner("product", install, products, (), tuple(homes)))
     owners.extend(CoverageOwner("resource", resource, (resource,), (), tuple(homes))
                   for resource in resources)

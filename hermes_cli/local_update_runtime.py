@@ -8,7 +8,9 @@ import shlex
 from pathlib import Path
 
 from pm.environments import base_venv, install_state_dir, runtime_facts_path, store_root
-from hermes_cli.local_update_coverage import dependency_coverage, retained_bookkeeping
+from hermes_cli.local_update_coverage import (
+    _generation, dependency_coverage, retained_bookkeeping, testenv_roots,
+)
 
 
 PRODUCTS = (
@@ -40,7 +42,54 @@ def _owned(path: Path, base: Path) -> Path:
     return path
 
 
-def inventory(install: Path, homes: list[Path]) -> dict:
+def _collect_home_environments(homes: list[Path], selections: list[Path],
+                               resources: list[Path]) -> None:
+    for home in homes:
+        envs = home / "environments"
+        if not envs.is_dir():
+            continue
+        if envs.is_symlink():
+            raise ValueError(f"external environment mutation root: {envs}")
+        for entry in envs.iterdir():
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            selected = entry / "active.json"
+            selections.append(selected)
+            active = _record(selected)
+            if active:
+                name = active["generation"]
+                if not isinstance(name, str) or not _generation(name):
+                    raise ValueError(f"invalid selected side environment: {selected}")
+                side = _owned(entry / name, entry)
+                if not (side / "venv" / "pyvenv.cfg").is_file():
+                    raise ValueError(f"selected side environment is incomplete: {side}")
+                resources.append(side)
+
+
+def _collect_testenv_generations(state: Path, homes: list[Path], selections: list[Path],
+                                 resources: list[Path]) -> None:
+    for namespace in testenv_roots(state, homes):
+        selected = namespace / "active.json"
+        selections.append(selected)
+        active = _record(selected)
+        generations = []
+        for entry in sorted(namespace.iterdir()):
+            if not _generation(entry.name):
+                continue
+            if entry.is_symlink() or not entry.is_dir() or entry.resolve() != entry:
+                raise ValueError(f"invalid test-environment generation: {entry}")
+            generations.append(entry)
+        if active:
+            name = active.get("generation")
+            if not isinstance(name, str) or not _generation(name):
+                raise ValueError(f"invalid selected test environment: {selected}")
+            generation = namespace / name
+            if generation not in generations or not (generation / "venv" / "pyvenv.cfg").is_file():
+                raise ValueError(f"selected test environment is incomplete: {generation}")
+        resources.extend(generations)
+
+
+def inventory(install: Path, homes: list[Path], *, include_testenv: bool = True) -> dict:
     """Resolve the committed closure, including externally located state and stores."""
     state = install_state_dir(install)
     store = store_root(install)
@@ -92,26 +141,9 @@ def inventory(install: Path, homes: list[Path]) -> dict:
             if not isinstance(entry, str) or not entry or Path(entry).name != entry or entry in {".", ".."}:
                 raise ValueError("invalid tool entry")
             resources.append(_owned(location / entry, location))
-    for home in homes:
-        envs = home / "environments"
-        if not envs.is_dir():
-            continue
-        if envs.is_symlink():
-            raise ValueError(f"external environment mutation root: {envs}")
-        for entry in envs.iterdir():
-            if not entry.is_dir() or entry.is_symlink():
-                continue
-            selected = entry / "active.json"
-            selections.append(selected)
-            active = _record(selected)
-            if active:
-                name = active["generation"]
-                if not isinstance(name, str) or not name.startswith("gen-") or len(name) != 36 or any(c not in "0123456789abcdef" for c in name[4:]):
-                    raise ValueError(f"invalid selected side environment: {selected}")
-                side = _owned(entry / name, entry)
-                if not (side / "venv" / "pyvenv.cfg").is_file():
-                    raise ValueError(f"selected side environment is incomplete: {side}")
-                resources.append(side)
+    _collect_home_environments(homes, selections, resources)
+    if include_testenv:
+        _collect_testenv_generations(state, homes, selections, resources)
     # Never snapshot a source inode through a hardlink; the capsule copy is independent.
     return {"selections": sorted(set(selections)), "resources": sorted(set(resources)),
             "state": state, "store": store, "writable": writable}

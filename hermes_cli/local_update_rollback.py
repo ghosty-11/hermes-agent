@@ -23,15 +23,16 @@ from hermes_cli.local_update_attestation import (
     verify as verify_attestation,
 )
 from hermes_cli.local_update_coverage import (
-    CoverageInventory, CoverageOwner, excluded_member, regenerated_member, retained_parent,
+    CoverageInventory, CoverageOwner, _generation, excluded_member, regenerated_member, retained_parent,
     sqlite_file, selection_exclusions as _selection_exclusions,
-    state_exclusions as _state_exclusions,
+    state_exclusions as _state_exclusions, testenv_member, testenv_namespace,
 )
 from hermes_cli.update_host_obligation import host_obligation_path
 from hermes_cli.local_update_runtime import (
     PRODUCTS, dependency_closure, inventory, mutation_roots, owned_conveniences,
 )
 from hermes_cli.update_local import local_git
+from pm.testenv import NAME as _TESTENV_NAME
 
 _CAPSULE_DIR = "local-update-capsules"
 
@@ -186,13 +187,15 @@ def _quiescent(homes: list[Path]) -> None:
 
 def _walk(root: Path, homes: set[Path], install: Path, *, include: tuple[Path, ...] | None = None,
           excluded: tuple[Path, ...] = (), retained_dirs: frozenset[Path] | None = None,
-          resource: bool = False):
+          resource: bool = False, owner_kind: str = "other",
+          testenv_namespaces: tuple[Path, ...] = ()):
     """Yield non-following entries inside explicitly owned mutable paths."""
     obligation = host_obligation_path() if include is None and excluded else None
+    kind = "resource" if resource else "home" if include is None else owner_kind
     def visit(directory: Path):
         for child in sorted(directory.iterdir()):
-            if excluded_member(child, kind="resource" if resource else "home" if include is None else "other",
-                               root=root, homes=homes, excluded=excluded):
+            if excluded_member(child, kind=kind, root=root, homes=homes, excluded=excluded,
+                               testenv_namespaces=testenv_namespaces):
                 if include is None:
                     for home in homes:
                         if child == home / "logs":
@@ -214,10 +217,15 @@ def _walk(root: Path, homes: set[Path], install: Path, *, include: tuple[Path, .
                 continue
             rel = child.relative_to(root)
             mode = child.lstat().st_mode
-            if include is None and stat.S_ISDIR(mode) and retained_parent(child, homes):
+            if stat.S_ISDIR(mode) and retained_parent(
+                    child, homes, kind=kind, testenv_namespaces=testenv_namespaces):
                 # Bookkeeping parents survive even if their image is otherwise empty.
                 # Newly created parents remain live without becoming deletion candidates.
-                if retained_dirs is None or child in retained_dirs:
+                # Whole-subtree creation anchors own their directory metadata.
+                visible = (not testenv_namespaces or retained_parent(child, homes)
+                           or not any(blocked.is_relative_to(child) and blocked != obligation
+                                      for blocked in excluded))
+                if visible and (retained_dirs is None or child in retained_dirs):
                     yield rel, child, mode
                 yield from visit(child)
                 continue
@@ -265,14 +273,16 @@ def _admit_hardlink_groups(linked: dict[tuple[int, int], list[tuple[Path, Path, 
 def _image(root: Path, homes: set[Path], install: Path, objects: Path | None = None,
            *, include: tuple[Path, ...] | None = None, excluded: tuple[Path, ...] = (),
            retained_dirs: frozenset[Path] | None = None,
-           immutable: bool = False, owner_kind: str = "other") -> list[dict]:
+           immutable: bool = False, owner_kind: str = "other",
+           testenv_namespaces: tuple[Path, ...] = ()) -> list[dict]:
     entries = []
     linked: dict[tuple[int, int], list[tuple[Path, Path, dict, os.stat_result]]] = {}
     regeneration_root = include[0] if owner_kind == "state" else root
     if objects is not None:
         objects.mkdir(mode=0o700)
     for rel, path, mode in _walk(root, homes, install, include=include, excluded=excluded,
-                                 retained_dirs=retained_dirs, resource=immutable):
+                                 retained_dirs=retained_dirs, resource=immutable,
+                                 owner_kind=owner_kind, testenv_namespaces=testenv_namespaces):
         record = {"path": rel.as_posix(), "mode": stat.S_IMODE(mode),
                   "mtime_ns": path.lstat().st_mtime_ns}
         if stat.S_ISDIR(mode):
@@ -501,7 +511,7 @@ def _read_manifest(authority: _CapsuleAuthority) -> dict:
             raise ValueError("invalid rollback manifest")
         with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as stream:
             data = json.load(stream)
-        if data["version"] not in (4, 5) or data["state"] not in {"captured", "sealed", "restored"}:
+        if data["version"] not in (4, 5, 6) or data["state"] not in {"captured", "sealed", "restored"}:
             raise ValueError("unknown rollback capsule format or state")
         if Path(data["capsule"]) != authority.path.parent:
             raise ValueError("rollback manifest path mismatch")
@@ -509,6 +519,21 @@ def _read_manifest(authority: _CapsuleAuthority) -> dict:
             raise ValueError("invalid rollback roots")
         if data["version"] == 4 and _has_group_markers(data):
             raise ValueError("hardlink groups require rollback capsule version 5")
+        for record in data["roots"]:
+            if not isinstance(record, dict):
+                raise ValueError("invalid rollback root record")
+            namespaces = record.get("testenv_namespaces")
+            required = data["version"] == 6 and record["kind"] in {"home", "state"}
+            if not required:
+                if "testenv_namespaces" in record:
+                    raise ValueError("test-environment scopes require a version 6 home or state image")
+                continue
+            if (not isinstance(namespaces, list) or not namespaces
+                    or any(not isinstance(value, str) or not Path(value).is_absolute()
+                           or str(Path(value)) != value or ".." in Path(value).parts
+                           for value in namespaces)
+                    or len(set(namespaces)) != len(namespaces)):
+                raise ValueError("invalid test-environment scopes")
         authority._check()
     except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
         raise ValueError("malformed rollback capsule") from exc
@@ -523,6 +548,8 @@ def _admitted_resource(path: Path, runtime: dict, homes: list[Path], install: Pa
     state = runtime["state"]
     if path.parent in {state / "environments", state / "pm-runtime" / "generations"}:
         return path.name not in {".", "..", "facts.json"}
+    if _generation(path.name) and testenv_namespace(path.parent, state, homes):
+        return True
     for store in (runtime["store"], runtime["writable"]):
         if path.parent == store and path.name not in {".", "..", "facts.json"}:
             return True
@@ -559,8 +586,7 @@ def _admitted_command_root(path: Path, root: Path) -> bool:
 def _coverage(data: dict) -> CoverageInventory:
     profile_homes = tuple(Path(path) for path in data["homes"])
     owners = [
-        CoverageOwner(record["kind"], Path(record["path"]),
-                      _filters(record)["include"], _filters(record)["excluded"], profile_homes)
+        CoverageOwner(record["kind"], Path(record["path"]), homes=profile_homes, **_filters(record))
         for record in data["roots"]
     ]
     owners.extend(CoverageOwner("new_selections", Path(item["path"]).parent,
@@ -593,13 +619,13 @@ def _check_members(data: dict) -> None:
 def _admit_records(data: dict, install: Path, invoking: Path, *,
                    expected_resources: set[Path]) -> list[Path]:
     """A capsule describes bytes, not authority over paths or inventory filters."""
-    from pm.environments import dependency_home_root, runtime_facts_path
+    from pm.environments import dependency_home_root
     from hermes_constants import get_default_hermes_root
 
     homes = _homes(invoking)
     if data["homes"] != [str(home) for home in homes]:
         raise ValueError("rollback home ownership changed")
-    runtime = inventory(install, homes)
+    runtime = inventory(install, homes, include_testenv=data["version"] >= 6)
     home_roots = _roots(homes)
     products = tuple(install / name for name in PRODUCTS)
     state = runtime["state"]
@@ -609,13 +635,7 @@ def _admit_records(data: dict, install: Path, invoking: Path, *,
         raise ValueError("PM state is outside its computed install owner")
     state_exclusions = _state_exclusions(runtime, install)
     home_exclusions = _selection_exclusions(runtime, install, homes)
-    selections = {runtime_facts_path(install), state / "pm-runtime" / "selected.json",
-                  runtime["store"] / "facts.json", runtime["writable"] / "facts.json"}
-    for home in homes:
-        envs = home / "environments"
-        if envs.is_dir() and not envs.is_symlink():
-            selections.update(entry / "active.json" for entry in envs.iterdir()
-                              if entry.is_dir() and not entry.is_symlink())
+    selections = set(runtime["selections"])
     obligation = host_obligation_path()
     if obligation is not None:
         selections.add(obligation)
@@ -630,6 +650,13 @@ def _admit_records(data: dict, install: Path, invoking: Path, *,
         root = Path(record["path"])
         include = record.get("include")
         excluded = record.get("excluded", [])
+        expected_namespaces = (
+            [str(home / "installs") for home in homes] if kind == "home"
+            else [str(state / _TESTENV_NAME)] if kind == "state" else []
+        ) if data["version"] >= 6 else []
+        if (("testenv_namespaces" in record) != bool(expected_namespaces)
+                or record.get("testenv_namespaces", []) != expected_namespaces):
+            raise ValueError("test-environment scope is outside admitted ownership")
         if not root.is_absolute() or str(root) != record["path"]:
             raise ValueError("invalid rollback root path")
         if kind == "home":
@@ -664,6 +691,9 @@ def _admit_records(data: dict, install: Path, invoking: Path, *,
                                      and root.is_relative_to(default_owner))))
                         or any(chosen.is_relative_to(home / "environments")
                                and root.is_relative_to(home) for home in homes)
+                        or (testenv_namespace(chosen.parent, state, homes)
+                            and any(root.is_relative_to(home) and chosen.is_relative_to(home)
+                                    for home in homes))
                         or (chosen == obligation and any(
                             chosen.is_relative_to(owner) and root.is_relative_to(owner)
                             for owner in obligation_owners)))
@@ -977,12 +1007,13 @@ def _regenerated_image_matches(actual: list[dict], expected: list[dict], record:
 
 def _filters(record: dict) -> dict:
     return {"include": tuple(Path(p) for p in record["include"]) if "include" in record else None,
-            "excluded": tuple(Path(p) for p in record.get("excluded", []))}
+            "excluded": tuple(Path(p) for p in record.get("excluded", [])),
+            "testenv_namespaces": tuple(Path(p) for p in record.get("testenv_namespaces", []))}
 
 
 def _record_path(path: Path, kind: str, roots: list[dict], capsule: Path, homes: list[Path],
                  install: Path, *, selected: tuple[Path, ...] | None = None,
-                 excluded: tuple[Path, ...] = ()) -> None:
+                 excluded: tuple[Path, ...] = (), testenv_namespaces: tuple[Path, ...] = ()) -> None:
     root = _record_root(path, kind)
     index = str(len(roots))
     objects = capsule / index
@@ -991,6 +1022,7 @@ def _record_path(path: Path, kind: str, roots: list[dict], capsule: Path, homes:
     options = {"include": tuple(selected or (path,))} if kind != "home" else {}
     if kind in {"home", "state"}:
         options["excluded"] = excluded
+        options["testenv_namespaces"] = testenv_namespaces
     pre = ([] if kind == "metadata" else
            _image(root, set(homes), install, objects, immutable=kind == "resource",
                   owner_kind=kind, **options))
@@ -999,7 +1031,9 @@ def _record_path(path: Path, kind: str, roots: list[dict], capsule: Path, homes:
     roots.append({"id": index, "kind": kind, "path": str(root), "pre_metadata": meta,
                   "pre_mtime_ns": root.stat().st_mtime_ns, "pre": pre,
                   **({"include": [str(p) for p in options["include"]]} if "include" in options else {}),
-                  **({"excluded": [str(p) for p in excluded]} if excluded else {})})
+                  **({"excluded": [str(p) for p in excluded]} if excluded else {}),
+                  **({"testenv_namespaces": [str(p) for p in testenv_namespaces]}
+                     if kind in {"home", "state"} else {})})
 
 
 def _preflight_hardlink_group(canonical: Path, parent: Path) -> None:
@@ -1103,12 +1137,15 @@ def capture_local_update_capsule(install_root, hermes_home, source_repo, target)
                 os.close(bundle_fd)
             _git(install, "bundle", "verify", str(private / "code.bundle"))
             records = []
+            home_namespaces = tuple(home / "installs" for home in homes)
             for root in roots:
                 _record_path(root, "home", records, private, homes, install,
-                             excluded=_selection_exclusions(runtime, install, homes))
+                             excluded=_selection_exclusions(runtime, install, homes),
+                             testenv_namespaces=home_namespaces)
                 records[-1]["pre_mtime_ns"] = root_mtimes[root]
             _record_path(runtime["state"], "state", records, private, homes, install,
-                         excluded=_state_exclusions(runtime, install))
+                         excluded=_state_exclusions(runtime, install),
+                         testenv_namespaces=(runtime["state"] / _TESTENV_NAME,))
             products = tuple(install / name for name in PRODUCTS)
             resources, external = dependency_closure(
                 runtime["resources"], products, install, homes, runtime["store"],
@@ -1146,7 +1183,7 @@ def capture_local_update_capsule(install_root, hermes_home, source_repo, target)
                 for target_path in external
             ]
             bundle = private / "code.bundle"
-            data = {"version": 5, "state": "captured", "capsule": str(manifest.parent),
+            data = {"version": 6, "state": "captured", "capsule": str(manifest.parent),
                     "install": str(install), "source": str(source), "before": before, "target": target_sha,
                     "branch": ("refs/heads/" + name if (name := _git(install, "branch", "--show-current")) else None),
                     "invoking": str(Path(hermes_home).resolve(strict=True)),
@@ -1267,9 +1304,13 @@ def _scope(data: dict, install_root, hermes_home, *, sealing: bool = False) -> t
             raise ValueError("rollback capsule already has postimages before seal")
         current = homes
         selected = {Path(row["include"][0]) for row in data["roots"] if row["kind"] == "selection"}
-        for choice in inventory(install, current)["selections"]:
-            if choice in selected or not any(
-                    choice.parent.parent == owned_home / "environments" for owned_home in homes):
+        namespaces = [(row["kind"], _filters(row)["testenv_namespaces"])
+                      for row in data["roots"] if row["kind"] in {"home", "state"}]
+        for choice in inventory(install, current, include_testenv=data["version"] >= 6)["selections"]:
+            side = any(choice.parent.parent == owned_home / "environments" for owned_home in homes)
+            testenv = any(testenv_member(choice, kind=kind, namespaces=roots, selection_only=True)
+                          for kind, roots in namespaces)
+            if choice in selected or not (side or testenv):
                 continue
             post = _image(choice.parent, set(homes), install, include=(choice,), owner_kind="new_selections")
             if post:
@@ -1344,7 +1385,8 @@ def _restore_record(record: dict, capsule: Path, homes: list[Path], install: Pat
     for name in sorted(post.keys() - pre.keys(), key=lambda s: s.count("/"), reverse=True):
         dest = root / name
         if post[name]["kind"] == "dir":
-            if not retained_parent(dest, set(homes)):
+            if not retained_parent(dest, set(homes), kind=record["kind"],
+                                   testenv_namespaces=_filters(record)["testenv_namespaces"]):
                 dest.rmdir()
         else:
             dest.unlink()

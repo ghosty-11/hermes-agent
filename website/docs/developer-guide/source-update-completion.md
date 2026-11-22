@@ -88,11 +88,11 @@ mutable regular-file inode lies inside a single admitted coverage owner and the
 observed alias count equals the inode link count. Each member keeps `kind=file`
 and its own numbered content and attribute artifacts; the manifest adds a
 `hardlink_group` key holding the canonical root-relative member path, identical
-on every member. New captures write manifest version 5. Version 4 capsules stay
-readable through the complete arm, seal and restore lifecycle, and version stays
-constant across those phases. A `hardlink_group` marker inside version 4 data
-refuses before any restoration: a pre-group reader ignores unknown keys and
-could restore a split sealed postimage as independent copies, then report
+on every member. New captures write manifest version 6. Versions 4 and 5 stay
+readable through the complete arm, seal and restore lifecycle with their original
+ownership rules, and version stays constant across those phases. A `hardlink_group`
+marker inside version 4 data refuses before any restoration: a pre-group reader
+ignores unknown keys and could restore a split sealed postimage as independent copies, then report
 success without the captured alias relationship.
 
 Groups whose aliases reach outside the covered image, span two independently
@@ -115,6 +115,37 @@ place or rewriting a live postimage inode, and the reconstructed group is
 re-imaged before success. Capture probes links from the canonical parent into
 every member's parent. Exclusive private probe directories protect existing files,
 and cleanup restores directory metadata.
+
+## Test environments and capsule version 6
+
+PM test environments are generated resources under
+`installs/<16-hex-install-key>/test-environment`. Version 6 inventories every real
+`gen-<32-hex>` directory in those namespaces, including unselected and interrupted
+builds. Selected generations still require a valid selection and environment.
+Redirected namespaces and generation directories refuse capture.
+
+Home and state records carry a typed `testenv_namespaces` field. Capture derives
+its scopes from the installation and captured homes and verifies them before
+publication. The frozen scopes distinguish generated children and `active.json`
+from ordinary files; they do not change whole-subtree `excluded` semantics.
+Namespace directories, `.install.lock` and unknown user files retain their
+mutable-image ownership. Mutable files linked across that boundary still refuse.
+
+Each existing generation is copied into independent capsule objects. A live
+generation is never replaced during restore; a collected generation is recreated
+with its captured bytes and metadata on independent file inodes. Incidental
+hardlinks to the uv cache are not reconstructed, and the cache stays outside
+rollback ownership. Storage therefore includes the full size of every captured
+generation, not just the selected environment or unique cache bytes.
+
+The scopes cover install keys and generations created after capture. Those new
+generations remain retained; captured selection records restore their preimages,
+and selection pointers first published during the update are removed. Ordinary
+mutable data beside the generations follows the normal rollback contract.
+
+Use a version-6-capable reader for these capsules. Older readers reject the format
+before restoration. Versions 4 and 5 do not gain these namespace rules: their
+test-environment bytes remain governed by the ownership recorded at capture.
 
 ## SQLite restore authority
 
