@@ -51,7 +51,7 @@ def branch_thread_parent(source: SessionSource) -> Optional[str]:
 def branch_dest_source(source: SessionSource, *, parent_id: str, thread_id: str, title: str) -> SessionSource:
     """The ``SessionSource`` a follow-up typed in the new thread will arrive on — the shape must
     match each adapter's inbound source or the clone is bound to a key nobody ever reads (the
-    CLI→platform handoff in ``run_startup.py::_handoff_resolve_destination`` mirrors the same
+    CLI→platform handoff in ``run_startup/handoff.py::_handoff_resolve_destination`` mirrors the same
     rules). Per-message fields are dropped; identity/scope fields travel with the copy."""
     common = dict(thread_id=str(thread_id), message_id=None, prospective_thread_id=None,
                   auto_thread_created=False, auto_thread_initial_name=None)

@@ -777,6 +777,7 @@ def test_live_local_backend_noclobber_startup_keeps_caller_input(configured_pass
     env = LocalEnvironment(cwd=str(tmp_path), timeout=10, env={"TMPDIR": str(temp), "BASH_ENV": str(startup)})
     try:
         assert env.execute(f"export PATH={fake.parent}:$PATH")["returncode"] == 0
+        # The export must survive into the next command under noclobber, or the host's sudo runs.
         path_state = env.execute("printf '%s\\n' \"$PATH\"")
         assert path_state["returncode"] == 0, path_state
         assert shutil.which("sudo", path=path_state["output"].strip()) == str(fake), path_state

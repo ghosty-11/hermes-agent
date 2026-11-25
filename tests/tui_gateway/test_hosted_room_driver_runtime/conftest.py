@@ -17,7 +17,7 @@ Contract:
   named context locals ``db``, ``identity``, ``identities``, ``rpc``,
   ``waiting``, ``healthy``, ``locks``, ``state`` of that same frame,
   ``runtime.status()``, tasks queried through the native
-  ``state.get_task(db, identity)`` API, and copies of the context objects'
+  ``state.get_task(db, identity, placement="profile")`` API, and copies of the context objects'
   actual ``.calls`` and ``locks.events`` — context callables are never
   invoked. Plus code-only stacks of own ``hosted-room*`` worker threads and
   per-instance native cleanup results. Missing data is the explicit marker
@@ -172,7 +172,7 @@ class FailureObserver:
             )
 
     def _task_entries(self, node, context, record):
-        """Actual tasks via the native state.get_task(db, identity) API."""
+        """Actual tasks via the native state.get_task(db, identity, placement="profile") API."""
         state = context.get("state")
         if state is _MISSING:
             module = getattr(node, "module", None)
@@ -197,7 +197,7 @@ class FailureObserver:
         tasks = []
         try:
             for identity_value in identity_values:
-                tasks.append(get_task(db, identity_value))
+                tasks.append(get_task(db, identity_value, placement="profile"))
         except Exception as error:
             record["diagnostic_errors"].append(repr(error))
         return tasks

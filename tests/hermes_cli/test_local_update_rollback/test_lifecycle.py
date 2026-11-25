@@ -358,6 +358,43 @@ def test_internal_symlinked_skills_have_one_restore_owner(transaction):
     assert json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "restored"
 
 
+def test_recorded_product_link_parent_is_replaced_before_restoring_descendants(transaction):
+    install, source, home, _sibling, before, target = transaction
+    modules = install / "node_modules"
+    package = modules / "package"
+    (package / "src").mkdir(parents=True)
+    (package / "LICENSE").write_bytes(b"original license\n")
+    (package / "src" / "entry.js").write_bytes(b"original module\n")
+    shared = modules / "shared"
+    shared.mkdir()
+    (shared / "entry.js").write_bytes(b"shared target must not receive package bytes\n")
+    manifest = capture_local_update_capsule(install, home, source, target)
+    verify_local_update_preimage(
+        manifest, expected_install_root=install, expected_hermes_home=home)
+
+    advance(install, source, target)
+    shutil.rmtree(package)
+    linked_package = modules / ".pnpm" / "package"
+    linked_package.mkdir(parents=True)
+    (linked_package / "LICENSE").write_bytes(b"target license\n")
+    (linked_package / "src").symlink_to(shared, target_is_directory=True)
+    package.symlink_to(Path(".pnpm") / "package", target_is_directory=True)
+    seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
+
+    restore_local_update_capsule(
+        manifest, expected_install_root=install, expected_hermes_home=home,
+        acknowledge_data_rollback=True)
+
+    assert git(install, "rev-parse", "HEAD") == before
+    assert package.is_dir() and not package.is_symlink()
+    assert (package / "src").is_dir() and not (package / "src").is_symlink()
+    assert (package / "LICENSE").read_bytes() == b"original license\n"
+    assert (package / "src" / "entry.js").read_bytes() == b"original module\n"
+    assert (shared / "entry.js").read_bytes() == b"shared target must not receive package bytes\n"
+    assert not (modules / ".pnpm").exists()
+    assert json.loads(manifest.read_text(encoding="utf-8-sig"))["state"] == "restored"
+
+
 def test_new_side_environment_selection_removed_but_generation_retained(transaction):
     install, source, home, _sibling, before, target = transaction
     manifest = capture_local_update_capsule(install, home, source, target)

@@ -812,7 +812,7 @@ _REDIRECT_OPERATOR_RE = re.compile(r"\d*(?:<<<|<<-|<<|<>|>>|>\||<|>)")
 _KILL_LISTING_OPTIONS = frozenset({"-l", "-L", "--list", "--table"})
 _KILL_SIGNAL_VALUE_OPTIONS = frozenset({"-s", "-n", "--signal"})
 # Signals that leave the gateway running: 0 sends nothing, and SIGUSR2 is the documented
-# faulthandler stack dump (registered with chain=False in gateway/run_startup.py).
+# faulthandler stack dump (registered with chain=False in gateway/run_startup/__init__.py).
 _NONLETHAL_KILL_SIGNALS = frozenset({"0"} | ({"USR2", str(int(signal.SIGUSR2))} if hasattr(signal, "SIGUSR2") else set()))
 
 

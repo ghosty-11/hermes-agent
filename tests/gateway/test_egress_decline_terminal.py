@@ -21,6 +21,10 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.relay.egress import EGRESS_DECLINE_CODE
 from gateway.session import SessionSource, SessionStore
 from gateway.turn_context import TurnContext
+from persistence_assembly import profile_scope, store_location
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 CHAT = "C1"
@@ -41,7 +45,7 @@ def _ledger_home(tmp_path, monkeypatch):
     from gateway.platforms import base as platform_base
     monkeypatch.setattr(platform_base, "_HERMES_ROOT", home)
     monkeypatch.setattr(platform_base, "_media_delivery_allowed_roots", lambda: [tmp_path])
-    monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "state.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=tmp_path))
     monkeypatch.setattr(dl, "_owner_stamp", lambda: (os.getpid(), 202))
     monkeypatch.setattr(dl, "ledger_enabled", lambda config=None: True)
 
@@ -94,29 +98,31 @@ def _event(text="question"):
         message_id="inbound-1",
     )
 
+def _holder():
+    """The holder of the ledger's store, for rows the tests read or force by hand."""
+    return raw_holder(storage_handle(dl._scope().profile_dir))
+
 
 def _ledger_rows():
-    with dl._connect() as conn:
+    with _holder()._read_ctx() as conn:
         return conn.execute("SELECT state, content FROM delivery_obligations").fetchall()
 
 
 @pytest.mark.asyncio
-async def test_declined_destination_queued_edit_cannot_reenter_completion(tmp_path):
+async def test_declined_destination_queued_edit_cannot_reenter_completion():
     from gateway.run import GatewayRunner
     from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
-    from hermes_state import SessionDB
 
     adapter = _Transport()
     consumer = GatewayStreamConsumer(adapter, CHAT, StreamConsumerConfig(cursor=""))
     preview = "Preview"
     await consumer._first_send(preview, finalize=False)
     assert adapter.calls == [("send", CHAT)]
-    db = SessionDB(db_path=tmp_path / "session.db")
+    db = storage_handle(dl._scope().profile_dir)
     try:
-        sid = db.create_session("declined-queued", "test")
-        db.append_message(sid, "user", "question")
-        db.append_message(sid, "assistant", TEXT)
-        row_id = db.get_messages_as_conversation(sid, include_row_ids=True)[-1]["_row_id"]
+        sid = seed_session(db, "declined-queued", "test")
+        row_id = seed_messages(db, sid, {"role": "user", "content": "question"},
+                               {"role": "assistant", "content": TEXT})[-1]
         result = {"final_response": TEXT, "turn_id": "first-turn", "messages": [
             {"role": "assistant", "content": TEXT, "_row_id": row_id}]}
         runner = object.__new__(GatewayRunner)
@@ -161,7 +167,7 @@ async def test_declined_destination_ledger_never_replays_at_runtime_or_startup(t
     store = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
     if store._db is not None:
         store._db.close()
-    store._db = SessionDB(db_path=dl._db_path())
+    store._db = SessionDB(db_path=store_location(dl._scope()))
     runner = object.__new__(GatewayRunner)
     runner.session_store = store
     runner.adapters = {Platform.SLACK: adapter}
@@ -179,16 +185,15 @@ async def test_declined_destination_ledger_never_replays_at_runtime_or_startup(t
         receipt, _ = await adapter.send_final_ledgered(event, entry.session_key, TEXT, {}, reply_to=None)
         assert not receipt.success
         adapter.send_receipt = SendResult(success=True, message_id="replay")
-        with dl._connect() as conn:
+        with _holder()._read_ctx() as conn:
             failed_at = conn.execute(
                 "SELECT updated_at FROM delivery_obligations LIMIT 1").fetchone()[0]
         claimed = dl.sweep_failed_for_runtime("slack", now=failed_at + 60)
         await runner._redeliver_claimed_obligations(claimed)
         await runner._recover_unclean_sessions()
-        with dl._connect() as conn:
-            conn.execute(
-                "UPDATE delivery_obligations SET owner_pid=999999999, owner_started_at=1 "
-                "WHERE state IN ('pending', 'attempting', 'failed')")
+        _holder()._execute_write(lambda conn: conn.execute(
+            "UPDATE delivery_obligations SET owner_pid=999999999, owner_started_at=1 "
+            "WHERE state IN ('pending', 'attempting', 'failed')"))
         await runner._redeliver_pending_obligations()
 
         assert [call for call in adapter.calls if call[1] == CHAT] == [("send", CHAT)]
@@ -271,7 +276,7 @@ async def test_ownerless_recovery_decline_is_terminal_across_sweeps():
         obligation_id=obligation_id, session_key=SESSION_KEY, platform="slack",
         chat_id=CHAT, thread_id=None, content=TEXT)
     dl.mark_failed(obligation_id, "send_path_degraded")
-    with dl._connect() as conn:
+    with _holder()._read_ctx() as conn:
         failed_at = conn.execute(
             "SELECT updated_at FROM delivery_obligations WHERE obligation_id=?", (obligation_id,)
         ).fetchone()[0]
@@ -279,7 +284,7 @@ async def test_ownerless_recovery_decline_is_terminal_across_sweeps():
     assert len(claimed) == 1 and claimed[0]["turn_receipt"] is None
 
     assert await runner._redeliver_claimed_obligations(claimed) == 0
-    with dl._connect() as conn:
+    with _holder()._read_ctx() as conn:
         state, receipt = conn.execute(
             "SELECT state, turn_receipt FROM delivery_obligations WHERE obligation_id=?",
             (obligation_id,),
@@ -287,10 +292,9 @@ async def test_ownerless_recovery_decline_is_terminal_across_sweeps():
     assert state == "declined"
     assert receipt is not None
     assert not dl.sweep_failed_for_runtime("slack", now=failed_at + 3600)
-    with dl._connect() as conn:
-        conn.execute(
-            "UPDATE delivery_obligations SET owner_pid=999999999, owner_started_at=1 "
-            "WHERE obligation_id=?", (obligation_id,))
+    _holder()._execute_write(lambda conn: conn.execute(
+        "UPDATE delivery_obligations SET owner_pid=999999999, owner_started_at=1 "
+        "WHERE obligation_id=?", (obligation_id,)))
     assert not dl.sweep_recoverable(now=failed_at + 3600)
     assert adapter.calls == [("send", CHAT)]
 
@@ -304,7 +308,7 @@ async def test_crash_left_declined_owner_suppresses_different_reply(tmp_path, st
     store = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
     if store._db is not None:
         store._db.close()
-    store._db = SessionDB(db_path=dl._db_path())
+    store._db = SessionDB(db_path=store_location(dl._scope()))
     runner = object.__new__(GatewayRunner)
     runner.session_store = store
     entry = store.get_or_create_session(_event().source)
@@ -322,7 +326,7 @@ async def test_crash_left_declined_owner_suppresses_different_reply(tmp_path, st
         dl.mark_attempting(obligation_id)
     try:
         assert await runner._ledger_crash_left_replies(3600) == 0
-        with dl._connect() as conn:
+        with _holder()._read_ctx() as conn:
             rows = conn.execute(
                 "SELECT obligation_id, state FROM delivery_obligations WHERE session_key=?",
                 (entry.session_key,),
@@ -393,7 +397,7 @@ async def test_narrowed_ownerless_recovery_decline_stays_terminal_across_runtime
         obligation_id=obligation_id, session_key=SESSION_KEY, platform="slack",
         chat_id=CHAT, thread_id=None, content=original)
     dl.mark_failed(obligation_id, "send_path_degraded", remaining_content=remaining)
-    with dl._connect() as conn:
+    with _holder()._read_ctx() as conn:
         failed_at = conn.execute(
             "SELECT updated_at FROM delivery_obligations WHERE obligation_id=?", (obligation_id,)
         ).fetchone()[0]
@@ -403,7 +407,7 @@ async def test_narrowed_ownerless_recovery_decline_stays_terminal_across_runtime
     assert claimed[0]["original_content"] == original
 
     assert await runner._redeliver_claimed_obligations(claimed) == 0
-    with dl._connect() as conn:
+    with _holder()._read_ctx() as conn:
         state, content, identity, receipt = conn.execute(
             "SELECT state, content, original_content, turn_receipt FROM delivery_obligations "
             "WHERE obligation_id=?", (obligation_id,)
@@ -411,20 +415,20 @@ async def test_narrowed_ownerless_recovery_decline_stays_terminal_across_runtime
     assert (state, content, identity) == ("declined", remaining, original)
     assert json.loads(receipt)["source_content"] == original
     assert not dl.sweep_failed_for_runtime("slack", now=failed_at + 3600)
-    with dl._connect() as conn:
-        conn.execute(
-            "UPDATE delivery_obligations SET owner_pid=999999999, owner_started_at=1 "
-            "WHERE obligation_id=?", (obligation_id,))
+    _holder()._execute_write(lambda conn: conn.execute(
+        "UPDATE delivery_obligations SET owner_pid=999999999, owner_started_at=1 "
+        "WHERE obligation_id=?", (obligation_id,)))
     assert not dl.sweep_recoverable(now=failed_at + 3600)
     assert adapter.calls == [("send", CHAT)]
 
 
 def test_crash_left_adoption_excludes_decline_under_immediate_write_lock(monkeypatch):
+    from persistence.sqlite.gateway import _delivery_ledger as obligation_store
+
     since = time.time() - 60
     declined = delivery_handoff_from_receipt(TEXT, DECLINE).to_record()
-    with dl._connect() as conn:
-        conn.execute("SELECT 1 FROM delivery_obligations")
-    other = sqlite3.connect(dl._db_path(), timeout=0)
+    dl.mark_attempting("__warm__")  # the ledger's first use of the store's writer creates the table
+    other = sqlite3.connect(store_location(dl._scope()), timeout=0)
 
     def insert_decline(session_key):
         other.execute(
@@ -442,14 +446,15 @@ def test_crash_left_adoption_excludes_decline_under_immediate_write_lock(monkeyp
         dl.record_crash_left_reply(
             obligation_id="crash:committed", session_key=committed_key, platform="slack",
             chat_id=CHAT, thread_id=None, content="different reply", since=since)
-        with dl._connect() as conn:
-            assert conn.execute(
+        with _holder()._read_ctx() as conn:
+            rows = conn.execute(
                 "SELECT obligation_id FROM delivery_obligations WHERE session_key=?",
                 (committed_key,),
-            ).fetchall() == [(f"decline:{committed_key}",)]
+            ).fetchall()
+        assert [tuple(row) for row in rows] == [(f"decline:{committed_key}",)]
 
         contested_key = SESSION_KEY + ":contested"
-        check = dl._declined_since
+        check = obligation_store._declined_since
 
         def probe(conn, session_key, cutoff):
             found = check(conn, session_key, cutoff)
@@ -459,15 +464,16 @@ def test_crash_left_adoption_excludes_decline_under_immediate_write_lock(monkeyp
             other.rollback()
             return found
 
-        monkeypatch.setattr(dl, "_declined_since", probe)
+        monkeypatch.setattr(obligation_store, "_declined_since", probe)
         dl.record_crash_left_reply(
             obligation_id="crash:contested", session_key=contested_key, platform="slack",
             chat_id=CHAT, thread_id=None, content="different reply", since=since)
-        monkeypatch.setattr(dl, "_declined_since", check)
-        with dl._connect() as conn:
-            assert conn.execute(
+        monkeypatch.setattr(obligation_store, "_declined_since", check)
+        with _holder()._read_ctx() as conn:
+            rows = conn.execute(
                 "SELECT obligation_id FROM delivery_obligations WHERE session_key=?",
                 (contested_key,),
-            ).fetchall() == [("crash:contested",)]
+            ).fetchall()
+        assert [tuple(row) for row in rows] == [("crash:contested",)]
     finally:
         other.close()

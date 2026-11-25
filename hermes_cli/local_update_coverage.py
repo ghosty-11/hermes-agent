@@ -261,10 +261,12 @@ def selection_exclusions(runtime: dict, install: Path,
 
 
 def state_exclusions(runtime: dict, install: Path) -> tuple[Path, ...]:
+    """Keep native generation, selection, lock and lease bookkeeping outside sealed data."""
     from pm.environments import runtime_facts_path
 
     state = runtime["state"]
     return (state / "environments", state / "pm-runtime" / "generations",
+            state / "locks", state / "leases",
             runtime_facts_path(install), state / "pm-runtime" / "selected.json",
             runtime["store"] / "facts.json", runtime["writable"] / "facts.json")
 

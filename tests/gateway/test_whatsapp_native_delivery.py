@@ -10,6 +10,18 @@ from gateway.delivery_handoff import delivery_handoff_from_receipt
 from gateway.platforms.base import SendResult
 from plugins.platforms.whatsapp.adapter import WhatsAppAdapter
 from tests.gateway.test_whatsapp_formatting import _AsyncCM, _make_adapter
+from persistence_assembly import profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+
+
+def _holder():
+    """The holder of the ledger's store, for rows the tests read or force by hand."""
+    return raw_holder(storage_handle(dl._scope().profile_dir))
+
+
+def _execute(sql, params=()):
+    _holder()._execute_write(lambda conn: conn.execute(sql, params))
 
 
 class TestWhatsAppNativeFormatting:
@@ -54,7 +66,7 @@ async def test_send_location_posts_to_bridge_location_endpoint():
 async def test_accepted_message_less_bridge_timeout_keeps_head_and_blocks_replay(
     tmp_path, monkeypatch,
 ):
-    monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "state.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=tmp_path))
     adapter = _make_adapter()
     adapter._outgoing_chunk_limit = lambda: 160
     content = "safe word " * 55
@@ -101,16 +113,16 @@ async def test_accepted_message_less_bridge_timeout_keeps_head_and_blocks_replay
     assert dl.finalize_delivery(
         oid, success=owner.complete, error=receipt.error or "",
         remaining_content=owner.owed, turn_receipt=owner.to_record())
-    with dl._connect() as conn:
-        assert conn.execute(
+    with _holder()._read_ctx() as conn:
+        row = conn.execute(
             "SELECT state, content FROM delivery_obligations WHERE obligation_id=?", (oid,)
-        ).fetchone() == ("failed", expected_tail)
+        ).fetchone()
+    assert tuple(row) == ("failed", expected_tail)
     assert dl.sweep_failed_for_runtime("whatsapp", now=time.time() + 10_000) == []
     assert dl.pending_retries(now=time.time() + 10_000) == []
-    with dl._connect() as conn:
-        conn.execute(
-            "UPDATE delivery_obligations SET owner_pid=999999999, owner_started_at=1 "
-            "WHERE obligation_id=?", (oid,))
+    _execute(
+        "UPDATE delivery_obligations SET owner_pid=999999999, owner_started_at=1 "
+        "WHERE obligation_id=?", (oid,))
     claimed = dl.sweep_recoverable(now=time.time() + 10_000)
     assert len(claimed) == 1 and claimed[0]["adopted"] and claimed[0]["uncertain"]
     assert accepted == chunks[:2]
@@ -121,7 +133,7 @@ async def test_accepted_message_less_bridge_timeout_keeps_head_and_blocks_replay
 async def test_bridge_partial_failure_preserves_underlying_delivery_decision(
     failure, tmp_path, monkeypatch,
 ):
-    monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "state.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=tmp_path))
     adapter = _make_adapter()
     adapter._outgoing_chunk_limit = lambda: 160
     content = "safe word " * 55
@@ -177,10 +189,9 @@ async def test_bridge_partial_failure_preserves_underlying_delivery_decision(
     else:
         assert dl.sweep_failed_for_runtime("whatsapp", now=time.time() + 10_000) == []
         assert dl.pending_retries(now=time.time() + 10_000) == []
-        with dl._connect() as conn:
-            conn.execute(
-                "UPDATE delivery_obligations SET owner_pid=999999999, owner_started_at=1 "
-                "WHERE obligation_id=?", (oid,))
+        _execute(
+            "UPDATE delivery_obligations SET owner_pid=999999999, owner_started_at=1 "
+            "WHERE obligation_id=?", (oid,))
         claimed = dl.sweep_recoverable(now=time.time() + 10_000)
         assert len(claimed) == 1 and claimed[0]["adopted"] and claimed[0]["uncertain"]
         assert accepted == chunks[:2]

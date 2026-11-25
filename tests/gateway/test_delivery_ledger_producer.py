@@ -19,13 +19,16 @@ from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
+from tests.fixtures.storage_holder import raw_holder
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from persistence_assembly import open_persistence, profile_scope
 
 
 @pytest.fixture(autouse=True)
 def _fresh_db(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
     home.mkdir()
-    monkeypatch.setattr(dl, "_db_path", lambda: home / "state.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=home))
     yield
 
 
@@ -61,12 +64,23 @@ def _event(text="hello agent"):
     )
 
 
+def _holder():
+    """The holder of the ledger's store, for rows the tests read or force by hand."""
+    return raw_holder(storage_handle(dl._scope().profile_dir))
+
+
+def _execute(sql, params=()):
+    _holder()._execute_write(lambda conn: conn.execute(sql, params))
+
+
 def _rows():
-    with dl._connect() as conn:
-        return conn.execute(
+    with _holder()._read_ctx() as conn:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'delivery_obligations'").fetchone() is None:
+            return []  # the ledger creates its table on its first use of the store
+        return [tuple(row) for row in conn.execute(
             """SELECT obligation_id, state, content, adapter_profile
                FROM delivery_obligations"""
-        ).fetchall()
+        ).fetchall()]
 
 
 def _blocking_probe():
@@ -182,12 +196,10 @@ class TestProducerHook:
         from gateway.config import GatewayConfig
         from gateway.run import GatewayRunner
         from gateway.session import SessionStore
-        from hermes_state import SessionDB
 
         store = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
-        if store._db is not None:
-            store._db.close()
-        store._db = SessionDB(db_path=dl._db_path())
+        # production: the routing store and the delivery ledger share the launch home's state.db
+        store._db, store._persistence_beside = open_persistence(dl._scope()), lambda pinned: pinned
         runner = object.__new__(GatewayRunner)
         runner.session_store = store
         adapter = _Adapter()
@@ -231,6 +243,7 @@ class TestProducerHook:
             assert claimed[0]["needs_marker"] is True
         finally:
             store._db.close()
+            store.close_all_db_handles()
 
     @pytest.mark.asyncio
     async def test_total_failure_with_attached_remainder_survives_exhaustion_and_startup(self):
@@ -263,10 +276,9 @@ class TestProducerHook:
         oid, state, content, _ = _rows()[0]
         assert (state, content) == ("failed", owed)
 
-        with dl._connect() as conn:
-            conn.execute(
-                "UPDATE delivery_obligations SET owner_pid=999999999, owner_started_at=1 "
-                "WHERE obligation_id=?", (oid,))
+        _execute(
+            "UPDATE delivery_obligations SET owner_pid=999999999, owner_started_at=1 "
+            "WHERE obligation_id=?", (oid,))
         claimed = dl.sweep_recoverable(now=time.time() + 3)
         assert len(claimed) == 1
         assert claimed[0]["content"] == owed
@@ -286,7 +298,7 @@ class TestProducerHook:
         assert result.error == "delivery failed"
         oid, state, content, _ = _rows()[0]
         assert state == "failed" and content == "full reply"
-        with dl._connect() as conn:
+        with _holder()._read_ctx() as conn:
             error, failed_at = conn.execute(
                 "SELECT last_error, updated_at FROM delivery_obligations WHERE obligation_id=?",
                 (oid,)).fetchone()
@@ -375,10 +387,9 @@ class TestProducerHook:
         # Row is stuck in 'attempting' (or failed if retry wrapper caught it):
         # either way it is non-delivered and recoverable.
         assert rows[0][1] in ("attempting", "failed")
-        with dl._connect() as conn:
-            conn.execute(
-                "UPDATE delivery_obligations SET owner_pid=999999999, owner_started_at=1"
-            )
+        _execute(
+            "UPDATE delivery_obligations SET owner_pid=999999999, owner_started_at=1"
+        )
         claimed = dl.sweep_recoverable()
         assert len(claimed) == 1
         assert claimed[0]["needs_marker"] is True

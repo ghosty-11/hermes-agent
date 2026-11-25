@@ -6,7 +6,7 @@ New platform adapter: follow `gateway/platforms/ADDING_A_PLATFORM.md` step by st
 ## Shape
 
 `gateway/run.py` is the facade; phases live in `run_*.py` (startup, adapters, inbound, turn, busy,
-goals, notifications, shutdown, ...), sessions in `session*.py`, slash handlers in
+goals, notifications, shutdown, ...; `run_startup/`+`run_notifications/` are folders), sessions in `session*.py`, slash handlers in
 `slash_commands_*.py` mixins, authorization in `authz_mixin.py`, adapters in `platforms/<name>.py`
 over `platforms/base.py`. The gateway reads user YAML **raw** (`run.py` + `config.py`), not through
 `DEFAULT_CONFIG` — a key the CLI sees but the gateway doesn't means you're on the wrong loader
@@ -64,7 +64,7 @@ value goes to DEBUG (HX017).
 ## Background process notifications
 
 `terminal(background=true, notify_on_complete=true)` arms a watcher on the gateway loop
-(`run_notifications.py::arm_process_watcher`) that starts a new turn on completion; verbosity is
+(`run_notifications::arm_process_watcher`) that starts a new turn on completion; verbosity is
 `display.background_process_notifications`. Injection requires the `admit_internal_event` receipt
 (a handler returning None is not acceptance); refused admission refunds every claimed batch sibling
 without spending an attempt. Long form: `website/docs/developer-guide/gateway-internals.md`

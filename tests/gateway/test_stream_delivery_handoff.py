@@ -15,8 +15,11 @@ from gateway.run_turn import GatewayTurnMixin
 from gateway.session import SessionSource
 from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
 from gateway.turn_context import TurnContext
-from hermes_state import AsyncSessionDB, SessionDB
 from gateway.delivery_handoff import StreamDeliveryHandoff, delivery_handoff_from_receipt
+from persistence_assembly import Persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 class _Adapter(BasePlatformAdapter):
@@ -41,7 +44,12 @@ class _Adapter(BasePlatformAdapter):
 
 @pytest.fixture(autouse=True)
 def _ledger_home(tmp_path, monkeypatch):
-    monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "state.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=tmp_path))
+
+
+def _holder():
+    """The holder of the ledger's store, for rows the tests read or force by hand."""
+    return raw_holder(storage_handle(dl._scope().profile_dir))
 
 
 def _event():
@@ -109,7 +117,7 @@ async def test_stream_failure_hands_attachment_and_original_identity_to_final_br
         event, "agent:main:slack:channel:C1", "Hello", {}, reply_to=None)
     assert adapter.sent == ["Hello", url]
     assert result.success and result.message_id == "gif-2"
-    with dl._connect() as conn:
+    with _holder()._read_ctx() as conn:
         row = conn.execute("SELECT obligation_id, content, original_content, state FROM delivery_obligations").fetchone()
     assert tuple(row) == (dl.compute_obligation_id("agent:main:slack:channel:C1", "inbound-1", "Hello"),
                           url, "Hello", "delivered")
@@ -136,12 +144,11 @@ async def test_actual_final_lane_records_combined_acks_and_unresolved_tail_on_tu
         final_receipt,
     ])
     consumer = await _finish(adapter, fallback=True)
-    db = SessionDB(db_path=tmp_path / "session.db")
+    db = storage_handle(tmp_path)
     try:
-        session_id = db.create_session("stream-turn", "test")
-        db.append_message(session_id, "user", "question")
-        db.append_message(session_id, "assistant", "Hello")
-        row_id = db.get_messages_as_conversation(session_id, include_row_ids=True)[-1]["_row_id"]
+        session_id = seed_session(db, "stream-turn", "test")
+        row_id = seed_messages(db, session_id, {"role": "user", "content": "question"},
+                               {"role": "assistant", "content": "Hello"})[-1]
         event = _event()
         event._stream_delivery_handoff = consumer.delivery_handoff_for_final("Hello")
         event.turn_delivery_address = {
@@ -154,17 +161,17 @@ async def test_actual_final_lane_records_combined_acks_and_unresolved_tail_on_tu
         adapter._active_sessions[session_key] = asyncio.Event()
         await adapter._process_message_background(event, session_key)
 
-        delivery = db.get_messages_as_conversation(
-            session_id, include_row_ids=True)[-1]["display_metadata"]["delivery"]
+        final_row = db.messages.read_transcript(session_id)[-1]
+        delivery = (final_row.display_metadata or {})["delivery"]
         assert delivery["disposition"] == "text"
         assert delivery["text"] == ("Hello\n" + url if recovered else "Hello")
         assert delivery["message_ids"] == (["prose-1", "gif-2"] if recovered else ["prose-1"])
         assert delivery.get("error") == (None if recovered else "flood_control:120")
-        assert db.get_messages_as_conversation(session_id)[-1]["content"] == "Hello"
+        assert final_row.content == "Hello"
     finally:
         db.close()
     assert adapter.sent == ["Hello", url]
-    with dl._connect() as conn:
+    with _holder()._read_ctx() as conn:
         row = conn.execute("SELECT content, original_content, state FROM delivery_obligations").fetchone()
     assert tuple(row) == (url, "Hello", "delivered" if recovered else "failed")
 
@@ -185,7 +192,7 @@ async def test_empty_final_still_delivers_known_remainder_through_normal_bracket
     await adapter._process_message_background(event, session_key)
     assert adapter.sent == ["Hello", url]
     assert event._stream_delivery_handoff.complete
-    with dl._connect() as conn:
+    with _holder()._read_ctx() as conn:
         row = conn.execute("SELECT content, original_content, state FROM delivery_obligations").fetchone()
     assert tuple(row) == (url, "", "delivered")
 
@@ -379,12 +386,11 @@ async def test_queued_receipt_reaches_real_turn_record_without_replaying_prior_a
                       "message_ids": ["head"]}), queued]
     adapter = _Adapter(receipts)
     consumer = await _finish(adapter, fallback=True)
-    db = SessionDB(db_path=tmp_path / "turn.db")
+    db = storage_handle(tmp_path)
     try:
-        session_id = db.create_session("queued", "test")
-        db.append_message(session_id, "user", "question")
-        db.append_message(session_id, "assistant", "Hello")
-        row_id = db.get_messages_as_conversation(session_id, include_row_ids=True)[-1]["_row_id"]
+        session_id = seed_session(db, "queued", "test")
+        row_id = seed_messages(db, session_id, {"role": "user", "content": "question"},
+                               {"role": "assistant", "content": "Hello"})[-1]
         runner = object.__new__(GatewayRunner)
         runner._session_db = db
         runner._pop_post_delivery_callback = lambda *_args: None
@@ -400,8 +406,8 @@ async def test_queued_receipt_reaches_real_turn_record_without_replaying_prior_a
             _status_thread_metadata={}, event_message_id="inbound-1",
             inbound_message_id="inbound-1", run_generation=1)
         await runner._run_agent_deliver_first_response(ctx, adapter, result, result, None)
-        queued_delivery = db.get_messages_as_conversation(
-            session_id, include_row_ids=True)[-1]["display_metadata"]["delivery"]
+        queued_delivery = (
+            db.messages.read_transcript(session_id)[-1].display_metadata or {})["delivery"]
         assert queued_delivery["text"] == (
             "Hello\n" + url if queued_success else
             "Hello\n" + url + "\nA" if queued_partial else "Hello")
@@ -419,16 +425,16 @@ async def test_queued_receipt_reaches_real_turn_record_without_replaying_prior_a
         adapter._message_handler = handler
         adapter._active_sessions[ctx.session_key] = asyncio.Event()
         await adapter._process_message_background(event, ctx.session_key)
-        delivery = db.get_messages_as_conversation(
-            session_id, include_row_ids=True)[-1]["display_metadata"]["delivery"]
+        delivery = (
+            db.messages.read_transcript(session_id)[-1].display_metadata or {})["delivery"]
         assert delivery["text"] == queued_delivery["text"]
         assert delivery["message_ids"] == queued_delivery["message_ids"]
         assert delivery.get("error") == queued_delivery.get("error")
         assert adapter.sent == ["Hello", initial_owed]
-        with dl._connect() as conn:
+        with _holder()._read_ctx() as conn:
             rows = conn.execute(
                 "SELECT content,original_content,state FROM delivery_obligations").fetchall()
-        assert rows == [(
+        assert [tuple(row) for row in rows] == [(
             ("B" if queued_partial else url), "Hello",
             "delivered" if queued_success else "failed")]
     finally:
@@ -451,14 +457,13 @@ async def test_concurrent_turn_receipts_and_reused_event_keep_distinct_obligatio
     first_consumer, second_consumer = await asyncio.gather(
         _finish(first_adapter, "first", fallback=True),
         _finish(second_adapter, "second", fallback=True))
-    db = SessionDB(db_path=tmp_path / "isolated-turns.db")
+    db = storage_handle(tmp_path)
     try:
-        sid = db.create_session("isolated-turns", "test")
-        db.append_message(sid, "user", "question")
-        for text in ("first", "second"):
-            db.append_message(sid, "assistant", text)
-        rows = db.get_messages_as_conversation(sid, include_row_ids=True)
-        first_row, second_row = (row["_row_id"] for row in rows[-2:])
+        sid = seed_session(db, "isolated-turns", "test")
+        rows = seed_messages(db, sid, {"role": "user", "content": "question"},
+                             {"role": "assistant", "content": "first"},
+                             {"role": "assistant", "content": "second"})
+        first_row, second_row = rows[-2:]
         runner = object.__new__(GatewayRunner)
         runner._session_db = db
         runner._delivery_adapter_for = lambda source: (
@@ -497,8 +502,8 @@ async def test_concurrent_turn_receipts_and_reused_event_keep_distinct_obligatio
             first_adapter._process_message_background(first, key),
             second_adapter._process_message_background(second, other_key))
 
-        db.append_message(sid, "assistant", "new answer")
-        third_row = db.get_messages_as_conversation(sid, include_row_ids=True)[-1]["_row_id"]
+        third_row = seed_messages(
+            db, sid, {"role": "assistant", "content": "new answer"})[-1]
         first.message_id = "inbound-3"
         first_result = {
             "final_response": "new answer", "turn_id": "third",
@@ -506,9 +511,8 @@ async def test_concurrent_turn_receipts_and_reused_event_keep_distinct_obligatio
         await first_adapter._process_message_background(first, key)
 
         deliveries = {
-            row["_row_id"]: row["display_metadata"]["delivery"]
-            for row in db.get_messages_as_conversation(sid, include_row_ids=True)
-            if row["role"] == "assistant"}
+            row.id: (row.display_metadata or {})["delivery"]
+            for row in db.messages.read_transcript(sid) if row.role == "assistant"}
         assert first_adapter.sent == ["first", "new answer"]
         assert second_adapter.sent == ["second"]
         assert deliveries[first_row]["text"] == "first"
@@ -521,7 +525,7 @@ async def test_concurrent_turn_receipts_and_reused_event_keep_distinct_obligatio
         assert deliveries[third_row]["text"] == "new answer"
         assert deliveries[third_row]["message_ids"] == ["third-id"]
         assert not deliveries[third_row].get("error")
-        with dl._connect() as conn:
+        with _holder()._read_ctx() as conn:
             obligations = conn.execute(
                 "SELECT obligation_id,content,original_content,state FROM delivery_obligations"
             ).fetchall()
@@ -569,12 +573,11 @@ async def test_plain_queued_refusal_stays_owed_on_normal_reentry(tmp_path):
     adapter = _Adapter([
         SendResult(success=False, error="flood_control:120", retry_after=120),
     ])
-    db = SessionDB(db_path=tmp_path / "resolved.db")
+    db = storage_handle(tmp_path)
     try:
-        session_id = db.create_session("resolved", "test")
-        db.append_message(session_id, "user", "question")
-        db.append_message(session_id, "assistant", "Hello")
-        row_id = db.get_messages_as_conversation(session_id, include_row_ids=True)[-1]["_row_id"]
+        session_id = seed_session(db, "resolved", "test")
+        row_id = seed_messages(db, session_id, {"role": "user", "content": "question"},
+                               {"role": "assistant", "content": "Hello"})[-1]
         runner = object.__new__(GatewayRunner)
         runner._session_db = db
         runner._pop_post_delivery_callback = lambda *_args: None
@@ -589,10 +592,10 @@ async def test_plain_queued_refusal_stays_owed_on_normal_reentry(tmp_path):
             _status_thread_metadata={}, event_message_id="inbound-1",
             inbound_message_id="inbound-1", run_generation=1)
         await runner._run_agent_deliver_first_response(ctx, adapter, result, result, None)
-        prior = db.get_messages_as_conversation(session_id)[-1]["display_metadata"]["delivery"]
+        prior = (db.messages.read_transcript(session_id)[-1].display_metadata or {})["delivery"]
         assert prior["disposition"] == "failure"
         assert prior["error"] == "flood_control:120"
-        with dl._connect() as conn:
+        with _holder()._read_ctx() as conn:
             before = conn.execute(
                 "SELECT obligation_id,content,state,attempts,created_at,updated_at,last_error "
                 "FROM delivery_obligations").fetchone()
@@ -607,12 +610,12 @@ async def test_plain_queued_refusal_stays_owed_on_normal_reentry(tmp_path):
         adapter._message_handler = handler
         adapter._active_sessions[ctx.session_key] = asyncio.Event()
         await adapter._process_message_background(event, ctx.session_key)
-        delivery = db.get_messages_as_conversation(session_id)[-1]["display_metadata"]["delivery"]
+        delivery = (db.messages.read_transcript(session_id)[-1].display_metadata or {})["delivery"]
         assert delivery["disposition"] == prior["disposition"]
         assert delivery["message_ids"] == prior["message_ids"]
         assert delivery.get("error") == prior.get("error")
         assert adapter.sent == ["Hello"]
-        with dl._connect() as conn:
+        with _holder()._read_ctx() as conn:
             after = conn.execute(
                 "SELECT obligation_id,content,state,attempts,created_at,updated_at,last_error "
                 "FROM delivery_obligations").fetchone()
@@ -641,12 +644,11 @@ async def test_first_queued_failure_keeps_one_bracket_on_early_return_and_reentr
                       "message_ids": ["prose"] if prose_landed else []})
     adapter = _Adapter([first])
     consumer = GatewayStreamConsumer(adapter, "C1", StreamConsumerConfig()) if stream_present else None
-    db = SessionDB(db_path=tmp_path / "queued-first.db")
+    db = storage_handle(tmp_path)
     try:
-        sid = db.create_session("first-queued", "test")
-        db.append_message(sid, "user", "question")
-        db.append_message(sid, "assistant", "Hello")
-        row_id = db.get_messages_as_conversation(sid, include_row_ids=True)[-1]["_row_id"]
+        sid = seed_session(db, "first-queued", "test")
+        row_id = seed_messages(db, sid, {"role": "user", "content": "question"},
+                               {"role": "assistant", "content": "Hello"})[-1]
         runner = object.__new__(GatewayRunner)
         runner._session_db = db
         runner._pop_post_delivery_callback = lambda *_args: None
@@ -672,10 +674,17 @@ async def test_first_queued_failure_keeps_one_bracket_on_early_return_and_reentr
         returned = await runner._run_agent_queued_followup(
             ctx, adapter, "next", pending, result, result, None)
         assert returned is result
-        with dl._connect() as conn:
-            before = conn.execute(
-                "SELECT obligation_id,content,state,attempts,created_at,updated_at,last_error "
-                "FROM delivery_obligations").fetchone()
+        with _holder()._read_ctx() as conn:
+            # The ledger creates its table on its first use of the store, and the
+            # recursion cap delivers nothing before the reentry: an uninitialized
+            # ledger is no obligation yet, exactly as the ledger's own reads see it.
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'delivery_obligations'"
+                            ).fetchone() is None:
+                before = None
+            else:
+                before = conn.execute(
+                    "SELECT obligation_id,content,state,attempts,created_at,updated_at,last_error "
+                    "FROM delivery_obligations").fetchone()
         event = _event()
 
         async def handler(current):
@@ -687,11 +696,11 @@ async def test_first_queued_failure_keeps_one_bracket_on_early_return_and_reentr
         adapter._active_sessions[ctx.session_key] = asyncio.Event()
         await adapter._process_message_background(event, ctx.session_key)
         assert adapter.sent == ["Hello"]
-        delivery = db.get_messages_as_conversation(sid)[-1]["display_metadata"]["delivery"]
+        delivery = (db.messages.read_transcript(sid)[-1].display_metadata or {})["delivery"]
         assert delivery.get("text") == ("Hello" if prose_landed else None)
         assert delivery["message_ids"] == (["prose"] if prose_landed else [])
         assert delivery["error"]
-        with dl._connect() as conn:
+        with _holder()._read_ctx() as conn:
             after = conn.execute(
                 "SELECT obligation_id,content,state,attempts,created_at,updated_at,last_error "
                 "FROM delivery_obligations").fetchone()
@@ -723,7 +732,7 @@ async def test_final_word_continuation_never_extends_an_owed_attachment_url():
     assert result.success
     assert result.delivered_text == "Good morn\ning\n" + url
     assert result.raw_response["message_ids"] == ["prose", "tail"]
-    with dl._connect() as conn:
+    with _holder()._read_ctx() as conn:
         row = conn.execute(
             "SELECT content,original_content,state FROM delivery_obligations").fetchone()
     assert tuple(row) == ("ing\n" + url, "Good morning", "delivered")
@@ -747,7 +756,7 @@ async def test_unsent_model_remainder_and_word_continuation_precede_attached_url
     assert adapter.sent == ["Good morn", "morning\n" + url]
     assert result.delivered_text == "Good \nmorning\n" + url
     assert result.raw_response["message_ids"] == ["prose", "tail"]
-    with dl._connect() as conn:
+    with _holder()._read_ctx() as conn:
         row = conn.execute(
             "SELECT content,original_content,state FROM delivery_obligations").fetchone()
     assert tuple(row) == ("morning\n" + url, "Good morning", "delivered")
@@ -776,12 +785,11 @@ async def test_failing_split_tail_preserves_sealed_heads_on_final_assistant_row(
     consumer.on_delta(original)
     consumer.finish(original)
     await consumer.run()
-    db = SessionDB(db_path=tmp_path / "split-tail.db")
+    db = storage_handle(tmp_path)
     try:
-        sid = db.create_session("split-tail", "test")
-        db.append_message(sid, "user", "question")
-        db.append_message(sid, "assistant", original)
-        row_id = db.get_messages_as_conversation(sid, include_row_ids=True)[-1]["_row_id"]
+        sid = seed_session(db, "split-tail", "test")
+        row_id = seed_messages(db, sid, {"role": "user", "content": "question"},
+                               {"role": "assistant", "content": original})[-1]
         event = _event()
         event._stream_delivery_handoff = consumer.delivery_handoff_for_final(original)
         event.turn_delivery_address = {
@@ -794,11 +802,11 @@ async def test_failing_split_tail_preserves_sealed_heads_on_final_assistant_row(
         key = "agent:main:slack:channel:C1"
         adapter._active_sessions[key] = asyncio.Event()
         await adapter._process_message_background(event, key)
-        delivery = db.get_messages_as_conversation(sid)[-1]["display_metadata"]["delivery"]
+        delivery = (db.messages.read_transcript(sid)[-1].display_metadata or {})["delivery"]
         assert adapter.sent == [head_chunk, tail_text, url]
         assert delivery["text"] == head_chunk + "\n" + tail_text + "\n" + url
         assert delivery["message_ids"] == ["head-id", "tail-id", "gif-id"]
-        with dl._connect() as conn:
+        with _holder()._read_ctx() as conn:
             row = conn.execute(
                 "SELECT obligation_id,content,original_content,state FROM delivery_obligations").fetchone()
         assert tuple(row) == (
@@ -827,34 +835,38 @@ async def test_repeated_model_suffix_is_preserved_before_owed_attachment():
     assert adapter.sent == ["abcabc", "abcabc\n" + url]
     assert result.success
     assert result.raw_response["message_ids"] == ["head", "tail"]
-    with dl._connect() as conn:
+    with _holder()._read_ctx() as conn:
         row = conn.execute(
             "SELECT content,original_content,state FROM delivery_obligations").fetchone()
     assert tuple(row) == ("abcabc\n" + url, "abcabcabc", "delivered")
 
 
 async def _complete_addressed_handoff(tmp_path, adapter, consumer, final, *, async_db=False):
-    """Exercise the normal final bracket and the addressed assistant-row writer."""
-    db = SessionDB(db_path=tmp_path / "addressed.db")
-    sid = db.create_session("addressed", "test")
-    db.append_message(sid, "user", "question")
-    db.append_message(sid, "assistant", final)
-    row_id = db.get_messages_as_conversation(sid, include_row_ids=True)[-1]["_row_id"]
+    """Exercise the normal final bracket and the addressed assistant-row writer.
+
+    The addressed rows live in the ledger's own profile store: ``tmp_path`` is the home
+    ``_ledger_home`` pins the ledger to, so ledger and transcript write one state.db.
+    ``runner._session_db`` is that store's handle, or its ``aio`` view (the async door)
+    when ``async_db``."""
+    db = storage_handle(tmp_path)
+    sid = seed_session(db, "addressed", "test")
+    row_id = seed_messages(db, sid, {"role": "user", "content": "question"},
+                           {"role": "assistant", "content": final})[-1]
     event = _event()
     event._stream_delivery_handoff = consumer.delivery_handoff_for_final(final)
     event.turn_delivery_address = {
         "session_id": sid, "row_id": row_id, "turn_id": "addressed",
         "disposition_hint": "text"}
     runner = GatewayTurnMixin()
-    runner._session_db = AsyncSessionDB(db) if async_db else db
+    runner._session_db = db.aio if async_db else db
     adapter.gateway_runner = runner
     adapter._message_handler = AsyncMock(return_value=final)
     key = "agent:main:slack:channel:C1"
     adapter._active_sessions[key] = asyncio.Event()
     try:
         await adapter._process_message_background(event, key)
-        delivery = db.get_messages_as_conversation(sid)[-1]["display_metadata"]["delivery"]
-        with dl._connect() as conn:
+        delivery = (db.messages.read_transcript(sid)[-1].display_metadata or {})["delivery"]
+        with _holder()._read_ctx() as conn:
             obligation = conn.execute(
                 "SELECT obligation_id,content,original_content,state FROM delivery_obligations"
             ).fetchone()
@@ -1043,12 +1055,11 @@ async def test_queued_reconciliation_edit_accounts_for_carriage_before_fallback(
     adapter.edit_message = AsyncMock(return_value=edit)
     consumer = GatewayStreamConsumer(adapter, "C1", StreamConsumerConfig(cursor=""))
     await consumer._first_send(head, finalize=False)
-    db = SessionDB(db_path=tmp_path / "queued-edit.db")
+    db = storage_handle(tmp_path)
     try:
-        sid = db.create_session("queued-edit", "test")
-        db.append_message(sid, "user", "question")
-        db.append_message(sid, "assistant", final)
-        row_id = db.get_messages_as_conversation(sid, include_row_ids=True)[-1]["_row_id"]
+        sid = seed_session(db, "queued-edit", "test")
+        row_id = seed_messages(db, sid, {"role": "user", "content": "question"},
+                               {"role": "assistant", "content": final})[-1]
         runner = object.__new__(GatewayRunner)
         runner._session_db = db
         runner._pop_post_delivery_callback = lambda *_args: None
@@ -1062,8 +1073,8 @@ async def test_queued_reconciliation_edit_accounts_for_carriage_before_fallback(
             _status_thread_metadata={}, event_message_id="inbound-1",
             inbound_message_id="inbound-1", run_generation=1)
         await runner._run_agent_deliver_first_response(ctx, adapter, result, result, None)
-        delivery = db.get_messages_as_conversation(sid)[-1]["display_metadata"]["delivery"]
-        with dl._connect() as conn:
+        delivery = (db.messages.read_transcript(sid)[-1].display_metadata or {})["delivery"]
+        with _holder()._read_ctx() as conn:
             obligations = conn.execute(
                 "SELECT obligation_id,content,original_content,state FROM delivery_obligations"
             ).fetchall()
@@ -1114,12 +1125,11 @@ async def test_normal_reconciliation_edit_retains_partial_or_uncertain_carriage(
     if not transformed:
         consumer._final_content_delivered = True
         consumer._delivered_final_text = head
-    db = SessionDB(db_path=tmp_path / "normal-edit.db")
+    db = storage_handle(tmp_path)
     try:
-        sid = db.create_session("normal-edit", "test")
-        db.append_message(sid, "user", "question")
-        db.append_message(sid, "assistant", final)
-        row_id = db.get_messages_as_conversation(sid, include_row_ids=True)[-1]["_row_id"]
+        sid = seed_session(db, "normal-edit", "test")
+        row_id = seed_messages(db, sid, {"role": "user", "content": "question"},
+                               {"role": "assistant", "content": final})[-1]
         runner = object.__new__(GatewayRunner)
         runner._session_db = db
         runner._delivery_adapter_for = lambda source: adapter
@@ -1141,8 +1151,8 @@ async def test_normal_reconciliation_edit_retains_partial_or_uncertain_carriage(
         adapter._message_handler = handler
         adapter._active_sessions[ctx.session_key] = asyncio.Event()
         await adapter._process_message_background(event, ctx.session_key)
-        delivery = db.get_messages_as_conversation(sid)[-1]["display_metadata"]["delivery"]
-        with dl._connect() as conn:
+        delivery = (db.messages.read_transcript(sid)[-1].display_metadata or {})["delivery"]
+        with _holder()._read_ctx() as conn:
             obligations = conn.execute(
                 "SELECT obligation_id,content,original_content,state FROM delivery_obligations"
             ).fetchall()
@@ -1362,7 +1372,7 @@ async def test_ambiguous_receipt_survives_reopen_without_automatic_timer_or_reco
     consumer = await _finish(adapter, "Answer", fallback=True)
     delivery, obligation = await _complete_addressed_handoff(tmp_path, adapter, consumer, "Answer")
     assert delivery["error"] and obligation[3] == "failed"
-    with dl._connect() as conn:
+    with _holder()._read_ctx() as conn:
         row = conn.execute(
             "SELECT obligation_id,content,state,last_error FROM delivery_obligations").fetchone()
     assert row[1:3] == ("Answer", "failed")
@@ -1381,7 +1391,7 @@ async def test_ambiguous_receipt_survives_reopen_without_automatic_timer_or_reco
         await asyncio.wait_for(fresh._flood_redelivery_tasks[("slack", "default")], timeout=2)
         await fresh._redeliver_failed_obligations_for_platform(Platform.SLACK)
         adapter.send.assert_not_awaited()
-        with dl._connect() as conn:
+        with _holder()._read_ctx() as conn:
             current = conn.execute(
                 "SELECT obligation_id,content,state,last_error FROM delivery_obligations").fetchone()
         assert current[0] == row[0] and current[1:3] == row[1:3]
@@ -1448,7 +1458,7 @@ async def test_explicit_durable_recovery_completes_original_addressed_partial_ro
     assert initial["message_ids"] == ["prose"]
     assert initial["partial"] and initial["error"]
     assert obligation[1:4] == (gif, "Hello", "failed")
-    with dl._connect() as conn:
+    with _holder()._read_ctx() as conn:
         stored = conn.execute(
             "SELECT obligation_id,session_key,original_content,content,state "
             "FROM delivery_obligations").fetchone()
@@ -1458,10 +1468,10 @@ async def test_explicit_durable_recovery_completes_original_addressed_partial_ro
 
     # The recovery header is transport context, not repeated model prose.
     monkeypatch.setattr(dl, "_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
-    reopened = SessionDB(db_path=tmp_path / "addressed.db")
+    reopened = storage_handle(tmp_path)
     try:
         fresh = object.__new__(GatewayRunner)
-        fresh._session_db = AsyncSessionDB(reopened)
+        fresh._session_db = reopened
         fresh._authorization_adapter = lambda *_args: adapter
         fresh._clear_resume_pending_for_claimed_obligations = AsyncMock(
             side_effect=lambda rows, **_kw: rows)
@@ -1475,15 +1485,15 @@ async def test_explicit_durable_recovery_completes_original_addressed_partial_ro
         adapter.send = recover
         count = await fresh._redeliver_failed_obligations_for_platform(Platform.SLACK)
         assert count == 1
-        messages = reopened.get_messages_as_conversation("addressed")
-        assistant = [message for message in messages if message["role"] == "assistant"]
-        assert len(assistant) == 1 and assistant[0]["content"] == "Hello"
-        delivery = assistant[0]["display_metadata"]["delivery"]
+        assistant = [row for row in reopened.messages.read_transcript("addressed")
+                     if row.role == "assistant"]
+        assert len(assistant) == 1 and assistant[0].content == "Hello"
+        delivery = (assistant[0].display_metadata or {})["delivery"]
         assert delivery["message_ids"] == ["prose", "gif-recovered"]
         assert delivery["text"] == "Hello\n" + gif
         assert "partial" not in delivery and "error" not in delivery
         assert sent[0].endswith(gif) and sent[0] != gif
-        with dl._connect() as conn:
+        with _holder()._read_ctx() as conn:
             after = conn.execute(
                 "SELECT obligation_id,session_key,original_content,content,state "
                 "FROM delivery_obligations").fetchone()
@@ -1519,7 +1529,7 @@ async def test_raised_timeout_after_accepted_tail_finalizes_original_bracket_and
     assert delivery["text"] == head
     assert delivery["message_ids"] == ["head-id"]
     assert delivery["partial"] is True and delivery["error"]
-    with dl._connect() as conn:
+    with _holder()._read_ctx() as conn:
         before = conn.execute(
             "SELECT obligation_id,attempts,updated_at,state,last_error "
             "FROM delivery_obligations").fetchone()
@@ -1537,7 +1547,7 @@ async def test_raised_timeout_after_accepted_tail_finalizes_original_bracket_and
         assert await fresh._redeliver_failed_obligations_for_platform(Platform.SLACK) == 0
         assert await fresh._redeliver_pending_obligations() == 0
         assert adapter.sent == [head, tail]
-        with dl._connect() as conn:
+        with _holder()._read_ctx() as conn:
             after = conn.execute(
                 "SELECT obligation_id,attempts,updated_at,state,last_error "
                 "FROM delivery_obligations").fetchone()
@@ -1561,10 +1571,6 @@ async def test_boot_recovery_writes_only_routed_profile_row_with_colliding_addre
     secondary.mkdir(parents=True)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(default))
-    import hermes_state
-    # The hermetic conftest pins DEFAULT_DB_PATH; restore the production per-scope
-    # resolution so the unpinned runner opens each profile's own state.db.
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", hermes_state._IMPORT_DEFAULT_DB_PATH)
     source = SessionSource(platform=Platform.SLACK, chat_id="C1",
                            chat_type="channel", profile="secondary")
     key = "agent:secondary:slack:channel:C1"
@@ -1575,24 +1581,22 @@ async def test_boot_recovery_writes_only_routed_profile_row_with_colliding_addre
         SendResult(success=False, error="offline", raw_response={"remaining_content": tail}),
     ])
     adapter._owner_profile = "default"  # transport owner differs from routed row owner
-    default_db = SessionDB(db_path=default / "state.db")
-    secondary_db = SessionDB(db_path=secondary / "state.db")
+    default_db = storage_handle(default)
+    secondary_db = storage_handle(secondary)
     try:
         for db, text in ((default_db, "sentinel"), (secondary_db, final)):
-            sid = db.create_session("colliding-session", "test")
+            sid = seed_session(db, "colliding-session", "test")
             assert sid == "colliding-session"
-            db.append_message(sid, "user", "question")
-            db.append_message(sid, "assistant", text)
-        primary_row = default_db.get_messages_as_conversation(
-            "colliding-session", include_row_ids=True)[-1]["_row_id"]
-        row_id = secondary_db.get_messages_as_conversation(
-            "colliding-session", include_row_ids=True)[-1]["_row_id"]
+            seed_messages(db, sid, {"role": "user", "content": "question"},
+                          {"role": "assistant", "content": text})
+        primary_row = default_db.messages.read_transcript("colliding-session")[-1].id
+        row_id = secondary_db.messages.read_transcript("colliding-session")[-1].id
         assert primary_row == row_id
-        assert await AsyncSessionDB(default_db).record_message_delivery(
+        assert default_db.messages.record_message_delivery(
             "colliding-session", primary_row, "profile-turn",
             {"disposition": "text", "text": "sentinel",
              "message_ids": ["sentinel-id"]})
-        sentinel = default_db.get_messages_as_conversation("colliding-session")[-1]
+        sentinel = default_db.messages.read_transcript("colliding-session")[-1]
         consumer = GatewayStreamConsumer(adapter, "C1", StreamConsumerConfig(cursor=""))
         assert await consumer._first_send(head, finalize=False)
         event = MessageEvent(text="question", source=source, message_id="inbound-1")
@@ -1601,16 +1605,16 @@ async def test_boot_recovery_writes_only_routed_profile_row_with_colliding_addre
             "session_id": "colliding-session", "row_id": row_id,
             "turn_id": "profile-turn", "disposition_hint": "text"}
         first = GatewayTurnMixin()
-        first._session_db = AsyncSessionDB(secondary_db)
+        first._session_db = secondary_db
         adapter.gateway_runner = first
         adapter._message_handler = AsyncMock(return_value=final)
         adapter._active_sessions[key] = asyncio.Event()
         with _profile_runtime_scope(secondary, {}):
             await adapter._process_message_background(event, key)
-        before = secondary_db.get_messages_as_conversation("colliding-session")[-1]
-        assert before["display_metadata"]["delivery"]["message_ids"] == ["head-id"]
-        assert before["display_metadata"]["delivery"]["error"]
-        with dl._connect() as conn:
+        before = secondary_db.messages.read_transcript("colliding-session")[-1]
+        assert (before.display_metadata or {})["delivery"]["message_ids"] == ["head-id"]
+        assert (before.display_metadata or {})["delivery"]["error"]
+        with _holder()._read_ctx() as conn:
             obligation = conn.execute(
                 "SELECT obligation_id,session_key,content,original_content,state,adapter_profile "
                 "FROM delivery_obligations").fetchone()
@@ -1619,10 +1623,9 @@ async def test_boot_recovery_writes_only_routed_profile_row_with_colliding_addre
             key, tail, final, "failed", "default")
         monkeypatch.setattr(dl, "_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
         # Boot recovery may claim only a previous process's obligation.
-        with dl._connect() as conn:
-            conn.execute(
-                "UPDATE delivery_obligations SET owner_pid=999999999, owner_started_at=1 "
-                "WHERE obligation_id=?", (obligation[0],))
+        _holder()._execute_write(lambda conn: conn.execute(
+            "UPDATE delivery_obligations SET owner_pid=999999999, owner_started_at=1 "
+            "WHERE obligation_id=?", (obligation[0],)))
         fresh = object.__new__(GatewayRunner)
         fresh._session_db_pinned = _SESSION_DB_UNPINNED
         fresh._session_db_handles = {}
@@ -1642,15 +1645,19 @@ async def test_boot_recovery_writes_only_routed_profile_row_with_colliding_addre
         try:
             assert fresh._resolve_profile_home_for_source(source) == secondary
             with _profile_runtime_scope(default, {}):
-                assert isinstance(fresh._session_db, AsyncSessionDB)
+                scoped = fresh._session_db
+                # The unpinned runner resolves the active scope's own store handle
+                # per access, not one path frozen at startup.
+                assert isinstance(scoped, Persistence)
+                assert scoped.scope.profile_dir == default.resolve()
                 assert await fresh._redeliver_pending_obligations() == 1
-            resolved = secondary_db.get_messages_as_conversation("colliding-session")[-1]
-            assert resolved["display_metadata"]["delivery"]["message_ids"] == [
+            resolved = secondary_db.messages.read_transcript("colliding-session")[-1]
+            assert (resolved.display_metadata or {})["delivery"]["message_ids"] == [
                 "head-id", "tail-id"]
-            assert resolved["display_metadata"]["delivery"]["text"] == head + "\n" + tail
-            assert "error" not in resolved["display_metadata"]["delivery"]
-            assert default_db.get_messages_as_conversation("colliding-session")[-1] == sentinel
-            with dl._connect() as conn:
+            assert (resolved.display_metadata or {})["delivery"]["text"] == head + "\n" + tail
+            assert "error" not in (resolved.display_metadata or {})["delivery"]
+            assert default_db.messages.read_transcript("colliding-session")[-1] == sentinel
+            with _holder()._read_ctx() as conn:
                 after = conn.execute(
                     "SELECT obligation_id,session_key,content,original_content,state,adapter_profile "
                     "FROM delivery_obligations").fetchone()
@@ -1792,14 +1799,13 @@ async def test_text_recovery_preserves_independent_image_delivery_outcome(
         error=None if image_success else "image refused"))
     consumer = GatewayStreamConsumer(adapter, "C1", StreamConsumerConfig(cursor=""))
     assert await consumer._first_send(head, finalize=False)
-    db = SessionDB(db_path=tmp_path / "independent-media.db")
+    db = storage_handle(tmp_path)
     try:
-        sid = db.create_session("independent-media", "test")
-        db.append_message(sid, "user", "question")
-        db.append_message(sid, "assistant", response)
-        row_id = db.get_messages_as_conversation(sid, include_row_ids=True)[-1]["_row_id"]
+        sid = seed_session(db, "independent-media", "test")
+        row_id = seed_messages(db, sid, {"role": "user", "content": "question"},
+                               {"role": "assistant", "content": response})[-1]
         runner = GatewayTurnMixin()
-        runner._session_db = AsyncSessionDB(db)
+        runner._session_db = db
         adapter.gateway_runner = runner
         adapter._message_handler = AsyncMock(return_value=response)
         event = _event()
@@ -1811,7 +1817,7 @@ async def test_text_recovery_preserves_independent_image_delivery_outcome(
         adapter._active_sessions[key] = asyncio.Event()
         await adapter._process_message_background(event, key)
         adapter.send_multiple_images.assert_awaited_once()
-        initial = db.get_messages_as_conversation(sid)[-1]["display_metadata"]["delivery"]
+        initial = (db.messages.read_transcript(sid)[-1].display_metadata or {})["delivery"]
         assert initial["message_ids"] == (
             ["head-id", "image-id"] if image_success else ["head-id"])
         assert initial["partial"] and initial["error"]
@@ -1820,7 +1826,7 @@ async def test_text_recovery_preserves_independent_image_delivery_outcome(
             assert initial["lanes"]["media"]["message_ids"] == ["image-id"]
         else:
             assert initial["lanes"]["media"]["error"] == "image refused"
-        with dl._connect() as conn:
+        with _holder()._read_ctx() as conn:
             before = conn.execute(
                 "SELECT obligation_id,content,original_content,state FROM delivery_obligations"
             ).fetchone()
@@ -1828,10 +1834,10 @@ async def test_text_recovery_preserves_independent_image_delivery_outcome(
             dl.compute_obligation_id(key, "inbound-1", final),
             tail, final, "failed")
         monkeypatch.setattr(dl, "_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
-        reopened = SessionDB(db_path=tmp_path / "independent-media.db")
+        reopened = storage_handle(tmp_path)
         try:
             fresh = object.__new__(GatewayRunner)
-            fresh._session_db = AsyncSessionDB(reopened)
+            fresh._session_db = reopened
             fresh._authorization_adapter = lambda *_args: adapter
             fresh._clear_resume_pending_for_claimed_obligations = AsyncMock(
                 side_effect=lambda rows, **_kw: rows)
@@ -1844,7 +1850,7 @@ async def test_text_recovery_preserves_independent_image_delivery_outcome(
 
             adapter.send = recover
             assert await fresh._redeliver_failed_obligations_for_platform(Platform.SLACK) == 1
-            resolved = reopened.get_messages_as_conversation(sid)[-1]["display_metadata"]["delivery"]
+            resolved = (reopened.messages.read_transcript(sid)[-1].display_metadata or {})["delivery"]
             assert resolved["message_ids"] == (
                 ["head-id", "image-id", "tail-id"] if image_success
                 else ["head-id", "tail-id"])
@@ -1858,7 +1864,7 @@ async def test_text_recovery_preserves_independent_image_delivery_outcome(
                 assert resolved["partial"] and "image refused" in resolved["error"]
             assert len(sent) == 1 and sent[0].endswith(tail) and final not in sent[0]
             adapter.send_multiple_images.assert_awaited_once()
-            with dl._connect() as conn:
+            with _holder()._read_ctx() as conn:
                 after = conn.execute(
                     "SELECT obligation_id,content,original_content,state FROM delivery_obligations"
                 ).fetchone()
@@ -1891,10 +1897,10 @@ async def test_recovery_of_rejected_cursor_preview_sends_authored_suffix_once(
     assert obligation[1:4] == (model, model, "failed")
     assert adapter.sent == [model + cursor, model]
     monkeypatch.setattr(dl, "_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
-    db = SessionDB(db_path=tmp_path / "addressed.db")
+    db = storage_handle(tmp_path)
     try:
         fresh = object.__new__(GatewayRunner)
-        fresh._session_db = AsyncSessionDB(db)
+        fresh._session_db = db
         fresh._authorization_adapter = lambda *_args: adapter
         fresh._clear_resume_pending_for_claimed_obligations = AsyncMock(
             side_effect=lambda rows, **_kw: rows)
@@ -1909,11 +1915,11 @@ async def test_recovery_of_rejected_cursor_preview_sends_authored_suffix_once(
         assert await fresh._redeliver_failed_obligations_for_platform(Platform.SLACK) == 1
         assert len(requested) == 1 and requested[0].endswith(model)
         assert requested[0].count(model) == 1 and not requested[0].endswith(model + cursor)
-        delivery = db.get_messages_as_conversation("addressed")[-1]["display_metadata"]["delivery"]
+        delivery = (db.messages.read_transcript("addressed")[-1].display_metadata or {})["delivery"]
         assert delivery["message_ids"] == ["recovered"]
         assert delivery["text"] == model
         assert "error" not in delivery
-        with dl._connect() as conn:
+        with _holder()._read_ctx() as conn:
             after = conn.execute(
                 "SELECT obligation_id,content,original_content,state FROM delivery_obligations"
             ).fetchone()
@@ -1940,10 +1946,14 @@ async def test_recovery_row_refusal_does_not_settle_obligation_as_delivered(tmp_
         tmp_path, adapter, consumer, final, async_db=True)
     assert initial["message_ids"] == ["head"] and initial["error"]
     monkeypatch.setattr(dl, "_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
-    wrong_db = SessionDB(db_path=tmp_path / "missing-address.db")
+    # A different profile's store: its state.db holds no addressed row, so the recovery
+    # runner pinned to it cannot settle this obligation's row.
+    wrong_home = tmp_path / "missing-address"
+    wrong_home.mkdir()
+    wrong_db = storage_handle(wrong_home)
     try:
         fresh = object.__new__(GatewayRunner)
-        fresh._session_db = AsyncSessionDB(wrong_db)
+        fresh._session_db = wrong_db
         fresh._authorization_adapter = lambda *_args: adapter
         fresh._clear_resume_pending_for_claimed_obligations = AsyncMock(
             side_effect=lambda rows, **_kw: rows)
@@ -1957,7 +1967,7 @@ async def test_recovery_row_refusal_does_not_settle_obligation_as_delivered(tmp_
         adapter.send = recover
         assert await fresh._redeliver_failed_obligations_for_platform(Platform.SLACK) == 0
         assert len(delivered) == 1
-        with dl._connect() as conn:
+        with _holder()._read_ctx() as conn:
             row = conn.execute(
                 "SELECT state,turn_receipt FROM delivery_obligations").fetchone()
         assert row[0] == "failed"

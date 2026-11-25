@@ -35,7 +35,11 @@ from gateway.run import GatewayRunner
 from gateway.run_turn import GatewayTurnMixin
 from gateway.run_turn_runner import TurnRunner
 from gateway.session import SessionSource
-from gateway.session_transcript import TranscriptReadError
+from gateway.session_authority import admission_row
+from gateway.session_persistence import authority_persistence
+from persistence.conversation.messages import NewMessage
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_messages, seed_session
 
 
 # ── shared fixtures ─────────────────────────────────────────────────────────────────────
@@ -319,6 +323,7 @@ async def test_unreadable_history_records_a_failed_admission(monkeypatch):
     """An unreadable transcript stops the turn with the history-unavailable apology AND commits
     a failed result for the executing admission, so no surface settles it completed."""
     from gateway.session_results import execution_result
+    from gateway.session_transcript import TranscriptReadError
 
     recorder = _recorder()
     store = _Store(error=TranscriptReadError("sid"))
@@ -461,7 +466,7 @@ async def test_api_session_keeps_its_identity_after_compression_exhaustion(tmp_p
     adapter.gateway_runner = runner
     runner.adapters = {Platform.API_SERVER: adapter}
     authority = await initialize_session_authority(runner, profile_id="default", instance_id="fixture")
-    adapter._session_db = authority.db
+    adapter._session_db = authority.persistence
     try:
         admit_api_turn(adapter, session_id="dm1", user_message="disk status?", conversation_history=[])
         source = authority.sessions["dm1"].source
@@ -478,7 +483,7 @@ async def test_api_session_keeps_its_identity_after_compression_exhaustion(tmp_p
     finally:
         adapter._response_store.close()
         adapter._run_idempotency_store.close()
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest_asyncio.fixture
@@ -489,7 +494,6 @@ async def native(tmp_path, monkeypatch):
 
     from gateway.platforms.base import SendResult
     from gateway.session_authority import SessionAuthority, initialize_session_authority
-    from hermes_state_runtime import list_session_admissions
     from plugins.platforms.discord.adapter import DiscordAdapter
 
     monkeypatch.setenv("DISCORD_ALLOWED_USERS", "42")
@@ -506,6 +510,12 @@ async def native(tmp_path, monkeypatch):
     authority = await initialize_session_authority(runner, profile_id="default", instance_id="fixture")
     runner._wire_adapter_handlers(adapter)
     source = adapter.build_source(chat_id="42", chat_type="dm", user_id="42")
+
+    def list_session_admissions(authority, *, session_id, pending_only=True):
+        """The session's admission rows, as the owning store lists them."""
+        return [admission_row(row) for row in authority.persistence.admissions.list(
+            session_id=session_id, pending_only=pending_only)]
+
     native = SimpleNamespace(runner=runner, adapter=adapter, authority=authority, source=source,
                              list_session_admissions=list_session_admissions)
     try:
@@ -513,7 +523,7 @@ async def native(tmp_path, monkeypatch):
     finally:
         from gateway.session_runtime_workers import mutation_tasks
         await asyncio.gather(*mutation_tasks(authority))
-        authority.db.close()
+        authority.persistence.close()
 
 
 async def _admit(native, text):
@@ -533,7 +543,7 @@ async def test_exhaustion_reset_rehomes_queued_messages_with_their_identity(nati
     from gateway.session_contract import SessionRef
     from gateway.session_results import execution_result
 
-    runner, authority, db = native.runner, native.authority, native.authority.db
+    runner, authority = native.runner, native.authority
     admitted = [await _admit(native, text) for text in ("A", "B", "C")]
     old = admitted[0][1].ref
     executed, fresh = [], {}
@@ -563,7 +573,7 @@ async def test_exhaustion_reset_rehomes_queued_messages_with_their_identity(nati
     assert [(text, sid) for text, sid in executed if text in ("B", "C")] == [
         ("B", new), ("C", new)], "queued messages must run on the fresh session"
 
-    new_rows = native.list_session_admissions(db, session_id=new, pending_only=False)
+    new_rows = native.list_session_admissions(authority, session_id=new, pending_only=False)
     assert [(r["request_id"], r["status"], r["outcome"]) for r in new_rows if r["request_id"] in ("B", "C")] \
         == [("B", "terminal", "completed"), ("C", "terminal", "completed")]
     assert [r["admission_id"] for r in new_rows if r["request_id"] in ("B", "C")] \
@@ -760,7 +770,7 @@ def _queued_ledger(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(dl, "_db_path", lambda: home / "state.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=home))
     monkeypatch.setattr(dl, "_owner_stamp", lambda: (os.getpid(), 202))
     monkeypatch.setattr(dl, "ledger_enabled", lambda config=None: True)
     return home
@@ -789,7 +799,7 @@ class _SendTransport(BasePlatformAdapter):
 
 class _RoutingStore:
     """Routing-store stand-in: the entry ``_sync_session_after_run`` repoints after a split,
-    with the writes recorded. The durable surface under test is the SessionDB row, not this."""
+    with the writes recorded. The durable surface under test is the profile store's row, not this."""
 
     def __init__(self, session_key, session_id):
         self._entries = {session_key: SimpleNamespace(session_id=session_id, session_key=session_key)}
@@ -808,7 +818,7 @@ def _run_turn_envelope(monkeypatch, db, *, session_key, session_id, turn_id,
     """Run one real ``TurnRunner._run_sync_scoped`` turn; returns ``(runner, ctx, envelope)``.
 
     The agent double honours the producer contract: it flushes this turn's rows into the real
-    SessionDB mid-run — stamping the DB's ``_row_id`` onto the live dicts, exactly what
+    profile store mid-run — stamping the store's ``_row_id`` onto the live dicts, exactly what
     conversation_loop's flush does — and the result is stamped by the REAL
     ``export_current_turn_boundary`` from ``agent._current_turn_id``. ``split_to`` rotates the
     session mid-run like a context-compression split, leaving the turn context on the parent."""
@@ -830,11 +840,11 @@ def _run_turn_envelope(monkeypatch, db, *, session_key, session_id, turn_id,
     def run_conversation():
         effective = session_id
         if split_to is not None:
-            db.end_session(session_id, "compression")
-            effective = db.create_session(split_to, "test", parent_session_id=session_id)
+            db.sessions.end(session_id, "compression")
+            effective = seed_session(db, split_to, "test", parent_session_id=session_id)
             agent.session_id = effective
-        user_row = db.append_message(effective, "user", question)
-        answer_row = db.append_message(effective, "assistant", answer)
+        user_row = db.messages.append(effective, NewMessage(role="user", content=question))
+        answer_row = db.messages.append(effective, NewMessage(role="assistant", content=answer))
         raw = {
             "final_response": answer, "completed": True, "api_calls": 1,
             "messages": [
@@ -878,15 +888,14 @@ def _run_turn_envelope(monkeypatch, db, *, session_key, session_id, turn_id,
 
 @pytest.mark.asyncio
 async def test_turn_runner_envelope_keeps_the_producer_turn_id_for_row_addressed_delivery(
-        tmp_path, monkeypatch, _queued_ledger):
+    monkeypatch, _queued_ledger):
     """The runner's envelope keeps the turn producer's ``turn_id``
     (``export_current_turn_boundary``): the queued first-response lane addresses the
     assistant row with it, and replay reads the recorded delivery, never UNKNOWN."""
-    from hermes_state import SessionDB
 
-    db = SessionDB(db_path=tmp_path / "turn-id.db")
+    db = open_persistence(profile_scope(home=_queued_ledger))
     try:
-        sid = db.create_session("turn-id", "test")
+        sid = seed_session(db, "turn-id", "test")
         runner, ctx, envelope = _run_turn_envelope(
             monkeypatch, db, session_key="agent:main:slack:dm:chat", session_id=sid,
             turn_id="turn-1", question="what is the answer", answer="forty-two")
@@ -906,8 +915,8 @@ async def test_turn_runner_envelope_keeps_the_producer_turn_id_for_row_addressed
 
         assert [content for _chat, content in adapter.sent] == ["forty-two"], \
             "control: the queued lane did deliver the first response over the wire"
-        row = db.get_messages_as_conversation(sid, include_row_ids=True)[-1]
-        delivery = (row.get("display_metadata") or {}).get("delivery")
+        row = db.messages.read_transcript(sid)[-1]
+        delivery = (row.display_metadata or {}).get("delivery")
         # The row-addressed record is the durable outcome of the queued delivery.
         assert delivery, "the delivered first response must leave a durable record on its row"
         assert delivery["turn_id"] == "turn-1"
@@ -918,16 +927,15 @@ async def test_turn_runner_envelope_keeps_the_producer_turn_id_for_row_addressed
 
 @pytest.mark.asyncio
 async def test_queued_first_response_delivery_addresses_the_compression_child_row(
-        tmp_path, monkeypatch, _queued_ledger):
+    monkeypatch, _queued_ledger):
     """A mid-run compression split moves the turn's rows into the CHILD session; the runner
     result reports that child while the turn context keeps the parent. The delivery address
     targets the result's effective session — the parent's verified resume lineage never
     contains the child's rows."""
-    from hermes_state import SessionDB
 
-    db = SessionDB(db_path=tmp_path / "split.db")
+    db = open_persistence(profile_scope(home=_queued_ledger))
     try:
-        parent = db.create_session("split-parent", "test")
+        parent = seed_session(db, "split-parent", "test")
         key = "agent:main:slack:dm:chat"
         runner, ctx, envelope = _run_turn_envelope(
             monkeypatch, db, session_key=key, session_id=parent, split_to="split-child",
@@ -941,7 +949,7 @@ async def test_queued_first_response_delivery_addresses_the_compression_child_ro
 
         # _hmwa_turn_delivery_address's session preference (run_turn.py): the runner
         # result's session wins over the still-parent session entry.
-        answer_row = db.get_messages_as_conversation("split-child", include_row_ids=True)[-1]["_row_id"]
+        answer_row = db.messages.read_transcript("split-child")[-1].id
         address = runner._hmwa_turn_delivery_address(
             {"session_id": "split-child", "turn_id": "turn-2",
              "messages": [{"role": "assistant", "content": "the child holds the row",
@@ -955,8 +963,8 @@ async def test_queued_first_response_delivery_addresses_the_compression_child_ro
         runner._delivery_adapter_for = lambda source: adapter
         adapter.gateway_runner = runner
         await runner._run_agent_deliver_first_response(ctx, adapter, envelope, envelope, None)
-        row = db.get_messages_as_conversation("split-child", include_row_ids=True)[-1]
-        delivery = (row.get("display_metadata") or {}).get("delivery")
+        row = db.messages.read_transcript("split-child")[-1]
+        delivery = (row.display_metadata or {}).get("delivery")
         # The record lands on the row that holds it: the child's assistant row.
         assert delivery, "the split turn's delivery must be recorded on the child row"
         assert delivery["disposition"] == "text"
@@ -964,10 +972,10 @@ async def test_queued_first_response_delivery_addresses_the_compression_child_ro
 
         # Durable discrimination: the parent's verified resume lineage cannot address the
         # child's rows at all.
-        probe_row = db.append_message("split-child", "assistant", "probe")
-        assert db.record_message_delivery(
+        probe_row = db.messages.append("split-child", NewMessage(role="assistant", content="probe"))
+        assert db.messages.record_message_delivery(
             parent, probe_row, "probe-turn", {"disposition": "text"}) is False
-        assert db.record_message_delivery(
+        assert db.messages.record_message_delivery(
             "split-child", probe_row, "probe-turn", {"disposition": "text"}) is True
     finally:
         db.close()
@@ -1046,21 +1054,20 @@ async def test_completed_handoff_voice_reply_marks_the_turn_as_speech_owned(
 
 @pytest.mark.asyncio
 async def test_composed_voice_turn_synthesizes_speech_exactly_once(
-        tmp_path, monkeypatch, _queued_ledger):
+    monkeypatch, _queued_ledger):
     """End to end through the adapter's delivery bracket: a voice-input turn whose stream
     completed (auto-TTS on, streaming TTS off) must produce exactly ONE speech synthesis —
     the runner's voice reply — and keep the handoff text as the owed-body identity."""
     from gateway.delivery_handoff import delivery_handoff_from_receipt
-    from hermes_state import SessionDB
 
     chat = "C-voice"
     key = "agent:main:slack:dm:C-voice"
     text = "one speech, delivered once"
-    db = SessionDB(db_path=tmp_path / "voice-turn.db")
+    db = open_persistence(profile_scope(home=_queued_ledger))
     try:
-        sid = db.create_session("voice-turn", "test")
-        db.append_message(sid, "user", "question")
-        answer_row = db.append_message(sid, "assistant", text)
+        sid = seed_session(db, "voice-turn", "test")
+        answer_row = seed_messages(db, sid, {"role": "user", "content": "question"},
+                                   {"role": "assistant", "content": text})[-1]
         adapter = _SendTransport()
         adapter._auto_tts_enabled_chats.add(chat)
         runner = object.__new__(GatewayRunner)

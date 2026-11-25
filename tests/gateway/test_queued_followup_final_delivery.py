@@ -10,11 +10,20 @@ queued lane's own send was refused.
 
 import pytest
 
+from gateway import delivery_ledger as dl
 from gateway.config import Platform
 from gateway.platforms.base import SendResult
 from gateway.platforms.event import MessageEvent, MessageType, SessionSource
 from gateway.run import GatewayRunner
+from tests.fixtures.storage_holder import raw_holder
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from tests.gateway.test_run_progress_topics import ProgressCaptureAdapter, _make_runner, _run_with_agent
+
+
+def _holder():
+    """The holder of the ledger's store, for rows the tests read or force by hand."""
+    return raw_holder(storage_handle(dl._scope().profile_dir))
+
 
 _SESSION_KEY = "agent:main:telegram:group:-1001:17585"
 
@@ -124,11 +133,10 @@ async def test_refused_queued_send_leaves_the_completion_send_as_the_fallback(mo
     handoff = result["_stream_delivery_handoff"]
     assert result.get("already_sent") is True
     assert handoff.settled and not handoff.complete and handoff.owed == "answer 1"
-    from gateway import delivery_ledger
-    with delivery_ledger._connect() as conn:
-        obligations = conn.execute(
+    with _holder()._read_ctx() as conn:
+        obligations = [tuple(row) for row in conn.execute(
             "SELECT state, content FROM delivery_obligations"
-        ).fetchall()
+        ).fetchall()]
     assert obligations == [("failed", "answer 1")]
 
     # Completion must not replay a refused queued reply or upload its media.

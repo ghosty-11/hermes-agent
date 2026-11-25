@@ -12,10 +12,22 @@ from gateway.config import PlatformConfig
 from gateway.delivery_handoff import delivery_handoff_from_receipt
 from gateway.platforms.base import SendResult
 from plugins.platforms.telegram.adapter import TelegramAdapter
+from persistence_assembly import profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 def _message(message_id: int | str) -> SimpleNamespace:
     return SimpleNamespace(message_id=message_id)
+
+
+def _holder():
+    """The holder of the ledger's store, for rows the tests read or force by hand."""
+    return raw_holder(storage_handle(dl._scope().profile_dir))
+
+
+def _execute(sql, params=()):
+    _holder()._execute_write(lambda conn: conn.execute(sql, params))
 
 
 @pytest.fixture
@@ -73,7 +85,7 @@ async def test_first_overflow_edit_timeout_is_uncertain_without_plain_retry(tele
 async def test_accepted_overflow_continuation_timeout_blocks_plain_fallback_and_replay(
     telegram_adapter, tmp_path, monkeypatch,
 ):
-    monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "state.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=tmp_path))
     content = "word " * 120
     chunks = telegram_adapter.truncate_message(content, telegram_adapter.MAX_MESSAGE_LENGTH)
     assert len(chunks) >= 3
@@ -116,10 +128,9 @@ async def test_accepted_overflow_continuation_timeout_blocks_plain_fallback_and_
         remaining_content=owner.owed, turn_receipt=owner.to_record())
     assert dl.sweep_failed_for_runtime("telegram", now=time.time() + 10_000) == []
     assert dl.pending_retries(now=time.time() + 10_000) == []
-    with dl._connect() as conn:
-        conn.execute(
-            "UPDATE delivery_obligations SET owner_pid=999999999, owner_started_at=1 "
-            "WHERE obligation_id=?", (oid,))
+    _execute(
+        "UPDATE delivery_obligations SET owner_pid=999999999, owner_started_at=1 "
+        "WHERE obligation_id=?", (oid,))
     claimed = dl.sweep_recoverable(now=time.time() + 10_000)
     assert len(claimed) == 1 and claimed[0]["adopted"] and claimed[0]["uncertain"]
     assert len(accepted) == 2
@@ -150,7 +161,7 @@ async def test_refused_overflow_source_tail_recovers_with_telegram_formatting_on
     from telegram.error import RetryAfter
     from gateway.run import GatewayRunner
 
-    monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "state.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=tmp_path))
     object.__setattr__(telegram_adapter, "MAX_MESSAGE_LENGTH", 360)
     telegram_adapter._rich_send_disabled = True
     content = " ".join(
@@ -204,7 +215,7 @@ async def test_refused_overflow_source_tail_recovers_with_telegram_formatting_on
     for i in range(8):
         assert visible.count(f"part{i}") == 1
         assert visible.count(f"link{i}") == 1
-    with dl._connect() as conn:
+    with _holder()._read_ctx() as conn:
         row = conn.execute(
             "SELECT content,original_content,state FROM delivery_obligations").fetchone()
     assert tuple(row) == (owed, content, "delivered")

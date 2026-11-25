@@ -15,6 +15,8 @@ from PIL import Image
 
 from gateway.platforms import api_server_strict_runs as strict_mod
 from gateway.platforms.api_server import _openai_error
+from persistence.conversation.sessions import RuntimeLock
+from tests.fixtures.storage_seed import seed_session
 from tests.waiting import async_wait_until
 
 from .test_api_server_runs import _create_runs_app, _make_adapter
@@ -65,23 +67,25 @@ def _agent(*, model="bb-avatar", provider="custom:gateway", base_url=GATEWAY_URL
 def _seed_session(adapter, session_id, *, session_key=None, lock=None):
     """Create a real session row (and optionally a confirmed lock) in the
     per-test state DB, the way an earlier turn or POST /api/sessions would."""
-    db = adapter._ensure_session_db()
-    assert db is not None
-    db.create_session(session_id, "api_server", session_key=session_key)
+    store = adapter._ensure_store()
+    assert store is not None
+    seed_session(store, session_id, "api_server", session_key=session_key)
     if lock:
-        db.update_session_runtime_lock(
-            session_id,
+        store.sessions.set_runtime_lock(session_id, RuntimeLock(
             model=lock["model"],
             provider=lock["provider"],
+            model_options={},
             route_source="raw_request",
             confirmed=True,
-        )
-    return db
+        ))
+    return store
 
 
 def _persisted_lock(adapter, session_id):
-    row = adapter._ensure_session_db().get_session(session_id)
-    return strict_mod.parse_persisted_browser_lock(row.get("model_config")) if row else None
+    store = adapter._ensure_store()
+    assert store is not None
+    row = store.sessions.get(session_id)
+    return strict_mod.parse_persisted_browser_lock(row.model_config) if row is not None else None
 
 
 def _gateway_route(adapter):
@@ -592,7 +596,7 @@ async def test_strict_lock_is_confirmed_on_effective_session_before_inference():
     assert lock["model"] == "bb-avatar"
     assert lock["provider"] == "custom:gateway"
     assert _persisted_lock(adapter, "avatar-session")["model"] == "bb-avatar"
-    assert db.get_session("avatar-session") is not None
+    assert db.sessions.get("avatar-session") is not None
 
 
 @pytest.mark.asyncio
@@ -668,7 +672,7 @@ def test_strict_agent_resolves_only_requested_provider_without_global_seed(monke
         },
     )
     adapter = _make_adapter()
-    monkeypatch.setattr(adapter, "_ensure_session_db", lambda: None)
+    monkeypatch.setattr(adapter, "_ensure_store", lambda: None)
 
     agent = adapter._create_agent(**_strict_create_kwargs())
 
@@ -701,7 +705,7 @@ def test_strict_agent_provider_resolution_failure_is_typed_without_legacy_fallba
         _requested_broken,
     )
     adapter = _make_adapter()
-    monkeypatch.setattr(adapter, "_ensure_session_db", lambda: None)
+    monkeypatch.setattr(adapter, "_ensure_store", lambda: None)
 
     with pytest.raises(_ProviderAuthResolutionError):
         adapter._create_agent(**_strict_create_kwargs())

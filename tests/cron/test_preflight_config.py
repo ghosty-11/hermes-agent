@@ -28,6 +28,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 import cron.jobs as cron_jobs
 from cron.scheduler import run_job
 import cron.scheduler as sched
+from tests.fixtures.storage_seed import seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 pytestmark = pytest.mark.usefixtures("cron_owner")
 
@@ -106,21 +108,19 @@ def _run_job_patched(job, tmp_path, *, resolve=None, skill_view=None,
             for p in patches:
                 stack.enter_context(p)
             from gateway import session_cron
-            from hermes_state_registry import acquire, release
 
-            db = acquire(tmp_path / "state.db")
+            store = storage_handle(tmp_path)
             session_id = "preflight-" + job["id"]
-            if db.get_session(session_id) is None:
-                db.create_session(session_id, source="cron")
+            if store.sessions.get(session_id) is None:
+                seed_session(store, session_id, "cron")
             kwargs = dict(run_job_kwargs or {})
             execution_id = kwargs.setdefault("execution_id", "preflight-fire")
             token = session_cron.bind_execution(
-                SimpleNamespace(db=db), session_id, job["id"], execution_id)
+                SimpleNamespace(persistence=store), session_id, job["id"], execution_id)
             try:
                 success, output, final_response, error = run_job(job, **kwargs)
             finally:
                 session_cron._execution.reset(token)
-                release(db)
         agent_constructed = mock_agent_cls.called
     return success, output, final_response, error, agent_constructed
 

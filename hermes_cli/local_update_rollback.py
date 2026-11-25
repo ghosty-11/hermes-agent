@@ -1505,6 +1505,27 @@ def restore_local_update_capsule(manifest, *, expected_install_root, expected_he
             return _restore_verified(authority, data, install, homes, private)
 
 
+def _preflight_archive_parents(record: dict, root: Path) -> None:
+    """Refuse archive ancestors that remain symlinks during restoration."""
+    pre_directories = {item["path"] for item in record["pre"] if item["kind"] == "dir"}
+    replaced_links = {
+        root / item["path"] for item in record.get("post", [])
+        if item["kind"] == "link" and item["path"] in pre_directories
+    }
+    for item in record["pre"]:
+        dest = root / item["path"]
+        for parent in reversed(dest.parents):
+            if parent != root and root not in parent.parents:
+                continue
+            if not parent.is_symlink():
+                continue
+            if parent in replaced_links:
+                # Depth-first restore replaces this link before writing descendants.
+                # Deeper live paths belong to its target, not the restored directory.
+                break
+            raise ValueError(f"rollback archive path crosses a symlink: {dest}")
+
+
 def _restore_verified(authority: _CapsuleAuthority, data: dict, install: Path, homes: list[Path],
                       private: Path) -> dict:
     path = authority.path
@@ -1536,10 +1557,7 @@ def _restore_verified(authority: _CapsuleAuthority, data: dict, install: Path, h
             elif (metadata != record["post_metadata"]
                   or not _matches(record, homes, install, "post", regenerated=True)):
                 raise ValueError(f"sealed postimage drift in {root}; no data restored")
-        for item in record["pre"]:
-            dest = root / item["path"]
-            if any(parent.is_symlink() for parent in dest.parents if parent == root or root in parent.parents):
-                raise ValueError(f"rollback archive path crosses a symlink: {dest}")
+        _preflight_archive_parents(record, root)
     for item in data["new_selections"]:
         choice = Path(item["path"])
         if not _same(_image(choice.parent, set(homes), install, include=(choice,),

@@ -149,32 +149,72 @@ def test_a_live_foreign_owner_still_refuses_at_once(tmp_path):
         assert not booting.owns(root)
 
 
-def test_a_persistent_probe_flicker_still_refuses_at_the_deadline(tmp_path):
+def test_a_persistent_probe_flicker_still_refuses_at_the_deadline(tmp_path, monkeypatch):
     """A probe that is back on every attempt is retried with a backoff, never spun on, and the
-    reserve still refuses once the deadline passes."""
+    reserve still refuses once the deadline passes. Modeled time moves only when the code under
+    test waits or reserves, so the deadline and the backoff are observed without depending on
+    fsync walltime."""
+    from gateway import runtime_ownership
+
     root, boot = _homes(tmp_path)
     wait_s = 0.3
 
-    class AlwaysProbed(ProfileOwnership):
-        refused_at = []
-        gaps = []
+    class _ModeledClock:
+        """Stands in for runtime_ownership's module ``time`` alone: modeled time moves only when
+        the code under test waits (record_wait/sleep) or attempts a real reserve."""
 
+        def __init__(self):
+            self.modeled = 0.0
+            self.waits = []
+
+        def monotonic(self):
+            return self.modeled
+
+        def record_wait(self, seconds):
+            if seconds > 0:
+                self.waits.append(seconds)
+                self.modeled += seconds
+
+        sleep = record_wait  # a sleep is waiting too, never a busy spin
+
+    class _ModeledCancel:
+        """The cancel event the wait loop polls: never set, but it refuses to answer past the
+        budget, so a loop that neither refuses nor advances cannot hang the test."""
+
+        def __init__(self, clock, budget_s):
+            self._clock = clock
+            self._budget_s = budget_s
+
+        def is_set(self):
+            if self._clock.monotonic() > self._budget_s:
+                raise AssertionError(
+                    f"still waiting past {self._budget_s}s of modeled time; waits {self._clock.waits}")
+            return False
+
+        def wait(self, timeout=None):
+            self._clock.record_wait(timeout)
+            return False
+
+    class AlwaysProbed(ProfileOwnership):
         def reserve(self, homes, **kwargs):
-            if self.refused_at:
-                self.gaps.append(time.monotonic() - self.refused_at[-1])
             try:
                 with _probe_hold(boot):
-                    return super().reserve(homes, **kwargs)
+                    return super().reserve(homes, **kwargs)  # the real all-or-nothing reserve
             finally:
-                self.refused_at.append(time.monotonic())
+                clock.modeled += 0.05  # one attempt's work, independent of real fsync latency
 
+    clock = _ModeledClock()
     booting = AlwaysProbed()
-    started = time.monotonic()
-    with pytest.raises(OwnershipConflict):
-        _reserve_waiting_out_browse_reconcile(booting, [root, boot], wait_s=wait_s)
-    assert time.monotonic() - started >= wait_s
-    assert booting.gaps and min(booting.gaps) >= 0.01, booting.gaps  # backed off, never spun
-    assert not booting.owns(root)
+    monkeypatch.setattr(runtime_ownership, "time", clock)  # runtime_ownership's clock alone
+    try:
+        with pytest.raises(OwnershipConflict):
+            runtime_ownership.reserve_waiting_out_transient_holders(
+                booting, [root, boot], wait_s=wait_s, cancel=_ModeledCancel(clock, wait_s + 1))
+    finally:
+        booting.close()
+    assert clock.monotonic() >= wait_s  # refused at/after the original deadline
+    assert clock.waits and all(w > 0 for w in clock.waits)  # waited between attempts, never spun
+    assert not booting.owns(root) and not booting.owns(boot)  # the refusal leaked no grant
 
 
 class _HotServeRunner(GatewayProfileReconcileMixin):

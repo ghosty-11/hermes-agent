@@ -149,7 +149,7 @@ for each tool_call in response.tool_calls:
 
 ### Agent-Level Tools
 
-Some tools are intercepted by `agent/tool_executor.py` (called from `agent/conversation_loop.py`) *before* reaching `handle_function_call()`:
+Some tools are intercepted by `agent/tool_executor/__init__.py` (called from `agent/conversation_loop.py`) *before* reaching `handle_function_call()`:
 
 | Tool | Why intercepted |
 |------|--------------------|
@@ -215,7 +215,7 @@ The fallback system also covers auxiliary tasks independently — vision, compre
 ### Session Persistence
 
 After each turn:
-- Messages are saved to the session store (SQLite via `hermes_state.py`)
+- Messages are saved to the session store (SQLite through the storage interface in `persistence/`)
 - Memory changes are flushed to `MEMORY.md` / `USER.md`
 - The session can be resumed later via `/resume` or `hermes chat --resume`
 
@@ -226,7 +226,8 @@ After each turn:
 | `run_agent.py` | `AIAgent` facade — public entry points; loop and turn phases live in `agent/` |
 | `agent/conversation_loop.py` | The agent loop (`run_conversation()` body) |
 | `agent/turn_*.py` | Turn phases: iteration_prep, api_call, api_error, overflow, truncation, recovery |
-| `agent/tool_executor.py` | Tool-call execution and agent-level tool interception |
+| `agent/tool_executor/__init__.py` | Tool-call execution and agent-level tool interception |
+| `agent/tool_executor/sequential.py` | Quiet-mode presentation and sequential dispatch policy |
 | `agent/prompt_builder.py` | System prompt assembly from memory, skills, context files, personality |
 | `agent/context_engine.py` | ContextEngine ABC — pluggable context management |
 | `agent/context_compressor.py` | Default engine — lossy summarization algorithm |

@@ -12,7 +12,8 @@ Contracts:
   (success, empty ``delivered_text``, no message id) -> no carriage, reason surfaced;
   media-only -> media; refused send -> failure with error; streamed turn -> text with the
 - The adapter finalizer hands the outcome to the gateway's ``record_turn_delivery``, which
-  writes it through ``SessionDB.record_message_delivery`` on the event's stamped address.
+  writes it through the session db's ``messages`` repository ``record_message_delivery`` on the
+  event's stamped address.
 """
 
 from __future__ import annotations

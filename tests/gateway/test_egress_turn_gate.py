@@ -17,6 +17,9 @@ from gateway.run_turn_runner import TurnRunner
 from gateway.session import SessionSource
 from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
 from gateway.turn_refusals import begin_turn, refused
+from persistence_assembly import profile_scope, store_location
+from tests.fixtures.storage_holder import raw_holder
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 CHAT = "C1"
@@ -34,7 +37,7 @@ def isolated_home(tmp_path, monkeypatch):
     from gateway.platforms import base
     monkeypatch.setattr(base, "_HERMES_ROOT", home)
     monkeypatch.setattr(base, "_media_delivery_allowed_roots", lambda: [tmp_path])
-    monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "state.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=home))
     monkeypatch.setattr(dl, "_owner_stamp", lambda: (os.getpid(), 202))
     monkeypatch.setattr(dl, "ledger_enabled", lambda config=None: True)
 
@@ -81,6 +84,11 @@ def event():
     return MessageEvent(text="question", message_type=MessageType.TEXT,
                         source=SessionSource(platform=Platform.SLACK, chat_id=CHAT, chat_type="channel"),
                         message_id="inbound-1")
+
+
+def _holder():
+    """The holder of the ledger's store, for rows the tests read or force by hand."""
+    return raw_holder(storage_handle(dl._scope().profile_dir))
 
 
 def progress(adapter):
@@ -269,7 +277,7 @@ async def test_declined_owner_settles_ledger_without_transport_and_cannot_be_ado
     store = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
     if store._db is not None:
         store._db.close()
-    store._db = SessionDB(db_path=dl._db_path())
+    store._db = SessionDB(db_path=store_location(dl._scope()))
     gateway = object.__new__(GatewayRunner)
     gateway.session_store = store
     gateway.adapters = {Platform.SLACK: adapter}
@@ -292,7 +300,7 @@ async def test_declined_owner_settles_ledger_without_transport_and_cannot_be_ado
     adapter._active_sessions[entry.session_key] = asyncio.Event()
     try:
         await adapter._process_message_background(current, entry.session_key)
-        with dl._connect() as conn:
+        with _holder()._read_ctx() as conn:
             states = [row[0] for row in conn.execute("SELECT state FROM delivery_obligations")]
         assert states == ["declined"]
         assert adapter.calls == []
@@ -300,7 +308,7 @@ async def test_declined_owner_settles_ledger_without_transport_and_cannot_be_ado
         with store._lock:
             store._set_turn_marker_locked(entry.session_key, entry, token, started_at)
         await gateway._recover_unclean_sessions()
-        with dl._connect() as conn:
+        with _holder()._read_ctx() as conn:
             assert [row[0] for row in conn.execute("SELECT state FROM delivery_obligations")] == ["declined"]
         assert adapter.calls == []
     finally:

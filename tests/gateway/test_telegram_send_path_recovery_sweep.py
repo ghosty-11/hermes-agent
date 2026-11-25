@@ -7,6 +7,8 @@ import pytest
 from gateway.config import PlatformConfig
 from plugins.platforms.telegram import telegram_send_path_recovery as recovery
 from plugins.platforms.telegram.adapter import TelegramAdapter
+from tests.fixtures.storage_holder import raw_holder
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 class _Runner:
@@ -87,7 +89,6 @@ async def test_a_refusal_whose_failed_row_lands_after_recovery_is_still_swept(tm
     """The edge's sweep runs while ``_send_with_retry`` still holds the delivery-failure notice open;
     the ``failed`` row written after that sweep must re-arm it (healthy polling has no second edge)."""
     import gateway.delivery_ledger as ledger
-    import sqlite3
     from gateway.config import Platform
     from gateway.platforms.base import SendResult
     from gateway.session import SessionSource
@@ -95,8 +96,7 @@ async def test_a_refusal_whose_failed_row_lands_after_recovery_is_still_swept(tm
 
     runner = _Runner()
     adapter, generation = _degraded_adapter(runner)
-    db_path = tmp_path / "state.db"
-    monkeypatch.setattr(ledger, "_db_path", lambda: db_path)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))  # the ledger opens the launch home's store
     monkeypatch.setattr(ledger, "ledger_enabled", lambda *_: True)
     notice_open, release_notice = asyncio.Event(), asyncio.Event()
 
@@ -111,21 +111,23 @@ async def test_a_refusal_whose_failed_row_lands_after_recovery_is_still_swept(tm
 
     final = asyncio.ensure_future(adapter.send_final_ledgered(event, "sk", "answer", {}, reply_to=None))
     await notice_open.wait()
-    with sqlite3.connect(db_path) as conn:
-        assert conn.execute(
+    with raw_holder(storage_handle(ledger._scope().profile_dir))._read_ctx() as conn:
+        row = conn.execute(
             "SELECT state FROM delivery_obligations WHERE obligation_id=?", (obligation_id,)
-        ).fetchone() == ("attempting",)
+        ).fetchone()
+    assert tuple(row) == ("attempting",)
     assert adapter._record_polling_progress(generation)
     await _drain(adapter)
     assert runner.sweeps == [("telegram", "work")]  # ran before the row existed
 
     release_notice.set()
     await final
-    with sqlite3.connect(db_path) as conn:
-        assert conn.execute(
+    with raw_holder(storage_handle(ledger._scope().profile_dir))._read_ctx() as conn:
+        row = conn.execute(
             "SELECT state, last_error, content FROM delivery_obligations WHERE obligation_id=?",
             (obligation_id,),
-        ).fetchone() == ("failed", "send_path_degraded", "answer")
+        ).fetchone()
+    assert tuple(row) == ("failed", "send_path_degraded", "answer")
     await _drain(adapter)
     assert runner.sweeps == [("telegram", "work"), ("telegram", "work")]
 
@@ -145,7 +147,7 @@ async def test_stopping_a_profile_mid_recovery_leaves_no_reply_stranded(tmp_path
     from gateway.config import Platform
     from gateway.run import GatewayRunner
 
-    monkeypatch.setattr(ledger, "_db_path", lambda: tmp_path / "state.db")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))  # the ledger opens the launch home's store
     monkeypatch.setattr(ledger, "ledger_enabled", lambda config=None: True)
     for oid in ("ob-1", "ob-2", "ob-3"):
         ledger.record_obligation(obligation_id=oid, session_key=f"agent:work:telegram:dm:{oid}",
@@ -195,7 +197,8 @@ async def test_stopping_a_profile_mid_recovery_leaves_no_reply_stranded(tmp_path
 
     # The profile starts again and its next sweep runs.
     assert await runner._redeliver_failed_obligations_for_platform(Platform.TELEGRAM, profile="work") == 3
-    states = {oid: ledger._connect().execute(
-        "SELECT state FROM delivery_obligations WHERE obligation_id=?", (oid,)).fetchone()[0]
-        for oid in ("ob-1", "ob-2", "ob-3")}
+    with raw_holder(storage_handle(ledger._scope().profile_dir))._read_ctx() as conn:
+        states = {oid: conn.execute(
+            "SELECT state FROM delivery_obligations WHERE obligation_id=?", (oid,)).fetchone()[0]
+            for oid in ("ob-1", "ob-2", "ob-3")}
     assert states == {"ob-1": "delivered", "ob-2": "delivered", "ob-3": "delivered"}

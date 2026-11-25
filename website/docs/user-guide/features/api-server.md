@@ -407,13 +407,19 @@ The same request fields are accepted on:
 - `POST /api/sessions/{session_id}/chat`
 - `POST /api/sessions/{session_id}/chat/stream`
 
-Precedence is deterministic:
+Ordinary requests use this precedence:
 
-1. Session `/model` override, if that session already has one
-2. A static `gateway.platforms.api_server.model_routes` mapping selected when
+1. A confirmed session model lock
+2. Session `/model` override, if that session already has one
+3. The session's persisted model selection
+4. A static `gateway.platforms.api_server.model_routes` mapping selected when
    the request's `model` is a configured route alias
-3. Direct request `model` / `provider` when no route alias matches
-4. Global gateway config / environment defaults
+5. Direct request `model` / `provider` when no route alias matches
+6. Global gateway config / environment defaults
+
+A confirmed lock fails closed if its provider cannot be resolved; it never falls
+back to another provider's credentials. Strict runs pin their explicitly requested
+model/provider pair instead of substituting a session override or historical model.
 
 `model_options` stays request-scoped regardless of which model/provider wins.
 If a request sends a `provider` that conflicts with a configured `model_routes`
@@ -493,6 +499,13 @@ draining or retiring, or when the state database stays locked past the write tim
 and the run controls answer HTTP 503 (`runtime_draining` or `storage_unavailable`) with `Retry-After`;
 a malformed control body answers 400 `invalid_params`; ownership, generation and identity refusals
 stay 409.
+
+Strict requests (`input.type: "hermes.strict_run.v1"`) read and write confirmed
+model locks through the active profile's persistence interface. A confirmed lock
+for another model/provider rejects the request with HTTP 409
+`model_lock_conflict` before a run or inference begins. If the effective session
+cannot confirm its required lock, the run fails with `model_lock_unconfirmed`
+before inference.
 
 When `session_id` identifies an existing Hermes session and no explicit
 `conversation_history` or `previous_response_id` is supplied, the run loads
@@ -724,7 +737,7 @@ External UIs can manage Hermes sessions over REST without standing up the dashbo
 | `PATCH` | `/api/sessions/{id}` | Update title or `end_reason` |
 | `DELETE` | `/api/sessions/{id}` | Delete a session |
 | `GET` | `/api/sessions/{id}/messages` | Message history for a session. `include_compacted=true` also returns the turns a context compaction archived (default: live transcript only). `inline_images=false` renders image attachments as `[image]` placeholders instead of inline data URIs — the transcript travels in kilobytes, for clients reading over a network |
-| `POST` | `/api/sessions/{id}/fork` | Branch the session via `SessionDB` lineage (matches CLI `/branch` semantics) |
+| `POST` | `/api/sessions/{id}/fork` | Branch the session via the session store's lineage (matches CLI `/branch` semantics) |
 | `POST` | `/api/sessions/{id}/chat` | Run one synchronous agent turn |
 | `POST` | `/api/sessions/{id}/chat/stream` | SSE wrapper over a single turn — emits `assistant.delta`, `assistant.commentary` (mid-turn commentary: `message_id`, `text`, `already_streamed`; never folded into `assistant.completed`), `tool.started`, `tool.completed`, `tool.failed` (a tool that finished with an error), then a terminal `run.completed` / `run.failed` / `run.cancelled` event that matches how the turn ended (see [Terminal run status](../../developer-guide/programmatic-integration.md#terminal-run-status)) |
 

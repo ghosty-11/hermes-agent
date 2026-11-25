@@ -39,7 +39,8 @@ import pytest
 import hermes_yaml as yaml
 
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, open_persistence_reader, profile_scope
+from tests.fixtures.storage_seed import seed_messages, seed_session
 from hermes_cli import plugins
 from hermes_cli.middleware import apply_llm_request_middleware, apply_tool_request_middleware
 from hermes_cli.plugins import PluginManager
@@ -219,19 +220,20 @@ class TestHolographicProviderResolution:
 
 def _seed(db):
     """s_root (compression ancestor) <- s_current; s_foreign is another conversation."""
-    db.create_session("s_root", source="cli")
-    db.append_message("s_root", role="user", content="wombat kumquat harvest planning")
-    db.append_message("s_root", role="assistant", content="wombat kumquat rows mapped")
-    db.end_session("s_root", "compression")
-    db.create_session("s_current", source="cli", parent_session_id="s_root")
-    db.append_message("s_current", role="user", content="wombat lantern fish question")
-    db.create_session("s_foreign", source="cli")
-    db.append_message("s_foreign", role="user", content="wombat zeppelin ticket refund please")
+    seed_session(db, "s_root", "cli")
+    seed_messages(db, "s_root", {"role": "user", "content": "wombat kumquat harvest planning"})
+    seed_messages(db, "s_root", {"role": "assistant", "content": "wombat kumquat rows mapped"})
+    db.sessions.end("s_root", "compression")
+    seed_session(db, "s_current", "cli", parent_session_id="s_root")
+    seed_messages(db, "s_current", {"role": "user", "content": "wombat lantern fish question"})
+    seed_session(db, "s_foreign", "cli")
+    seed_messages(db, "s_foreign", {"role": "user", "content": "wombat zeppelin ticket refund please"})
 
 
 @pytest.fixture
 def db(tmp_path):
-    return SessionDB(tmp_path / "state.db")
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as handle:
+        yield handle
 
 
 @pytest.fixture
@@ -267,7 +269,7 @@ class TestCompanionCrossProfileBoundary:
         companion()
         attempts = []
 
-        def refuse_foreign_open(profile):
+        def refuse_foreign_open(profile, handles):
             attempts.append(profile)
             raise AssertionError(
                 f"foreign profile '{profile}' state.db opened before the companion refusal")
@@ -275,7 +277,8 @@ class TestCompanionCrossProfileBoundary:
         monkeypatch.setattr(sst, "_resolve_profile_db", refuse_foreign_open)
 
         result = json.loads(session_search(
-            db=db, current_session_id="s_current", profile="operator", session_id="s_other"))
+            db=db, persistence=db, current_session_id="s_current",
+            profile="operator", session_id="s_other"))
 
         assert result["success"] is False
         assert "cross-profile" in result["error"], result["error"]
@@ -287,7 +290,7 @@ class TestCompanionCrossProfileBoundary:
         companion()
         attempts = []
 
-        def refuse_foreign_open(profile):
+        def refuse_foreign_open(profile, handles):
             attempts.append(profile)
             raise AssertionError(
                 f"foreign profile '{profile}' state.db opened before the companion refusal")
@@ -295,7 +298,8 @@ class TestCompanionCrossProfileBoundary:
         monkeypatch.setattr(sst, "_resolve_profile_db", refuse_foreign_open)
 
         result = json.loads(session_search(
-            db=db, current_session_id="s_current", session_id="@session:operator/s_other"))
+            db=db, persistence=db, current_session_id="s_current",
+            session_id="@session:operator/s_other"))
 
         assert result["success"] is False
         assert "cross-profile" in result["error"], result["error"]
@@ -306,24 +310,33 @@ class TestCompanionCrossProfileBoundary:
         """Off the restricted surface a cross-profile discovery must return the foreign
         conversation's known message, resolve the named profile through exactly one
         path, and leave no foreign handle open behind the call."""
-        monkeypatch.setattr(sst, "_profile_restricted", lambda: False)
-        other = SessionDB(tmp_path / "other-state.db")
-        other.create_session("s_other", source="cli")
-        other.append_message("s_other", role="user", content="wombat zeppelin ticket refund confirmed")
-        opens = []
+        from contextlib import contextmanager
 
-        def record_foreign_open(profile):
+        monkeypatch.setattr(sst, "_profile_restricted", lambda: False)
+        other_home = tmp_path / "other"
+        with open_persistence(profile_scope(home=other_home), eager=True) as other:
+            seed_session(other, "s_other", "cli")
+            seed_messages(other, "s_other",
+                          {"role": "user", "content": "wombat zeppelin ticket refund confirmed"})
+        opens = []
+        closed = []
+
+        @contextmanager
+        def tracked_reader(target):
+            with open_persistence_reader(target) as reader:
+                yield reader
+            closed.append(True)
+
+        def record_foreign_open(profile, handles):
             opens.append(profile)
-            return other
+            return handles.enter_context(tracked_reader(other_home))
 
         monkeypatch.setattr(sst, "_resolve_profile_db", record_foreign_open)
-        try:
-            result = json.loads(session_search(db=db, query="zeppelin", profile="companion"))
-            assert result["success"] is True
-            assert result["count"] >= 1
-            assert [entry["session_id"] for entry in result["results"]] == ["s_other"]
-            assert "zeppelin" in json.dumps(result["results"]).lower()
-            assert opens == ["companion"]
-            assert other._conn is None, "session_search must close the foreign DB it opened"
-        finally:
-            other.close()  # idempotent; the sweep owns any leak this test exposes
+        result = json.loads(session_search(
+            db=db, persistence=db, query="zeppelin", profile="companion"))
+        assert result["success"] is True
+        assert result["count"] >= 1
+        assert [entry["session_id"] for entry in result["results"]] == ["s_other"]
+        assert "zeppelin" in json.dumps(result["results"]).lower()
+        assert opens == ["companion"]
+        assert closed == [True], "session_search must close the foreign reader it opened"

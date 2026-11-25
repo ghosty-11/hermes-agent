@@ -13,13 +13,22 @@ from gateway.delivery_handoff import delivery_handoff_from_receipt
 from gateway.platforms.base import SendResult
 from plugins.platforms.discord.adapter import DiscordAdapter
 
+from persistence_assembly import profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+
+
+def _holder():
+    """The holder of the ledger's store, for rows the tests read or force by hand."""
+    return raw_holder(storage_handle(dl._scope().profile_dir))
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reject_followup", [False, True])
 async def test_forum_followup_retains_warning_contract_without_parent_replay(
     reject_followup, tmp_path, monkeypatch,
 ):
-    monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "state.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=tmp_path))
     adapter = DiscordAdapter(PlatformConfig(enabled=True, token="***"))
     adapter.MAX_MESSAGE_LENGTH = 160
     content = "forum word " * 55
@@ -76,10 +85,11 @@ async def test_forum_followup_retains_warning_contract_without_parent_replay(
     assert owner.owed == ""
     assert dl.finalize_delivery(
         oid, success=owner.complete, turn_receipt=owner.to_record())
-    with dl._connect() as conn:
-        assert conn.execute(
+    with _holder()._read_ctx() as conn:
+        row = conn.execute(
             "SELECT state, chat_id, thread_id FROM delivery_obligations WHERE obligation_id=?",
-            (oid,)).fetchone() == ("delivered", "666", None)
+            (oid,)).fetchone()
+    assert tuple(row) == ("delivered", "666", None)
     assert dl.sweep_recoverable(now=time.time() + 60) == []
     assert dl.sweep_failed_for_runtime("discord", now=time.time() + 60) == []
     assert posts == [chunks[0]]

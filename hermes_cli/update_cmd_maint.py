@@ -120,11 +120,13 @@ def _print_fts_optimize_available_notice() -> None:
 
     try:
         from hermes_constants import get_hermes_home
-        from hermes_state import SessionDB
+        from persistence.core.admin import AdminUnsupported
+        from persistence_assembly import open_store_admin, profile_scope, store_location
     except Exception:
         return
-    db_path = get_hermes_home() / "state.db"
-    if not db_path.exists():
+    scope = profile_scope(home=get_hermes_home())
+    db_path = store_location(scope)
+    if db_path is None or not db_path.exists():
         return
     try:
         size_gb = db_path.stat().st_size / (1024 ** 3)
@@ -133,33 +135,16 @@ def _print_fts_optimize_available_notice() -> None:
     # Small DBs: the win isn't worth the nag.
     if size_gb < 0.5:
         return
-    db = None
-    legacy_inline = False
-    drift: list[str] = []
     try:
-        db = SessionDB(db_path=db_path, read_only=True)
-        # read_only opens skip schema init; probe the stored layout directly.
-        from hermes_state_fts import fts_layout_drift
-        drift = fts_layout_drift(db._conn)
-        legacy_inline = db._db_has_legacy_inline_fts(db._conn)
-        # Interrupted optimize-storage: v23 table shape but backfill markers / trash
-        # tables remain. Re-running resumes it, so offer the command again.
-        interrupted = bool(
-            db._conn.execute(
-                "SELECT 1 FROM state_meta "
-                "WHERE key = 'fts_rebuild_high_water' LIMIT 1"
-            ).fetchone()
-            or db._conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
-                "AND name LIKE 'fts\\_v22\\_trash\\_%' ESCAPE '\\' LIMIT 1"
-            ).fetchone()
-        )
+        admin = open_store_admin(scope)
+        if isinstance(admin, AdminUnsupported):
+            return
+        # One read-only probe of the stored layout; an interrupted optimize-storage (v23 table shape but
+        # backfill markers / trash tables remain) resumes on a re-run, so the command is offered again.
+        notice = admin.fts_storage_notice()
     except Exception:
         return
-    finally:
-        if db is not None:
-            with suppress(Exception):
-                db.close()
+    drift, legacy_inline, interrupted = notice["drift"], notice["legacy_inline"], notice["interrupted"]
     if not drift and not interrupted:
         return  # current layout already present (fresh/optimized)
 
@@ -434,17 +419,34 @@ def _restore_state_db_from_snapshot(state_path: Path, snap_state: Path, *, home:
     return bool(restored.get("valid"))
 
 
+def _state_db_path_present(path: Path | None, *, strict: bool) -> bool:
+    """File-presence policy shared by the state-db guard's targets.
+
+    ``None`` means absent. Under *strict*, presence is probed with ``stat`` and
+    only ``FileNotFoundError`` counts as absent — any other error propagates to
+    the caller's outer strict wrapper. Non-strict keeps ``Path.exists()``
+    semantics.
+    """
+    if path is None:
+        return False
+    if strict:
+        try:
+            path.stat()
+        except FileNotFoundError:
+            return False
+        return True
+    return path.exists()
+
+
 def _verify_and_restore_one_state_db(home: Path, *, label: str, strict: bool = False) -> None:
     """Integrity check and restore for one home; strict callers require recovery."""
     try:
         from hermes_cli.backup import _quick_snapshot_root, verify_sqlite_integrity
-        state_path = home / "state.db"
-        if strict:
-            try:
-                state_path.stat()
-            except FileNotFoundError:
-                return
-        elif not state_path.exists():
+        from persistence_assembly import profile_scope, store_location
+        state_path = store_location(profile_scope(home=home))
+        if state_path is None:
+            return
+        if not _state_db_path_present(state_path, strict=strict):
             return
         ok = verify_sqlite_integrity(state_path, check_header=True, run_pragma=True)
         if ok.get("valid"):
@@ -453,14 +455,10 @@ def _verify_and_restore_one_state_db(home: Path, *, label: str, strict: bool = F
         print()
         print(f"⚠ state.db is corrupted after update ({label}): " + ok.get("message", "unknown error"))
         snap_root = _quick_snapshot_root(home)
-        if strict:
-            try:
-                snap_root.stat()
-            except FileNotFoundError:
-                print("  ⚠ No pre-update snapshot for this home")
-                raise RuntimeError("No pre-update state.db snapshot")
-        elif not snap_root.exists():
+        if not _state_db_path_present(snap_root, strict=strict):
             print("  ⚠ No pre-update snapshot for this home")
+            if strict:
+                raise RuntimeError("No pre-update state.db snapshot")
             return
         for snap_dir in sorted(snap_root.iterdir(), reverse=True):
             if strict:
@@ -470,12 +468,7 @@ def _verify_and_restore_one_state_db(home: Path, *, label: str, strict: bool = F
             elif not snap_dir.is_dir():
                 continue
             snap_state = snap_dir / "state.db"
-            if strict:
-                try:
-                    snap_state.stat()
-                except FileNotFoundError:
-                    continue
-            elif not snap_state.exists():
+            if not _state_db_path_present(snap_state, strict=strict):
                 continue
             if not verify_sqlite_integrity(snap_state, check_header=True, run_pragma=True).get("valid"):
                 continue
@@ -680,8 +673,9 @@ def _verify_state_db_after_snapshot(snapshot_id: str) -> None:
     gateway, Windows filter driver) can corrupt it and we'd otherwise exit 0 silently."""
     from hermes_cli.backup import _quick_snapshot_root, verify_sqlite_integrity
     from hermes_cli.config import get_hermes_home
-    _src_path = get_hermes_home() / "state.db"
-    if not _src_path.exists():
+    from persistence_assembly import profile_scope, store_location
+    _src_path = store_location(profile_scope(home=get_hermes_home()))
+    if _src_path is None or not _src_path.exists():
         return
     _integrity = verify_sqlite_integrity(
         _src_path, check_header=True, run_pragma=True, max_bytes=_PRE_UPDATE_SNAPSHOT_MAX_FILE_SIZE,
@@ -958,7 +952,7 @@ def _install_default_tools_after_update() -> None:
 
 def _print_checkpoint_footprint_notice() -> None:
     """Surface a GB-scale /rollback store the user may not know is on (see the helper's docstring)."""
-    from tools.checkpoint_maintenance import checkpoint_footprint_notice
+    from agent.checkpoints.maintenance import checkpoint_footprint_notice
     notice = checkpoint_footprint_notice()
     if notice:
         print(f"\n\033[1;33mℹ  {notice}\033[0m")

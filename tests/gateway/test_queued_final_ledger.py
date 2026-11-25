@@ -32,6 +32,10 @@ from gateway import delivery_ledger as dl
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.turn_context import TurnContext
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from persistence_assembly import profile_scope
 
 SESSION_KEY = "agent:main:telegram:dm:5230977008"
 TOPIC_SESSION_KEY = "agent:main:telegram:group:-1001:topic:7"
@@ -44,7 +48,7 @@ TEXT = "**Yes.** I would make room for one island trip and one Balkan trip."
 def _fresh_db(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
     home.mkdir()
-    monkeypatch.setattr(dl, "_db_path", lambda: home / "state.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=home))
     monkeypatch.setattr(dl, "_owner_stamp", lambda: (os.getpid(), 202))
     monkeypatch.setattr(dl, "ledger_enabled", lambda config=None: True)
     yield
@@ -54,8 +58,15 @@ _COLUMNS = ("obligation_id", "session_key", "state", "attempts", "last_error", "
             "platform")
 
 
+def _holder():
+    """The holder of the ledger's store, for rows the tests read or force by hand."""
+    return raw_holder(storage_handle(dl._scope().profile_dir))
+
+
 def _rows():
-    with dl._connect() as conn:
+    with _holder()._read_ctx() as conn:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'delivery_obligations'").fetchone() is None:
+            return []  # the ledger creates its table on its first use of the store
         cur = conn.execute(f"SELECT {', '.join(_COLUMNS)} FROM delivery_obligations")
         return [dict(zip(_COLUMNS, r)) for r in cur.fetchall()]
 
@@ -342,7 +353,6 @@ async def test_ephemeral_delete_targets_the_adapter_that_sent_the_final(tmp_path
 
 @pytest.mark.asyncio
 async def test_queued_stream_handoff_preserves_gif_and_original_identity():
-    from contextlib import closing
     from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
 
     adapter = _telegram_adapter()
@@ -369,15 +379,14 @@ async def test_queued_stream_handoff_preserves_gif_and_original_identity():
     await consumer._send_fallback_final("Hello")
     await _deliver(adapter, text="Hello", stream_consumer=consumer)
     assert visible == ["Hello", gif]
-    with closing(dl._connect()) as conn:
+    with _holder()._read_ctx() as conn:
         rows = conn.execute(
             "SELECT content,original_content,state FROM delivery_obligations").fetchall()
-    assert rows == [(gif, "Hello", "delivered")]
+    assert [tuple(row) for row in rows] == [(gif, "Hello", "delivered")]
 
 
 @pytest.mark.asyncio
 async def test_queued_partial_rebases_owed_tail_without_ordinary_replay():
-    from contextlib import closing
     from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
 
     adapter = _telegram_adapter()
@@ -421,10 +430,10 @@ async def test_queued_partial_rebases_owed_tail_without_ordinary_replay():
     assert consumer.delivery_handoff_for_final("Hello plus").result.raw_response["remaining_content"] == " plus\nB"
     assert adapter.edit_message.await_count == 0
     assert visible == [final, gif + "\nA\nB"]
-    with closing(dl._connect()) as conn:
+    with _holder()._read_ctx() as conn:
         rows = conn.execute(
             "SELECT content,original_content,state FROM delivery_obligations").fetchall()
-    assert rows == [("B", final, "failed")]
+    assert [tuple(row) for row in rows] == [("B", final, "failed")]
 
 
 @pytest.mark.asyncio
@@ -449,11 +458,10 @@ async def test_queued_handoff_on_plain_adapter_sends_only_owed_content():
 
 
 @pytest.mark.asyncio
-async def test_ambiguous_first_reply_is_durable_before_successful_recursive_followup(tmp_path):
+async def test_ambiguous_first_reply_is_durable_before_successful_recursive_followup():
     from gateway.platforms.event import MessageEvent
     from gateway.run import GatewayRunner
     from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
-    from hermes_state import SessionDB
 
     first, second = "First answer", "Second answer"
     url = "https://example.test/owed.gif"
@@ -472,12 +480,11 @@ async def test_ambiguous_first_reply_is_durable_before_successful_recursive_foll
     consumer = GatewayStreamConsumer(adapter, CHAT, StreamConsumerConfig(cursor=""))
     consumer._stream_ledger = first
     await consumer._first_send(first, finalize=False)
-    db = SessionDB(db_path=tmp_path / "chain.db")
+    db = storage_handle(dl._scope().profile_dir)
     try:
-        sid = db.create_session("chain", "test")
-        db.append_message(sid, "user", "first question")
-        db.append_message(sid, "assistant", first)
-        first_row = db.get_messages_as_conversation(sid, include_row_ids=True)[-1]["_row_id"]
+        sid = seed_session(db, "chain", "test")
+        first_row = seed_messages(db, sid, {"role": "user", "content": "first question"},
+                                  {"role": "assistant", "content": first})[-1]
         first_result = {"final_response": first, "turn_id": "first-turn",
                         "messages": [{"role": "assistant", "content": first, "_row_id": first_row}]}
         runner = _runner()
@@ -497,11 +504,11 @@ async def test_ambiguous_first_reply_is_durable_before_successful_recursive_foll
         async def successful_followup(**kwargs):
             # The first turn cannot rely on a handoff attached to the return value:
             # recursion replaces that value with the second turn's result.
-            first_delivery = db.get_messages_as_conversation(sid)[-1]["display_metadata"]["delivery"]
+            first_delivery = db.messages.read_transcript(sid)[-1].display_metadata["delivery"]
             assert first_delivery["disposition"] == "failure"
             assert first_delivery["error"]
             assert first_delivery["message_ids"] == []
-            with dl._connect() as conn:
+            with _holder()._read_ctx() as conn:
                 first_obligation = conn.execute(
                     "SELECT obligation_id,content,original_content,state FROM delivery_obligations"
                 ).fetchone()
@@ -510,9 +517,8 @@ async def test_ambiguous_first_reply_is_durable_before_successful_recursive_foll
                 first + "\n" + url, first, "failed")
             assert wire == [first]
 
-            db.append_message(sid, "user", "follow-up")
-            db.append_message(sid, "assistant", second)
-            second_row = db.get_messages_as_conversation(sid, include_row_ids=True)[-1]["_row_id"]
+            second_row = seed_messages(db, sid, {"role": "user", "content": "follow-up"},
+                                       {"role": "assistant", "content": second})[-1]
             event = MessageEvent(text="follow-up", source=_source(),
                                  message_id="next-inbound", ledger_message_id="next-inbound")
             event.turn_delivery_address = {
@@ -531,14 +537,14 @@ async def test_ambiguous_first_reply_is_durable_before_successful_recursive_foll
         assert merged["final_response"] == second
         assert wire == [first, second]
         deliveries = [
-            message["display_metadata"]["delivery"]
-            for message in db.get_messages_as_conversation(sid) if message["role"] == "assistant"]
+            row.display_metadata["delivery"]
+            for row in db.messages.read_transcript(sid) if row.role == "assistant"]
         assert deliveries[0]["disposition"] == "failure"
         assert deliveries[0]["error"]
         assert deliveries[0]["message_ids"] == []
         assert deliveries[1]["text"] == second
         assert deliveries[1]["message_ids"] == ["second-id"]
-        with dl._connect() as conn:
+        with _holder()._read_ctx() as conn:
             rows = conn.execute(
                 "SELECT obligation_id,content,original_content,state FROM delivery_obligations"
             ).fetchall()
@@ -553,12 +559,9 @@ async def test_ambiguous_first_reply_is_durable_before_successful_recursive_foll
 
 
 @pytest.mark.asyncio
-async def test_queued_raised_timeout_keeps_head_and_one_original_bracket_before_recursion(
-    tmp_path,
-):
+async def test_queued_raised_timeout_keeps_head_and_one_original_bracket_before_recursion():
     from gateway.run import GatewayRunner
     from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
-    from hermes_state import AsyncSessionDB, SessionDB
 
     head, final = "Acknowledged head", "Acknowledged head with tail"
     tail = final[len(head):]
@@ -576,16 +579,15 @@ async def test_queued_raised_timeout_keeps_head_and_one_original_bracket_before_
     adapter.send = transport
     consumer = GatewayStreamConsumer(adapter, CHAT, StreamConsumerConfig(cursor=""))
     assert await consumer._first_send(head, finalize=False)
-    db = SessionDB(db_path=tmp_path / "queued-raised.db")
+    db = storage_handle(dl._scope().profile_dir)
     try:
-        sid = db.create_session("queued-raised", "test")
-        db.append_message(sid, "user", "question")
-        db.append_message(sid, "assistant", final)
-        row_id = db.get_messages_as_conversation(sid, include_row_ids=True)[-1]["_row_id"]
+        sid = seed_session(db, "queued-raised", "test")
+        row_id = seed_messages(db, sid, {"role": "user", "content": "question"},
+                               {"role": "assistant", "content": final})[-1]
         result = {"final_response": final, "turn_id": "queued-raised",
                   "messages": [{"role": "assistant", "content": final, "_row_id": row_id}]}
         runner = _runner()
-        runner._session_db = AsyncSessionDB(db)
+        runner._session_db = db
         runner._pop_post_delivery_callback = lambda *_args: None
         runner._delivery_adapter_for = lambda source: adapter
         adapter.gateway_runner = runner
@@ -596,11 +598,11 @@ async def test_queued_raised_timeout_keeps_head_and_one_original_bracket_before_
             inbound_message_id=INBOUND_ID, run_generation=1)
         await runner._run_agent_deliver_first_response(ctx, adapter, result, result, None)
         assert wire == [head, tail]
-        delivery = db.get_messages_as_conversation(sid)[-1]["display_metadata"]["delivery"]
+        delivery = db.messages.read_transcript(sid)[-1].display_metadata["delivery"]
         assert delivery["text"] == head
         assert delivery["message_ids"] == ["head-id"]
         assert delivery["partial"] and delivery["error"]
-        with dl._connect() as conn:
+        with _holder()._read_ctx() as conn:
             original = conn.execute(
                 "SELECT obligation_id,content,original_content,state,attempts,last_error "
                 "FROM delivery_obligations").fetchall()
@@ -612,7 +614,7 @@ async def test_queued_raised_timeout_keeps_head_and_one_original_bracket_before_
         assert original[0][5]
         # Recursive dispatch is allowed to replace the first result, not its durable row.
         async def followup(**kwargs):
-            first = db.get_messages_as_conversation(sid)[-1]["display_metadata"]["delivery"]
+            first = db.messages.read_transcript(sid)[-1].display_metadata["delivery"]
             assert first["message_ids"] == ["head-id"] and first["error"]
             return {"final_response": "second turn"}
 
@@ -628,7 +630,7 @@ async def test_queued_raised_timeout_keeps_head_and_one_original_bracket_before_
             ctx, adapter, "follow-up", None, result, result, None)
         assert merged["final_response"] == "second turn"
         assert wire == [head, tail]
-        with dl._connect() as conn:
+        with _holder()._read_ctx() as conn:
             after = conn.execute(
                 "SELECT obligation_id,content,original_content,state,attempts,last_error "
                 "FROM delivery_obligations").fetchall()

@@ -5,6 +5,7 @@ application dependencies or adds the manager's dependencies to that process.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -110,10 +111,22 @@ def _validate(python: Path, env: dict[str, str]) -> str:
     return checked.stderr.strip() or f"exit {checked.returncode}" if checked.returncode else ""
 
 
-# A resolved generation stays leased while children may still be starting from it.
-# Publication and ready lookup use .prepare.lock to exclude collection until leased.
-# A claim-free lookup opens the existing lock without creating state.
-# Keep one lease per generation for this process, including superseded selections.
+@contextmanager
+def _prepare_lock(root: Path, *, timeout: float | None):
+    """Serialize staging and collection of *root*'s generations; yields whether the lock is held."""
+    from pm.filesystem import moved_lock
+
+    with moved_lock(root / ".prepare.lock", root.parent / "locks" / "prepare.lock", timeout=timeout) as held:
+        yield held
+
+
+# Generations this process resolved for a child. The lease is taken under
+# the prepare lock, which the collector also holds, so a publish + `pm gc` between
+# this return and the child's own lease cannot remove the child's generation.
+# It lives as long as this process (one lease per generation, not per call):
+# children may still be starting from an older generation after a newer one
+# is chosen. A claim-free ready lookup opens the existing lock pair without
+# creating state; superseded selections keep their lease too.
 _HELD: dict[Path, Callable[[], None]] = {}
 
 
@@ -132,7 +145,6 @@ def prepare_runtime(uv: Path, python: Path, root: Path, *, offline: bool = False
     Generations are immutable after publication. Failed preparation leaves the
     previous generation intact, including when an old worker is still running.
     """
-    from pm.filesystem import lock_fd
     from pm.lock import _write
     from pm.runtime_stage import stage_runtime  # noqa: TID251
     from pm.worker_operations import private_write_destination
@@ -142,26 +154,35 @@ def prepare_runtime(uv: Path, python: Path, root: Path, *, offline: bool = False
     env = runtime_environment()
     selected = root / "selected.json"
     if not bootstrap:
-        from contextlib import nullcontext
+        from pm.filesystem import _lock_old_path, lock_path
 
+        lock = _lock_old_path(root / ".prepare.lock", timeout=None, create=False)
         try:
-            lock = (root / ".prepare.lock").open("r+b")
-        except FileNotFoundError:
-            lock = None  # No PM-published generation exists without this lock.
-        with lock if lock is not None else nullcontext():
-            if lock is not None:
-                lock_fd(lock.fileno(), wait=True)
+            # The relocated lock, taken only when it already exists (a lookup must
+            # not create state) and only after the in-root one: moved_lock's order.
             try:
-                fact = json.loads(selected.read_text(encoding="utf-8"))
+                relocated = lock_path(
+                    root.parent / "locks" / "prepare.lock", timeout=None, read_only=True)
             except FileNotFoundError:
-                fact = {}
-            if fact.get("inputs") in (identity, _inputs(project, python, as_spelled=True)):
-                environment = root / fact["generation"]
-                executable = _python(environment)
-                if ((environment / "pm-runtime.json").is_file()
-                        and not _validate(executable, env) and executable.is_file()):
-                    _hold_for_children(environment)
-                    return executable
+                relocated = None
+            try:
+                try:
+                    fact = json.loads(selected.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    fact = {}
+                if fact.get("inputs") in (identity, _inputs(project, python, as_spelled=True)):
+                    environment = root / fact["generation"]
+                    executable = _python(environment)
+                    if ((environment / "pm-runtime.json").is_file()
+                            and not _validate(executable, env) and executable.is_file()):
+                        _hold_for_children(environment)
+                        return executable
+            finally:
+                if relocated is not None:
+                    os.close(relocated)
+        finally:
+            if lock is not None and lock >= 0:
+                os.close(lock)
         raise InstallError("pm-runtime", "not installed or outdated and lazy installs are disabled",
                            "run `hermes pm install` to prepare the independent PM runtime")
     if os.name == "posix" and not has_writer_claim() and not (
@@ -169,8 +190,7 @@ def prepare_runtime(uv: Path, python: Path, root: Path, *, offline: bool = False
     ):
         raise RuntimeError("shared PM runtime publication requires a retained writer claim")
     root.mkdir(parents=True, exist_ok=True)
-    with (root / ".prepare.lock").open("a+b") as lock:
-        lock_fd(lock.fileno(), wait=True)
+    with _prepare_lock(root, timeout=None):
         try:
             fact = json.loads(selected.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -212,15 +232,14 @@ def collect_runtime_generations(root: Path) -> list[Path]:
     once every worker launched from it has exited; generations published before leases
     existed stay, as the application collector keeps its own.
     """
-    from pm.filesystem import lock_fd
-    from hermes_cli.runtime_state import leases_held
+    from hermes_cli.runtime_state import collect_lease_dirs, leases_held
 
     generations = root / "generations"
     removed: list[Path] = []
     if not generations.is_dir():
         return removed
-    with (root / ".prepare.lock").open("a+b") as lock:
-        if not lock_fd(lock.fileno(), wait=False):
+    with _prepare_lock(root, timeout=0) as held:
+        if not held:
             return removed  # a stage is in flight; maintenance skips rather than queues
         try:
             selected = json.loads((root / "selected.json").read_text(encoding="utf-8-sig")).get("generation", "")
@@ -234,6 +253,7 @@ def collect_runtime_generations(root: Path) -> list[Path]:
                 continue
             shutil.rmtree(generation)
             removed.append(generation)
+        collect_lease_dirs(root.parent / "leases" / "pm-runtime", generations)
     return removed
 
 

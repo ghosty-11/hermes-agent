@@ -6,7 +6,7 @@ import threading
 from contextlib import contextmanager
 from typing import Any
 
-from gateway import hosted_room_driver as state
+from persistence.gateway.hosted_rooms import HostedTaskIdentity
 from tui_gateway.hosted_room_driver import room_session_title
 
 
@@ -152,7 +152,7 @@ class FakeSessionRPC:
         session_id: str,
         prompt: str,
         source: str,
-        task: state.TaskIdentity,
+        task: HostedTaskIdentity,
         execution_generation: int,
         on_terminal,
         member_id="", attachments=None,

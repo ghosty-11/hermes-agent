@@ -22,7 +22,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from gateway import delivery_ledger as dl
 from gateway.config import PlatformConfig
+from persistence_assembly import profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 def _ensure_discord_mock():
@@ -79,6 +84,11 @@ def _wire_channel(adapter, *, original_msg, send_side_effect=None):
         fetch_channel=AsyncMock(return_value=channel),
     )
     return channel, sends
+
+
+def _holder():
+    """The holder of the ledger's store, for rows the tests read or force by hand."""
+    return raw_holder(storage_handle(dl._scope().profile_dir))
 
 
 # --------------------------------------------------------------------------- #
@@ -319,14 +329,12 @@ class TestPartialMessageContinuationReferences:
 async def test_timeout_during_real_overflow_edit_retains_uncertain_tail_in_final_bracket(
     tmp_path, monkeypatch, retry_timeout,
 ):
-    from gateway import delivery_ledger as dl
     from gateway.config import Platform
     from gateway.platforms.event import MessageEvent
     from gateway.run_turn import GatewayTurnMixin
     from gateway.session import SessionSource
-    from hermes_state import SessionDB
 
-    monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "ledger.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=tmp_path))
     adapter = _make_adapter()
     edited = []
     message = SimpleNamespace(
@@ -363,12 +371,11 @@ async def test_timeout_during_real_overflow_edit_retains_uncertain_tail_in_final
     from gateway.delivery_handoff import delivery_handoff_from_receipt
 
     handoff = delivery_handoff_from_receipt(final, receipt)
-    db = SessionDB(db_path=tmp_path / "session.db")
+    db = storage_handle(dl._scope().profile_dir)
     try:
-        sid = db.create_session("overflow", "test")
-        db.append_message(sid, "user", "question")
-        db.append_message(sid, "assistant", final)
-        row_id = db.get_messages_as_conversation(sid, include_row_ids=True)[-1]["_row_id"]
+        sid = seed_session(db, "overflow", "test")
+        row_id = seed_messages(db, sid, {"role": "user", "content": "question"},
+                               {"role": "assistant", "content": final})[-1]
         runner = GatewayTurnMixin()
         runner._session_db = db
         adapter.gateway_runner = runner
@@ -381,8 +388,8 @@ async def test_timeout_during_real_overflow_edit_retains_uncertain_tail_in_final
         key = "agent:main:discord:channel:555"
         result, _ = await adapter.send_final_ledgered(event, key, final, {}, reply_to=None)
         await adapter._finalize_turn_delivery_record(event, [result])
-        delivery = db.get_messages_as_conversation(sid)[-1]["display_metadata"]["delivery"]
-        with dl._connect() as conn:
+        delivery = db.messages.read_transcript(sid)[-1].display_metadata["delivery"]
+        with _holder()._read_ctx() as conn:
             obligation = conn.execute(
                 "SELECT obligation_id,content,original_content,state FROM delivery_obligations"
             ).fetchone()
@@ -406,14 +413,13 @@ async def test_timeout_during_real_overflow_edit_retains_uncertain_tail_in_final
 async def test_refused_edit_after_cursor_preview_owes_only_model_tail(
     tmp_path, monkeypatch, model, preview, final, attempt, finalize, tail,
 ):
-    from gateway import delivery_ledger as dl
     from gateway.delivery_handoff import StreamDeliveryHandoff
     from gateway.config import Platform
     from gateway.platforms.event import MessageEvent
     from gateway.session import SessionSource
     from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
 
-    monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "ledger.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=tmp_path))
     adapter = _make_adapter()
     edits = []
 
@@ -449,7 +455,7 @@ async def test_refused_edit_after_cursor_preview_owes_only_model_tail(
     assert event._stream_delivery_handoff.result.delivered_text == (
         preview + "\n" + tail if tail else preview)
     assert result.success
-    with dl._connect() as conn:
+    with _holder()._read_ctx() as conn:
         row = conn.execute(
             "SELECT content,original_content,state FROM delivery_obligations").fetchone()
     assert tuple(row) == (tail, final, "delivered")
@@ -458,14 +464,13 @@ async def test_refused_edit_after_cursor_preview_owes_only_model_tail(
 async def test_refused_edit_after_sealed_head_cursor_tail_owes_only_model_suffix(
     tmp_path, monkeypatch,
 ):
-    from gateway import delivery_ledger as dl
     from gateway.config import Platform
     from gateway.delivery_handoff import StreamDeliveryHandoff
     from gateway.platforms.event import MessageEvent
     from gateway.session import SessionSource
     from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig, _Tick
 
-    monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "ledger.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=tmp_path))
     adapter = _make_adapter()
     head_text = "H" * 500
     edits = []
@@ -531,7 +536,7 @@ async def test_refused_edit_after_sealed_head_cursor_tail_owes_only_model_suffix
     assert event._stream_delivery_handoff.result.delivered_text == (
         head_text + "\nTail▉\n plus")
     assert result.success
-    with dl._connect() as conn:
+    with _holder()._read_ctx() as conn:
         row = conn.execute(
             "SELECT content,original_content,state FROM delivery_obligations").fetchone()
     assert tuple(row) == (" plus", final, "delivered")
@@ -540,15 +545,13 @@ async def test_refused_edit_after_sealed_head_cursor_tail_owes_only_model_suffix
 async def test_definitely_refused_edit_sends_only_tail_beside_visible_preview(
     tmp_path, monkeypatch,
 ):
-    from gateway import delivery_ledger as dl
     from gateway.config import Platform
     from gateway.platforms.event import MessageEvent
     from gateway.run_turn import GatewayTurnMixin
     from gateway.session import SessionSource
     from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
-    from hermes_state import SessionDB
 
-    monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "ledger.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=tmp_path))
     adapter = _make_adapter()
     edits = []
 
@@ -564,12 +567,11 @@ async def test_definitely_refused_edit_sends_only_tail_beside_visible_preview(
     consumer._stream_ledger = "Hello plus"
     assert not await consumer._edit_existing("Hello plus", finalize=True, is_turn_final=True, raw_text="Hello plus")
     handoff = consumer.delivery_handoff_for_final("Hello plus")
-    db = SessionDB(db_path=tmp_path / "session.db")
+    db = storage_handle(dl._scope().profile_dir)
     try:
-        sid = db.create_session("refused-edit", "test")
-        db.append_message(sid, "user", "question")
-        db.append_message(sid, "assistant", "Hello plus")
-        row_id = db.get_messages_as_conversation(sid, include_row_ids=True)[-1]["_row_id"]
+        sid = seed_session(db, "refused-edit", "test")
+        row_id = seed_messages(db, sid, {"role": "user", "content": "question"},
+                               {"role": "assistant", "content": "Hello plus"})[-1]
         runner = GatewayTurnMixin()
         runner._session_db = db
         adapter.gateway_runner = runner
@@ -584,8 +586,8 @@ async def test_definitely_refused_edit_sends_only_tail_beside_visible_preview(
         result, _ = await adapter.send_final_ledgered(
             event, "agent:main:discord:channel:555", "Hello plus", {}, reply_to=None)
         await adapter._finalize_turn_delivery_record(event, [result])
-        delivery = db.get_messages_as_conversation(sid)[-1]["display_metadata"]["delivery"]
-        with dl._connect() as conn:
+        delivery = db.messages.read_transcript(sid)[-1].display_metadata["delivery"]
+        with _holder()._read_ctx() as conn:
             row = conn.execute(
                 "SELECT content,original_content,state FROM delivery_obligations").fetchone()
         assert edits == ["Hello plus"]

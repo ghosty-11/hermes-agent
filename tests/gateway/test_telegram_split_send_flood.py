@@ -19,6 +19,10 @@ from gateway.delivery_handoff import delivery_handoff_from_receipt
 from gateway.platforms.base import SendResult
 from plugins.platforms.telegram.adapter import TelegramAdapter
 import itertools
+from persistence_assembly import profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 class _FloodError(Exception):
@@ -37,6 +41,11 @@ def _adapter(send_message: AsyncMock) -> TelegramAdapter:
 
 def _three_chunk_text() -> str:
     return "\n".join(" ".join(f"w{i * 20 + j}" for j in range(20)) for i in range(80))  # ~9.5k chars, 3 chunks
+
+
+def _holder():
+    """The holder of the ledger's store, for rows the tests read or force by hand."""
+    return raw_holder(storage_handle(dl._scope().profile_dir))
 
 
 @pytest.mark.asyncio
@@ -106,7 +115,7 @@ async def test_over_cap_flood_returns_partial_overflow_and_arms_cooldown(monkeyp
 async def test_flood_refused_split_keeps_only_unacknowledged_bytes_in_durable_recovery(
     tmp_path, monkeypatch,
 ):
-    monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "state.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=tmp_path))
     sent = []
     refused = True
 
@@ -149,10 +158,11 @@ async def test_flood_refused_split_keeps_only_unacknowledged_bytes_in_durable_re
     assert dl.finalize_delivery(
         oid, success=owner.complete, error=receipt.error or "",
         remaining_content=owner.owed, turn_receipt=owner.to_record())
-    with dl._connect() as conn:
-        assert conn.execute(
+    with _holder()._read_ctx() as conn:
+        row = conn.execute(
             "SELECT state, content FROM delivery_obligations WHERE obligation_id=?", (oid,)
-        ).fetchone() == ("failed", expected_tail)
+        ).fetchone()
+    assert tuple(row) == ("failed", expected_tail)
     assert dl.sweep_failed_for_runtime("telegram", now=time.time() + 60) == []
     adapter._telegram_send_cooldown_until.clear()
     claimed = dl.sweep_failed_for_runtime("telegram", now=time.time() + 122)
@@ -166,10 +176,11 @@ async def test_flood_refused_split_keeps_only_unacknowledged_bytes_in_durable_re
     assert recovered_owner.complete
     assert dl.finalize_delivery(
         oid, success=recovered_owner.complete, turn_receipt=recovered_owner.to_record())
-    with dl._connect() as conn:
-        assert conn.execute(
+    with _holder()._read_ctx() as conn:
+        row = conn.execute(
             "SELECT state FROM delivery_obligations WHERE obligation_id=?", (oid,)
-        ).fetchone() == ("delivered",)
+        ).fetchone()
+    assert tuple(row) == ("delivered",)
 
 
 
@@ -182,9 +193,8 @@ async def test_formatted_split_tail_recovery_keeps_markdown_transport_bytes_once
     from gateway.run import GatewayRunner
     from gateway.run_turn import GatewayTurnMixin
     from gateway.session import SessionSource
-    from hermes_state import AsyncSessionDB, SessionDB
 
-    monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "state.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=tmp_path))
     monkeypatch.setattr(dl, "_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
     sent = []
     refused = False
@@ -200,12 +210,11 @@ async def test_formatted_split_tail_recovery_keeps_markdown_transport_bytes_once
     adapter = _adapter(AsyncMock(side_effect=transport))
     content = ("*Bold* [link](https://example.test/a?q=1&b=2)!_ "
                "punctuation (literal) [brackets].\n") * 130
-    db = SessionDB(db_path=tmp_path / "session.db")
+    db = storage_handle(dl._scope().profile_dir)
     try:
-        sid = db.create_session("telegram-markdown", "test")
-        db.append_message(sid, "user", "question")
-        db.append_message(sid, "assistant", content)
-        row_id = db.get_messages_as_conversation(sid, include_row_ids=True)[-1]["_row_id"]
+        sid = seed_session(db, "telegram-markdown", "test")
+        row_id = seed_messages(db, sid, {"role": "user", "content": "question"},
+                               {"role": "assistant", "content": content})[-1]
         event = MessageEvent(
             text="question", source=SessionSource(
                 platform=Platform.TELEGRAM, chat_id="4242", chat_type="chat"),
@@ -224,13 +233,13 @@ async def test_formatted_split_tail_recovery_keeps_markdown_transport_bytes_once
         tail = owner.result.raw_response["undelivered_chunks"]
         assert len(tail) >= 1 and "\\" in tail[0] and "[" in tail[0]
         assert sent == [owner.to_record()["acknowledged_carriages"][0]["text"]]
-        with dl._connect() as conn:
+        with _holder()._read_ctx() as conn:
             row = conn.execute(
                 "SELECT content,original_content,state FROM delivery_obligations").fetchone()
         assert tuple(row) == ("\n".join(tail), content, "failed")
         adapter._telegram_send_cooldown_until.clear()
         fresh = object.__new__(GatewayRunner)
-        fresh._session_db = AsyncSessionDB(db)
+        fresh._session_db = db
         fresh._authorization_adapter = lambda *_args: adapter
         fresh._clear_resume_pending_for_claimed_obligations = AsyncMock(
             side_effect=lambda rows, **_kw: rows)
@@ -240,10 +249,10 @@ async def test_formatted_split_tail_recovery_keeps_markdown_transport_bytes_once
         assert len(claimed) == 1
         assert await fresh._redeliver_claimed_obligations(claimed) == 1
         assert sent[1:] == [adapter.format_message(dl.FLOOD_MARKER), *tail]
-        delivery = db.get_messages_as_conversation(sid)[-1]["display_metadata"]["delivery"]
+        delivery = db.messages.read_transcript(sid)[-1].display_metadata["delivery"]
         assert delivery["text"] == "\n".join([sent[0], *tail])
         assert len(delivery["message_ids"]) == len(tail) + 1
-        with dl._connect() as conn:
+        with _holder()._read_ctx() as conn:
             row = conn.execute(
                 "SELECT content,original_content,state FROM delivery_obligations").fetchone()
         assert tuple(row) == ("\n".join(tail), content, "delivered")
@@ -259,7 +268,7 @@ async def test_formatted_stream_remainder_crosses_final_bracket_without_reformat
     from gateway.session import SessionSource
     from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
 
-    monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "state.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=tmp_path))
     sent = []
     attempts = []
     refused = False
@@ -300,7 +309,7 @@ async def test_formatted_stream_remainder_crosses_final_bracket_without_reformat
     assert result.success
     assert sent == frames and attempts == frames[:2] + frames[1:]
     assert event._stream_delivery_handoff.owed == ""
-    with dl._connect() as conn:
+    with _holder()._read_ctx() as conn:
         row = conn.execute(
             "SELECT content,original_content,state FROM delivery_obligations").fetchone()
     assert tuple(row) == ("\n".join(frames[1:]), content, "delivered")
@@ -311,7 +320,7 @@ async def test_formatted_stream_remainder_crosses_final_bracket_without_reformat
 async def test_proven_unsent_telegram_timeouts_stay_runtime_recoverable(
     tmp_path, monkeypatch,
 ):
-    monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "state.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=tmp_path))
     for error_text, recoverable in (
         ("connect timed out", True), ("pool timeout", True), ("timed out", False),
     ):

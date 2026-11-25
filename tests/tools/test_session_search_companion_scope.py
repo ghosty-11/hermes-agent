@@ -16,14 +16,17 @@ from contextvars import ContextVar
 
 import pytest
 
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, open_persistence_reader, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_messages, seed_session
 from tools import session_search_tool as sst
 from tools.session_search_tool import SESSION_SEARCH_SCHEMA, session_search
 
 
 @pytest.fixture
 def db(tmp_path):
-    return SessionDB(tmp_path / "state.db")
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as handle:
+        yield handle
 
 
 def _seed(db):
@@ -34,24 +37,23 @@ def _seed(db):
     session compresses into a child) — never appending into a closed session.
     """
     now = int(time.time())
-    db.create_session("s_root", source="cli")
-    db.append_message("s_root", role="user", content="wombat kumquat harvest planning")
-    db.append_message("s_root", role="assistant", content="wombat kumquat rows mapped")
-    db.end_session("s_root", "compression")
-    db.create_session("s_current", source="cli", parent_session_id="s_root")
-    db.append_message("s_current", role="user", content="wombat lantern fish question")
-    db.create_session("s_foreign", source="cli")
-    db.append_message("s_foreign", role="user", content="wombat zeppelin ticket refund please")
-    db._conn.execute(
+    seed_session(db, "s_root", "cli")
+    seed_messages(db, "s_root", {"role": "user", "content": "wombat kumquat harvest planning"})
+    seed_messages(db, "s_root", {"role": "assistant", "content": "wombat kumquat rows mapped"})
+    db.sessions.end("s_root", "compression")
+    seed_session(db, "s_current", "cli", parent_session_id="s_root")
+    seed_messages(db, "s_current", {"role": "user", "content": "wombat lantern fish question"})
+    seed_session(db, "s_foreign", "cli")
+    seed_messages(db, "s_foreign", {"role": "user", "content": "wombat zeppelin ticket refund please"})
+    raw_holder(db)._execute_write(lambda conn: conn.execute(
         "UPDATE sessions SET started_at = ?, title = ? WHERE id = 's_root'",
-        (now - 5000, "Kumquat Harvest"))
-    db._conn.execute(
+        (now - 5000, "Kumquat Harvest")))
+    raw_holder(db)._execute_write(lambda conn: conn.execute(
         "UPDATE sessions SET started_at = ?, title = ? WHERE id = 's_current'",
-        (now - 1000, "Lantern Fish Migration"))
-    db._conn.execute(
+        (now - 1000, "Lantern Fish Migration")))
+    raw_holder(db)._execute_write(lambda conn: conn.execute(
         "UPDATE sessions SET started_at = ?, title = ? WHERE id = 's_foreign'",
-        (now - 2000, "Zeppelin Ticket Refund"))
-    db._conn.commit()
+        (now - 2000, "Zeppelin Ticket Refund")))
 
 
 @pytest.fixture
@@ -83,16 +85,18 @@ def companion(monkeypatch):
 
 @pytest.fixture
 def foreign_db_recorder(monkeypatch, tmp_path):
-    """A real other-profile database that records any attempt to open it."""
+    """A real other-profile store that records any attempt to open it."""
     opened = []
-    other = SessionDB(tmp_path / "other-state.db")
-    other.create_session("s_other", source="cli")
-    other.append_message("s_other", role="user", content="operator private work row")
-    other._conn.commit()
+    other_home = tmp_path / "other"
+    with open_persistence(profile_scope(home=other_home), eager=True) as other:
+        seed_session(other, "s_other", "cli")
+        seed_messages(other, "s_other", {"role": "user", "content": "operator private work row"})
 
-    def _record(profile):
+    def _record(profile, handles):
         opened.append(profile)
-        return other
+        reader = handles.enter_context(open_persistence_reader(other_home))
+        reader.ready()
+        return reader
 
     monkeypatch.setattr(sst, "_resolve_profile_db", _record)
     return opened
@@ -108,7 +112,8 @@ class TestCrossProfileRefusal:
         _seed(db)
         companion()
         result = json.loads(session_search(
-            db=db, current_session_id="s_current", profile="operator", session_id="s_other"))
+            db=db, persistence=db, current_session_id="s_current",
+            profile="operator", session_id="s_other"))
         assert result["success"] is False
         assert "cross-profile" in result["error"]
         assert opened_is_empty(foreign_db_recorder)
@@ -118,7 +123,7 @@ class TestCrossProfileRefusal:
         _seed(db)
         companion()
         result = json.loads(session_search(
-            db=db, current_session_id="s_current", profile="operator"))
+            db=db, persistence=db, current_session_id="s_current", profile="operator"))
         assert result["success"] is False
         assert "cross-profile" in result["error"]
         assert opened_is_empty(foreign_db_recorder)
@@ -128,7 +133,8 @@ class TestCrossProfileRefusal:
         _seed(db)
         companion()
         result = json.loads(session_search(
-            db=db, current_session_id="s_current", session_id="@session:operator/s_other"))
+            db=db, persistence=db, current_session_id="s_current",
+            session_id="@session:operator/s_other"))
         assert result["success"] is False
         assert "cross-profile" in result["error"]
         assert opened_is_empty(foreign_db_recorder)
@@ -138,7 +144,8 @@ class TestCrossProfileRefusal:
         _seed(db)
         companion()
         result = json.loads(session_search(
-            db=db, current_session_id="s_current", profile="companion", session_id="operator/s_other"))
+            db=db, persistence=db, current_session_id="s_current",
+            profile="companion", session_id="operator/s_other"))
         assert result["success"] is False
         assert "cross-profile" in result["error"]
         assert opened_is_empty(foreign_db_recorder)
@@ -157,16 +164,16 @@ class TestConversationScope:
         _seed(db)
         companion()
         result = json.loads(session_search(
-            db=db, current_session_id="s_current", session_id="s_foreign"))
+            db=db, persistence=db, current_session_id="s_current", session_id="s_foreign"))
         assert result["success"] is False
         assert "current conversation" in result["error"]
 
     def test_foreign_session_scroll_refused(self, db, companion):
         _seed(db)
         companion()
-        mid = db.get_messages("s_foreign")[0]["id"]
+        mid = db.messages.read_transcript("s_foreign")[0].id
         result = json.loads(session_search(
-            db=db, current_session_id="s_current", session_id="s_foreign",
+            db=db, persistence=db, current_session_id="s_current", session_id="s_foreign",
             around_message_id=mid))
         assert result["success"] is False
         assert "current conversation" in result["error"]
@@ -174,9 +181,9 @@ class TestConversationScope:
     def test_scroll_anchor_from_foreign_session_refused(self, db, companion):
         _seed(db)
         companion()
-        mid = db.get_messages("s_foreign")[0]["id"]
+        mid = db.messages.read_transcript("s_foreign")[0].id
         result = json.loads(session_search(
-            db=db, current_session_id="s_current", session_id="s_current",
+            db=db, persistence=db, current_session_id="s_current", session_id="s_current",
             around_message_id=mid))
         assert result["success"] is False
 
@@ -185,21 +192,23 @@ class TestMissingIdentity:
     def test_unattested_turn_denies_browse_discovery_and_foreign_read(self, db, companion):
         _seed(db)
         companion(attested=False)
-        browse = json.loads(session_search(db=db, current_session_id="s_current"))
+        browse = json.loads(
+            session_search(db=db, persistence=db, current_session_id="s_current"))
         assert browse["success"] is False
         assert "not available on this surface" in browse["error"]
 
         discovery = json.loads(session_search(
-            db=db, query="wombat", current_session_id="s_current"))
+            db=db, persistence=db, query="wombat", current_session_id="s_current"))
         assert discovery["success"] is False
         assert "verified speaker identity" in discovery["error"]
 
         foreign = json.loads(session_search(
-            db=db, current_session_id="s_current", session_id="s_foreign"))
+            db=db, persistence=db, current_session_id="s_current", session_id="s_foreign"))
         assert foreign["success"] is False
 
         profile = json.loads(session_search(
-            db=db, current_session_id="s_current", profile="operator", session_id="s_other"))
+            db=db, persistence=db, current_session_id="s_current",
+            profile="operator", session_id="s_other"))
         assert profile["success"] is False
 
     def test_unattested_turn_withholds_own_lineage_read_too(self, db, companion):
@@ -209,7 +218,7 @@ class TestMissingIdentity:
         _seed(db)
         companion(attested=False)
         result = json.loads(session_search(
-            db=db, current_session_id="s_current", session_id="s_root"))
+            db=db, persistence=db, current_session_id="s_current", session_id="s_root"))
         assert result["success"] is False
         assert "verified speaker identity" in result["error"]
 
@@ -219,9 +228,9 @@ class TestConversationPreservedPaths:
     def test_same_lineage_scroll_preserved(self, db, companion):
         _seed(db)
         companion()
-        mid = db.get_messages("s_root")[0]["id"]
+        mid = db.messages.read_transcript("s_root")[0].id
         result = json.loads(session_search(
-            db=db, current_session_id="s_current", session_id="s_root",
+            db=db, persistence=db, current_session_id="s_current", session_id="s_root",
             around_message_id=mid, window=2))
         assert result["success"] is True
         assert result["mode"] == "scroll"
@@ -229,7 +238,8 @@ class TestConversationPreservedPaths:
     def test_browse_refused_on_companion_surface(self, db, companion):
         _seed(db)
         companion()
-        result = json.loads(session_search(db=db, current_session_id="s_current"))
+        result = json.loads(
+            session_search(db=db, persistence=db, current_session_id="s_current"))
         assert result["success"] is False
         assert "not available on this surface" in result["error"]
 
@@ -238,13 +248,12 @@ class TestConversationPreservedPaths:
         _seed(db)
         companion()
         result = json.loads(session_search(
-            db=db, query="wombat", current_session_id="s_current"))
+            db=db, persistence=db, query="wombat", current_session_id="s_current"))
         assert result["success"] is True
         sids = [r["session_id"] for r in result["results"]]
         assert "s_foreign" not in sids
         assert sids, "the compression ancestor must remain discoverable"
         assert set(sids) <= {"s_root", "s_current"}
-
 
 
 # =========================================================================
@@ -276,22 +285,23 @@ class TestFailClosedSurface:
             assert scope is not None, "restricted surface must not fall back to stock"
             assert scope["verified"] is False
 
-            browse = json.loads(session_search(db=db, current_session_id="s_current"))
+            browse = json.loads(
+                session_search(db=db, persistence=db, current_session_id="s_current"))
             assert browse["success"] is False
             discovery = json.loads(session_search(
-                db=db, query="wombat", current_session_id="s_current"))
+                db=db, persistence=db, query="wombat", current_session_id="s_current"))
             assert discovery["success"] is False
             assert "verified speaker identity" in discovery["error"]
             foreign = json.loads(session_search(
-                db=db, current_session_id="s_current", session_id="s_foreign"))
+                db=db, persistence=db, current_session_id="s_current", session_id="s_foreign"))
             assert foreign["success"] is False
             profile = json.loads(session_search(
-                db=db, current_session_id="s_current",
+                db=db, persistence=db, current_session_id="s_current",
                 profile="operator", session_id="s_other"))
             assert profile["success"] is False
             assert foreign_db_recorder == [], "no protected database may open"
             own = json.loads(session_search(
-                db=db, current_session_id="s_current", session_id="s_root"))
+                db=db, persistence=db, current_session_id="s_current", session_id="s_root"))
             assert own["success"] is False
             assert "verified speaker identity" in own["error"]
         finally:
@@ -309,7 +319,8 @@ class TestFailClosedSurface:
         try:
             scope = sst._companion_turn_scope()
             assert scope == {"verified": False, "speaker_id": "", "message_id": ""}
-            browse = json.loads(session_search(db=db, current_session_id="s_current"))
+            browse = json.loads(
+                session_search(db=db, persistence=db, current_session_id="s_current"))
             assert browse["success"] is False
             assert foreign_db_recorder == []
         finally:
@@ -336,7 +347,8 @@ class TestStockSurfaceUnchanged:
         try:
             _seed(db)
             result = json.loads(session_search(
-                db=db, current_session_id="s_current", profile="companion", session_id="s_other"))
+                db=db, persistence=db, current_session_id="s_current",
+                profile="companion", session_id="s_other"))
         finally:
             for token in reversed(tokens):
                 token.var.reset(token)
@@ -349,7 +361,7 @@ class TestStockSurfaceUnchanged:
         monkeypatch.setattr(sst, "_profile_restricted", lambda: False)
         _seed(db)
         result = json.loads(session_search(
-            db=db, current_session_id="s_current", session_id="companion/s_other"))
+            db=db, persistence=db, current_session_id="s_current", session_id="companion/s_other"))
         assert result["success"] is True
         assert foreign_db_recorder == ["companion"]
 

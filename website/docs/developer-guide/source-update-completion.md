@@ -116,6 +116,15 @@ re-imaged before success. Capture probes links from the canonical parent into
 every member's parent. Exclusive private probe directories protect existing files,
 and cleanup restores directory metadata.
 
+## Rollback directory-to-link transitions
+
+Archive-parent validation walks from the coverage root toward each destination.
+A link ends that walk only when the same record captures its path as a preimage
+directory and a sealed postimage link. Depth-first restoration replaces that
+link with the captured directory before restoring descendants; paths through
+the link target are not restoration destinations. Unrecorded link ancestors
+still refuse, and the complete sealed-postimage drift check remains required.
+
 ## Test environments and capsule version 6
 
 PM test environments are generated resources under
@@ -147,6 +156,14 @@ Use a version-6-capable reader for these capsules. Older readers reject the form
 before restoration. Versions 4 and 5 do not gain these namespace rules: their
 test-environment bytes remain governed by the ownership recorded at capture.
 
+## Native installation bookkeeping
+
+The validated install-state root's `locks/` and `leases/` namespaces hold native
+mutexes and generation leases. They remain outside sealed data, like their
+earlier in-place locations. Collection and lease release may change them after
+sealing; restoring process records would revive stale ownership. Other state
+files and application backups remain protected by the normal drift checks.
+
 ## SQLite restore authority
 
 Guarded SQLite restoration reserves the operation's real runtime homes, supplied
@@ -167,6 +184,10 @@ Restoration preserves SQLite page-copy integrity checks, epoch floors, holder
 detection and database inodes. An empty authority collection raises `ValueError`
 before any reservation or destination mutation. External import members retain
 their separate publication route.
+
+Physical SQLite administration selects the SQLite provider explicitly. It does
+not read the current home's configuration during byte-exact recovery, so restoring
+an invalid configuration cannot create additional corruption-backup files.
 
 ## Interrupted local completion
 

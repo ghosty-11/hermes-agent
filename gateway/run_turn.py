@@ -235,7 +235,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
     async def record_turn_delivery(self, address: dict[str, Any], outcome: dict[str, Any]) -> bool:
         """Await the row-addressed delivery write before its owner can advance."""
         db = getattr(self, "_session_db", None)
-        record = getattr(db, "record_message_delivery", None)
+        record = getattr(getattr(db, "messages", None), "record_message_delivery", None)
         if not callable(record):
             return False
         try:

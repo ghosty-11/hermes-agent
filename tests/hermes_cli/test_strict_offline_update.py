@@ -423,20 +423,18 @@ def test_offline_maintenance_refuses_unrestored_corrupt_state(
     damaged[page_size:] = b"\xde" * (len(damaged) - page_size)  # every page after the schema page
     state.write_bytes(damaged)
     assert not verify_sqlite_integrity(state, check_header=True, run_pragma=True)["valid"]
-    monkeypatch.setattr("hermes_cli.backup_restore._foreign_db_holder_pids", lambda path: [])
+    monkeypatch.setattr("persistence.sqlite.admin._backup._foreign_db_holder_pids", lambda path: [])
     monkeypatch.setattr("hermes_cli.model_catalog.seed_cache_from_checkout", lambda path: False)
     monkeypatch.setattr("hermes_cli.update_receipt.record_skip", lambda *args: None)
     if failure == "copy":
-        # The snapshot→state copy no longer lives in update_cmd_maint: restoration
-        # publishes through backup_restore._safe_restore_db, whose _restore_db_pages owns
-        # the copy (SQLite backup() page writes, unlink+move fallback). Fail that
-        # publication; the primary page-copy API is a static C method no test can patch.
-        from hermes_cli import backup_restore
+        # The store admin owns page publication and its unlink/move fallback.
+        # Fail that write boundary; sqlite3.Connection.backup is an immutable C method.
+        from persistence.sqlite.admin import _backup as store_backup
 
         def fail_state_copy(source, destination):
             raise OSError("snapshot copy failed")
 
-        monkeypatch.setattr(backup_restore, "_restore_db_pages", fail_state_copy)
+        monkeypatch.setattr(store_backup, "_restore_db_pages", fail_state_copy)
     else:
         from hermes_cli.sqlite_safe_read import connect_tracked
 
