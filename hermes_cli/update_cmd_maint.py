@@ -837,7 +837,7 @@ def _sweep_bytecode_after_update(branch: str) -> None:
             print(f"  ✓ Cleared {removed} stale __pycache__ director{'y' if removed == 1 else 'ies'}")
         if pruned := _prune_dropped_directories(root, recorded):
             print(f"  ✓ Removed {pruned} director{'y' if pruned == 1 else 'ies'} the new version no longer has")
-        _m()._record_bytecode_fingerprint()
+        _m()._record_bytecode_fingerprint(root)
     except Exception as exc:  # health: allow BLE001 -- owed to the next launch's fingerprint sweep
         record_followup("bytecode_sweep", str(exc) or type(exc).__name__)
     try:

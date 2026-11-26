@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import time
@@ -119,6 +120,44 @@ def publish_dependency_release(origin: Path, scratch: Path, n: int) -> str:
     build and select a new dependency generation."""
     lock = (I.git("show", "main:uv.lock", cwd=origin) + f"\n# e2e dependency release {n}\n")
     return I.publish_commit(origin, scratch, f"release: e2e dependency release {n}", {"uv.lock": lock})
+
+def publish_dropped_plugin_release(origin: Path, scratch: Path, dropped: str, n: int) -> str:
+    """Publish a release that drops the checkout-relative ``dropped`` directory and moves
+    ``uv.lock`` bytes; returns its sha.
+
+    The lock change forces the next update to snapshot a fresh dependency workspace. The dropped
+    directory is what leaves stale ``__pycache__`` behind in a checkout that used it: git keeps
+    the directory alive through the pull, and the workspace copy then mirrors it."""
+    work = scratch / f"publish-drop-{Path(dropped).name}"
+    if work.exists():
+        shutil.rmtree(work)
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_AUTHOR_NAME": "e2e", "GIT_AUTHOR_EMAIL": "e2e@example.invalid",
+           "GIT_COMMITTER_NAME": "e2e", "GIT_COMMITTER_EMAIL": "e2e@example.invalid"}
+    I.git("clone", "-q", "--shared", "--no-checkout", "-b", "main", str(origin), str(work), cwd=scratch, env=env)
+    I.git("reset", "-q", "main", cwd=work, env=env)
+    I.git("checkout", "-q", "main", "--", dropped, cwd=work, env=env)
+    I.git("rm", "-q", "-r", "--", dropped, cwd=work, env=env)
+    lock = I.git("show", "main:uv.lock", cwd=origin) + f"\n# e2e dropped-plugin release {n}\n"
+    (work / "uv.lock").write_text(lock, encoding="utf-8")
+    I.git("add", "--", "uv.lock", cwd=work, env=env)
+    I.git("commit", "-q", "-m", f"release: e2e dropped-plugin release {n}", cwd=work, env=env)
+    I.git("push", "-q", "origin", "HEAD:main", cwd=work, env=env)
+    return I.git("rev-parse", "HEAD", cwd=work, env=env)
+
+
+def certify_selected_import_paths(sb: I.Sandbox) -> subprocess.CompletedProcess:
+    """The selected environment's static import certification, run by its own interpreter.
+
+    ``pm.extras.selected_import_paths`` is the predicate the update's feature-dependency
+    completion certifies import paths with: it walks the selected site's executable ``.pth``
+    files and requires the editable workspace to still mirror the checkout it was snapshotted
+    from. Prints the certified search roots as JSON, the checkout first; exits nonzero when
+    the declarations can no longer be certified."""
+    code = ("import json, sys\n"
+            "from pathlib import Path\n"
+            "from pm.extras import selected_import_paths\n"
+            "print(json.dumps([str(path) for path in selected_import_paths(Path(sys.argv[1]))]))\n")
+    return sb.run([sb.python, "-c", code, str(sb.checkout)], cwd=sb.checkout, timeout=300)
 
 
 def diagnostics(sb: I.Sandbox, *cps: subprocess.CompletedProcess) -> str:

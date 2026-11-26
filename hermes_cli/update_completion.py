@@ -488,6 +488,16 @@ def _prepare(request: dict, request_path: Path, result_path: Path) -> int:
     arm_completion(root)
     from hermes_cli.gitlock import convert_treeless_checkout_first
     convert_treeless_checkout_first(root)
+    # Settle the updated checkout BEFORE the first workspace snapshot below copies its
+    # package roots: a directory this release dropped survives the checkout's git step only
+    # through stale ``__pycache__``, and the snapshot would mirror it as a directory the
+    # checkout no longer has — the workspace/root mirror the selected environment's
+    # import-path certification rejects. Stdlib-only owner (main_web_build), never
+    # application imports in this bootstrap; a settling failure propagates to the
+    # dependency-preparation envelope (A6) as owed work, not a silently diverged snapshot.
+    from hermes_cli.main_web_build import _settle_checkout_bytecode
+
+    _settle_checkout_bytecode(root)
     with receipt.worker_context(update_id):
         try:
             # The parent kept this verified private closure alive across the

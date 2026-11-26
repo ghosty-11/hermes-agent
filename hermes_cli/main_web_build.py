@@ -6,6 +6,7 @@ are imported lazily inside the functions that use them (avoids an import cycle).
 
 import logging
 import os
+import shutil
 import subprocess
 import sys
 
@@ -20,14 +21,76 @@ logger = logging.getLogger("hermes_cli.main")
 _BYTECODE_FINGERPRINT_FILE = ".bytecode-fingerprint"
 
 
-def _record_bytecode_fingerprint() -> None:
-    """Persist the current checkout fingerprint after a bytecode sweep. Never raises."""
-    from hermes_cli.main import PROJECT_ROOT, _read_git_revision_fingerprint
+def _read_packed_ref(common_dir: Path, ref: str) -> str | None:
+    """Look up a ref in .git/packed-refs without spawning git.
+
+    packed-refs lines look like ``<sha> <ref>`` with optional ``^<sha>``
+    peel lines and ``#``-prefixed comments / ``# pack-refs with:`` header.
+    """
     try:
-        fingerprint = _read_git_revision_fingerprint(PROJECT_ROOT)
+        text = (common_dir / "packed-refs").read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if not line or line.startswith("#") or line.startswith("^"):
+            continue
+        parts = line.split(" ", 1)
+        if len(parts) == 2 and parts[1].strip() == ref:
+            return parts[0].strip()
+    return None
+
+
+def _read_git_revision_fingerprint(repo_root: Path) -> str | None:
+    """Return a cheap checkout fingerprint without spawning git."""
+    git_dir = repo_root / ".git"
+    try:
+        if git_dir.is_file():
+            for line in git_dir.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                key, _, value = line.partition(":")
+                if key.strip() == "gitdir" and value.strip():
+                    git_dir = (repo_root / value.strip()).resolve()
+                    break
+        # Worktrees point HEAD at a per-worktree gitdir but pack their refs
+        # in the main repo's gitdir (referenced via ``commondir``). Resolve
+        # that up front so packed-refs lookups hit the right file.
+        common_dir = git_dir
+        commondir_file = git_dir / "commondir"
+        if commondir_file.exists():
+            try:
+                rel = commondir_file.read_text(encoding="utf-8-sig", errors="replace").strip()
+                if rel:
+                    common_dir = (git_dir / rel).resolve()
+            except OSError:
+                pass
+        head = (git_dir / "HEAD").read_text(encoding="utf-8-sig", errors="replace").strip()
+        if head.startswith("ref:"):
+            ref = head.split(":", 1)[1].strip()
+            # Loose refs may live in the worktree gitdir OR the common dir
+            # (branches created via `git worktree add` typically live in the
+            # common dir's refs/heads/).
+            for candidate in (git_dir, common_dir):
+                ref_file = candidate / ref
+                if ref_file.exists():
+                    return f"git:{ref}:{ref_file.read_text(encoding='utf-8-sig', errors='replace').strip()}"
+            packed_sha = _read_packed_ref(common_dir, ref)
+            if packed_sha:
+                return f"git:{ref}:{packed_sha}"
+            # Ref name is known but unresolved — still stable across launches,
+            # and the version/release fallback in the caller will invalidate
+            # after `hermes update`.
+            return f"git:{ref}:unresolved"
+        return f"git:HEAD:{head}"
+    except OSError:
+        return None
+
+
+def _record_bytecode_fingerprint(root: Path) -> None:
+    """Persist *root*'s current checkout fingerprint after a bytecode sweep. Never raises."""
+    try:
+        fingerprint = _read_git_revision_fingerprint(root)
         if not fingerprint:
             return
-        stamp_path = PROJECT_ROOT / _BYTECODE_FINGERPRINT_FILE
+        stamp_path = root / _BYTECODE_FINGERPRINT_FILE
         tmp_path = stamp_path.with_name(stamp_path.name + ".tmp")
         tmp_path.write_text(fingerprint, encoding="utf-8")
         tmp_path.replace(stamp_path)
@@ -40,6 +103,28 @@ def _recorded_bytecode_fingerprint(root: Path) -> str:
         return (root / _BYTECODE_FINGERPRINT_FILE).read_text(encoding="utf-8-sig").strip()
     except OSError:
         return ""
+
+
+def _clear_bytecode_cache(root: Path) -> int:
+    """Remove all __pycache__ dirs under *root* (stale .pyc → ImportError after updates).
+
+    Returns the number of directories removed.
+    """
+    removed = 0
+    for dirpath, dirnames, _ in os.walk(root):
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if d not in {"venv", ".venv", "node_modules", ".git", ".worktrees"}
+        ]
+        if os.path.basename(dirpath) == "__pycache__":
+            try:
+                shutil.rmtree(dirpath)
+                removed += 1
+            except OSError:
+                pass
+            dirnames.clear()  # nothing left to recurse into
+    return removed
 
 
 def _prune_dropped_directories(root: Path, recorded_fingerprint: str) -> int:
@@ -87,6 +172,23 @@ def _prune_dropped_directories(root: Path, recorded_fingerprint: str) -> int:
     return removed
 
 
+def _settle_checkout_bytecode(root: Path) -> tuple[int, int]:
+    """Settle a freshly updated checkout before its first dependency workspace snapshot.
+
+    Reads the fingerprint the last sweep recorded, clears the checkout's stale ``__pycache__``,
+    prunes only the directories left empty by files the checkout dropped since that
+    fingerprint, then records the new fingerprint. Returns ``(__pycache__ directories cleared,
+    dropped directories pruned)``. A git failure raises (``_prune_dropped_directories``), so
+    the caller's follow-up envelope owes the work instead of snapshotting a checkout whose
+    dropped directories are still on disk.
+    """
+    recorded = _recorded_bytecode_fingerprint(root)
+    removed = _clear_bytecode_cache(root)
+    pruned = _prune_dropped_directories(root, recorded)
+    _record_bytecode_fingerprint(root)
+    return removed, pruned
+
+
 def _sweep_stale_bytecode_if_checkout_changed() -> None:
     """Clear ``__pycache__`` at launch when the checkout fingerprint changed since the last sweep.
 
@@ -100,7 +202,7 @@ def _sweep_stale_bytecode_if_checkout_changed() -> None:
     ``__pycache__`` retains bytecode from the previous revision, and a later process trusts the stale
     ``.pyc`` instead of the fresh source.
     """
-    from hermes_cli.main import PROJECT_ROOT, _clear_bytecode_cache, _read_git_revision_fingerprint
+    from hermes_cli.main import PROJECT_ROOT
     try:
         fingerprint = _read_git_revision_fingerprint(PROJECT_ROOT)
         if not fingerprint:
@@ -116,7 +218,7 @@ def _sweep_stale_bytecode_if_checkout_changed() -> None:
             )
         if pruned := _prune_dropped_directories(PROJECT_ROOT, recorded):
             logger.info("Removed %d director%s the checkout no longer has", pruned, "y" if pruned == 1 else "ies")
-        _record_bytecode_fingerprint()
+        _record_bytecode_fingerprint(PROJECT_ROOT)
     except Exception as exc:
         logger.debug("Stale-bytecode launch sweep failed: %s", exc)
 

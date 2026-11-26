@@ -141,6 +141,8 @@ def transition(tmp_path, monkeypatch):
     # tree, and a bare copy of source_completion.py would die on ModuleNotFoundError.
     shutil.copy2(Path(update_completion.__file__).with_name("source_completion.py"),
                  package / "source_completion.py")
+    shutil.copy2(Path(update_completion.__file__).with_name("main_web_build.py"),
+                 package / "main_web_build.py")
     shutil.copy2(Path(update_completion.__file__).with_name("update_lock.py"),
                  package / "update_lock.py")
     shutil.copy2(Path(update_completion.__file__).with_name("_update_lock_marker.py"),

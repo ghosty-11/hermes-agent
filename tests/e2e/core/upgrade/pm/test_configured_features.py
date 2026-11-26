@@ -20,6 +20,7 @@ launcher boots it, or drives the real CLI.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -48,6 +49,11 @@ pytestmark = [
 
 MCP_NAME = "e2e-http"
 MANAGED = ("telegram", "discord", "mcp.client.streamable_http")
+# A bundled plugin package the update target drops whole: the discovery package behind
+# ``context.engine``. Nothing at the target imports it (the built-in compressor is the default
+# engine), so dropping it changes nothing but the mirror the workspace must not diverge from.
+DROPPED_PLUGIN_DIR = "plugins/context_engine"
+DROPPED_PLUGIN_MODULE = "plugins.context_engine"
 
 
 def _mcp_test(sb: I.Sandbox, server: HttpMcpServer) -> str:
@@ -125,6 +131,95 @@ def test_configured_gateway_platform_has_its_sdk_after_update(rebuilt):
     assert after["imports"]["discord"] == "ok", (
         f"configured discord platform has no SDK after `hermes update`: {after['imports']['discord']}\n"
         + P.diagnostics(sb, up))
+
+
+# ---------------------------------------------------------------------------
+# Settle the checkout before the dependency workspace snapshot
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def dropped_plugin(tmp_path_factory, provider):
+    """A used install whose update drops a plugin directory the base had real bytecode in.
+
+    The base runs one real ``hermes -z`` turn with ``context.engine`` naming a non-built-in
+    engine, so the agent boot imports the discovery package from the checkout and leaves real
+    ``__pycache__`` there. The release then drops that directory while moving ``uv.lock`` bytes,
+    so the update must build a new dependency generation (real workspace snapshot and editable
+    installation) from a checkout whose dropped directory is still alive through its stale
+    bytecode."""
+    root = tmp_path_factory.mktemp("pm-dropped")
+    server = HttpMcpServer(root, "pm-dropped", MCPE2E_CANARY="CANARY-pm-dropped").start()
+    try:
+        sb, origin = P.install_head(root)
+        P.configure(
+            sb, provider.base_url,
+            extra=(f"mcp_servers:\n  {MCP_NAME}:\n    url: {server.url}\n    connect_timeout: 30\n    timeout: 30\n"
+                   "context:\n  engine: e2e-dropped-engine\n"))
+        P.ok(sb.cli("pm", "install", "--extra", "telegram"), "the documented extra install failed")
+        before = {"generation": P.selected_generation(sb),
+                  "imports": P.managed_imports(sb, "telegram", "mcp.client.streamable_http",
+                                               DROPPED_PLUGIN_MODULE),
+                  "mcp": _mcp_test(sb, server)}
+        assert set(before["imports"].values()) == {"ok"} and before["mcp"] == "", (
+            f"harness: the base install's features do not work before the update: {before}")
+        P.turn(sb, provider, "base turn before the dropped-plugin release")
+        assert any((sb.checkout / DROPPED_PLUGIN_DIR / "__pycache__").glob("*.pyc")), (
+            f"harness: the base turn left no real bytecode in {sb.checkout / DROPPED_PLUGIN_DIR / '__pycache__'}; "
+            "the release would delete the directory outright and the ordering could not go red")
+        target = P.publish_dropped_plugin_release(origin, root, DROPPED_PLUGIN_DIR, 1)
+        up = P.update(sb)
+        after = {"generation": P.selected_generation(sb),
+                 "imports": P.managed_imports(sb, "telegram", "mcp.client.streamable_http"),
+                 "mcp": _mcp_test(sb, server)}
+        yield {"sb": sb, "before": before, "update": up, "after": after, "target": target}
+    finally:
+        server.stop()
+
+
+def test_update_that_drops_a_used_plugin_directory_keeps_the_selected_environment_certifiable(dropped_plugin):
+    """A used checkout's stale bytecode keeps a release-dropped directory alive through the pull,
+    so the update must settle the checkout BEFORE it snapshots the dependency workspace.
+
+    The workspace snapshot runs in the update's bootstrap and copies the checkout's package
+    roots while the dropped directory is still there (git never removes a directory that holds
+    untracked ``__pycache__``; the copy excludes exactly that bytecode, so the directory lands in
+    the workspace empty). Completion's sweep then clears the stale bytecode and prunes the
+    directory from the checkout, leaving a selected environment whose editable import mirror no
+    longer matches its checkout — the static import certification the feature-dependency
+    completion applies rejects it with ``uninspectable import path declaration``. The update
+    itself must still complete, with the configured features working, and the selected
+    environment must remain certifiable."""
+    sb, up, after, target = (dropped_plugin["sb"], dropped_plugin["update"],
+                             dropped_plugin["after"], dropped_plugin["target"])
+    assert up.returncode == 0 and I.TRACEBACK not in up.stdout + up.stderr, (
+        "hermes update failed:\n" + P.diagnostics(sb, up))
+    assert I.git("rev-parse", "HEAD", cwd=sb.checkout) == target, (
+        "the dropped-plugin release did not land\n" + P.diagnostics(sb, up))
+    assert after["generation"] != dropped_plugin["before"]["generation"], (
+        "harness: the release did not make the update build a new dependency generation\n"
+        + P.diagnostics(sb, up))
+    assert not (sb.checkout / DROPPED_PLUGIN_DIR).exists(), (
+        f"harness: the release did not drop {DROPPED_PLUGIN_DIR} from the checkout\n"
+        + P.diagnostics(sb, up))
+    assert set(after["imports"].values()) == {"ok"} and after["mcp"] == "", (
+        "the install's configured features no longer work after the update\n" + P.diagnostics(sb, up))
+    cp = P.certify_selected_import_paths(sb)
+    assert cp.returncode == 0 and I.TRACEBACK not in cp.stdout + cp.stderr, (
+        "the selected dependency environment is no longer certifiable after the update: its workspace "
+        f"still holds {DROPPED_PLUGIN_DIR}, which the release dropped, so the editable import mirror no "
+        "longer matches the checkout — the exact uninspectable-import-path failure the update's "
+        "feature-dependency completion reports\n" + I.describe(cp))
+    paths = [Path(path) for path in json.loads(cp.stdout.strip().splitlines()[-1])]
+    assert paths and paths[0] == sb.checkout.resolve(), (
+        "the certified import paths do not lead with the checkout the environment must mirror:\n"
+        + I.describe(cp))
+    from pm.environments import site_packages
+
+    site = site_packages((P.selected_generation(sb) / "venv").resolve())
+    assert any(path == site for path in paths), (
+        f"the selected generation's site-packages ({site}) is missing from the certified import paths:\n"
+        + I.describe(cp))
 
 
 # ---------------------------------------------------------------------------
