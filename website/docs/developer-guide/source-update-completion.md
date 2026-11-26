@@ -36,6 +36,17 @@ results). Selected-Python completion owns launcher publication, builders, cache
 invalidation, all-profile configuration/state/skills maintenance, process scans,
 fleet restart, Windows resume, dashboard deduplication and verification.
 
+Before the first dependency workspace snapshot, the bootstrap settles checkout
+bytecode through the standard-library-only `main_web_build` helpers. After treeless
+conversion, it reads the recorded checkout fingerprint, clears stale bytecode,
+prunes empty directories dropped by the selected commit, and records its
+fingerprint on a best-effort basis.
+Otherwise a bytecode-only package directory can enter the workspace as an empty
+directory and disappear from the checkout during completion, breaking strict
+editable-import certification. The post-completion sweep remains a backstop.
+A propagated settling error stops dependency preparation through the existing
+failure envelope.
+
 Local-source completion carries `offline: true` in the correlated request through
 both interpreters. PM installs required pinned tools from verified archive cache
 entries only; missing entries refuse before a mirror request. Python resolution
@@ -288,8 +299,9 @@ it. Receipts and the `update.log` tee resolve to the root home
 (`hermes_constants.get_default_hermes_root()`), never a sticky profile's; so do their readers
 (`hermes logs update`, the debug bundle, the dashboard's update status, pm's sync receipts).
 
-Ordinary completion bootstrap dependency preparation (`ensure_tools_for_sync`, `pm.sync_venv`) also
-runs after the tree moved: its failure is a `dependencies` follow-up ("dependencies not installed
+Ordinary completion bootstrap preparation (checkout settling,
+`ensure_tools_for_sync`, `pm.sync_venv`) also runs after the tree moved: its failure
+is a `dependencies` follow-up ("dependencies not installed
 yet — the next launch retries"), exit 0, with the tail obligation armed; a prepared child that
 dies without a result is a `completion` follow-up. A Ctrl-C after the commit point closes the run
 as `interrupted` (exit 130, never `failed`) and says the new code is in place with its remaining
@@ -407,6 +419,12 @@ return. Focused existing tests cover dirty ZIP checks/grafts, snapshots, fleet
 reconciliation, supervisor timing and historical imports. Native service restart
 and Windows/macOS acceptance remain separate required lanes; no live user service
 or user state is touched by this implementation's test runs.
+
+The configured-features upgrade regression uses a real installed checkout, imports
+a bundled plugin to leave bytecode, and updates to a release that drops that plugin
+and forces a dependency generation. It verifies the selected generation's strict
+import certification and the configured messaging and Model Context Protocol (MCP)
+features after the update.
 
 ## Crash-cell matrix
 
