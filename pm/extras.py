@@ -125,8 +125,10 @@ def _generated_bytecode(path: Path) -> bool:
             and path.is_file() and not path.is_symlink())
 
 
-def _workspace_tree_mirrors_root(workspace_dir: Path, root_dir: Path) -> bool:
-    """Check the recursive entry types without following symlinks."""
+def _workspace_tree_mirrors_root(
+    workspace_dir: Path, root_dir: Path, *, dashboard_assets: Path,
+) -> bool:
+    """Check recursive import entries without following symlinks."""
     pending = [(workspace_dir, root_dir)]
     while pending:
         source, target = pending.pop()
@@ -148,7 +150,17 @@ def _workspace_tree_mirrors_root(workspace_dir: Path, root_dir: Path) -> bool:
                 if not counterpart.is_dir():
                     return False
                 pending.append((child, counterpart))
-            elif not child.is_file() or not counterpart.is_file():
+            elif not child.is_file():
+                return False
+            elif not counterpart.is_file():
+                # Content-hashed dashboard chunks are not Python import
+                # candidates. Their directories and entry types must match
+                # if present; only a missing regular JS leaf is harmless.
+                if target == dashboard_assets and child.suffix == ".js":
+                    try:
+                        counterpart.lstat()
+                    except FileNotFoundError:
+                        continue
                 return False
     return True
 
@@ -233,6 +245,9 @@ def _certified_executable_pth(pth: Path, site: Path, root: Path,
                and all(isinstance(path, str) for path in value)
                for key, value in namespaces.items()):
         return None
+    # The generated output can appear in both the package and namespace maps.
+    # Compare the complete installed path, never a suffix of a namespace path.
+    dashboard_assets = root / "hermes_cli" / "web_dist" / "assets"
     for key, value in mapping.items():
         target = _workspace_path(value, workspace)
         if target != workspace / key:
@@ -242,7 +257,9 @@ def _certified_executable_pth(pth: Path, site: Path, root: Path,
                         and (root_entry / "__init__.py").is_file()
                         and not (root_entry / "__init__.py").is_symlink())
         if target.is_dir():
-            if not root_package or not _workspace_tree_mirrors_root(target, root_entry):
+            if not root_package or not _workspace_tree_mirrors_root(
+                target, root_entry, dashboard_assets=dashboard_assets,
+            ):
                 return None
         elif (root_package or target.is_symlink() or not any(
                 (candidate := target.with_suffix(suffix)).is_file()
@@ -263,7 +280,9 @@ def _certified_executable_pth(pth: Path, site: Path, root: Path,
             return None
         for value in paths:
             source = _workspace_path(value, workspace)
-            if source is None or not _workspace_tree_mirrors_root(source, root_dir):
+            if source is None or not _workspace_tree_mirrors_root(
+                source, root_dir, dashboard_assets=dashboard_assets,
+            ):
                 return None
     # Root-first resolution wins mapped modules and regular packages. The
     # recursive mirror ensures every name the finder's mapped-child fallback

@@ -2832,10 +2832,12 @@ def test_selected_site_listing_failure_refuses_instead_of_empty_inventory(
 
 def _standard_editable_pth(site, project, *, mapping_value=None, namespace_value=None,
                            mapping_key="fixture_editable_pkg",
+                           namespace_key="fixture_namespace",
                            placeholder="'__editable__.fixture-0.0.0.finder' + '.__path_hook__'",
                            extra_statement=""):
     module = "__editable___fixture_0_0_0_finder"
     workspace = project / "workspace"
+    namespace_root = workspace.joinpath(*namespace_key.split("."))
     finder = site / f"{module}.py"
     finder.write_text(
         "from __future__ import annotations\n"
@@ -2848,7 +2850,7 @@ def _standard_editable_pth(site, project, *, mapping_value=None, namespace_value
         f"MAPPING: dict[str, str] = {{{mapping_key!r}: "
         f"{mapping_value if mapping_value is not None else repr(str(workspace / mapping_key))}}}\n"
         f"NAMESPACES: dict[str, list[str]] = "
-        f"{{'fixture_namespace': [{namespace_value if namespace_value is not None else repr(str(workspace / 'fixture_namespace'))}]}}\n"
+        f"{{{namespace_key!r}: [{namespace_value if namespace_value is not None else repr(str(namespace_root))}]}}\n"
         f"PATH_PLACEHOLDER = {placeholder}\n\n"
         "class _EditableFinder:\n"
         "    @classmethod\n"
@@ -3024,21 +3026,86 @@ def test_selected_site_refuses_namespace_with_missing_root_descendant(tmp_path):
         selected_import_paths(project)
 
 
-def _editable_mirror_layout(tmp_path):
+def _editable_mirror_layout(tmp_path, *, mapping_key="fixture_editable_pkg"):
     project = _dependency_project(tmp_path)
     site = _selected_site(project)
-    package = project / "fixture_editable_pkg"
+    package = project / mapping_key
     package.mkdir()
     (package / "__init__.py").write_text("", encoding="utf-8")
     (project / "fixture_namespace").mkdir()
     workspace = project / "workspace"
-    mapped = workspace / "fixture_editable_pkg"
+    mapped = workspace / mapping_key
     mapped.mkdir(parents=True)
     (mapped / "__init__.py").write_text("", encoding="utf-8")
     namespace = workspace / "fixture_namespace"
     namespace.mkdir()
-    _standard_editable_pth(site, project)
+    _standard_editable_pth(site, project, mapping_key=mapping_key)
     return project, site, package, mapped, namespace
+
+
+@pytest.mark.parametrize("namespace_key", ["hermes_cli.web_dist", "hermes_cli.web_dist.assets"])
+def test_selected_site_accepts_divergent_generated_dashboard_chunks(tmp_path, namespace_key):
+    from pm.extras import selected_import_paths
+
+    project, site, package, mapped, _ = _editable_mirror_layout(
+        tmp_path, mapping_key="hermes_cli")
+    for parent, name in ((package, "WebhooksPage-new.js"), (mapped, "WebhooksPage-old.js")):
+        assets = parent / "web_dist" / "assets"
+        assets.mkdir(parents=True)
+        (assets / name).write_text("export {};\n", encoding="utf-8")
+    _standard_editable_pth(site, project, mapping_key="hermes_cli", namespace_key=namespace_key)
+
+    assert selected_import_paths(project) == (project.resolve(), site)
+
+
+@pytest.mark.parametrize(("location", "name", "kind"), [
+    ("web_dist/assets", "chunk.py", "file"),
+    ("web_dist/assets", "chunk.pyc", "file"),
+    ("web_dist/assets", "chunk.abi3.so", "file"),
+    ("web_dist/assets", "namespace", "directory"),
+    ("web_dist/assets", "chunk.js", "workspace-link"),
+    ("web_dist/assets", "chunk.js", "root-link"),
+    ("web_dist/other", "chunk.js", "file"),
+])
+def test_selected_site_refuses_non_dashboard_chunk_drift(tmp_path, location, name, kind):
+    from pm.extras import selected_import_paths
+
+    project, _, package, mapped, _ = _editable_mirror_layout(tmp_path, mapping_key="hermes_cli")
+    for parent in (package, mapped):
+        (parent / location).mkdir(parents=True)
+    child = mapped / location / name
+    if kind == "directory":
+        child.mkdir()
+    elif kind == "workspace-link":
+        child.symlink_to(tmp_path / "missing")
+    else:
+        child.write_bytes(b"fixture")
+        if kind == "root-link":
+            (package / location / name).symlink_to(tmp_path / "missing")
+
+    with pytest.raises(RuntimeError, match="uninspectable import path declaration"):
+        selected_import_paths(project)
+
+
+@pytest.mark.parametrize(("namespace_key", "relative"), [
+    ("hermes_cli.web_dist.assets", "chunk.py"),
+    ("fixture_namespace", "hermes_cli/web_dist/assets/chunk.js"),
+])
+def test_selected_site_refuses_namespace_drift_beyond_dashboard_chunks(
+    tmp_path, namespace_key, relative,
+):
+    from pm.extras import selected_import_paths
+
+    project, site, _, _, _ = _editable_mirror_layout(tmp_path)
+    namespace = Path(*namespace_key.split("."))
+    child = project / "workspace" / namespace / relative
+    child.parent.mkdir(parents=True, exist_ok=True)
+    (project / namespace / relative).parent.mkdir(parents=True, exist_ok=True)
+    child.write_bytes(b"fixture")
+    _standard_editable_pth(site, project, namespace_key=namespace_key)
+
+    with pytest.raises(RuntimeError, match="uninspectable import path declaration"):
+        selected_import_paths(project)
 
 
 @pytest.mark.parametrize("root_child", ["directory", "dangling-symlink"])
