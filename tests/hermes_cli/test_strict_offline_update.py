@@ -331,6 +331,51 @@ def test_dependency_inspection_preserves_invoking_authorization_and_secret_scope
             os.environ["GATEWAY_ALLOW_ALL_USERS"] = before["GATEWAY_ALLOW_ALL_USERS"]
 
 
+@pytest.mark.parametrize(
+    ("step", "profile_index"),
+    [("profile-scope", 0), ("configuration", 1),
+     ("platform-requirements", 0), ("extra-validation", 1)],
+)
+def test_configured_dependency_refusal_reports_native_step(homes, tmp_path, step, profile_index):
+    from hermes_cli.main_install_repair import configured_update_extras
+
+    for home in homes:
+        _config(home)
+    project = _dependency_project(tmp_path, ("mcp",))
+    affected = homes[profile_index]
+    marker = tmp_path / "source-must-not-run"
+    if step == "profile-scope":
+        _config(affected, secrets={"command": {
+            "enabled": True, "command": f"printf invoked > '{marker}'",
+        }})
+    elif step == "configuration":
+        (affected / "gateway.json").write_text('["private-fixture-input"]', encoding="utf-8")
+    elif step == "platform-requirements":
+        _config(affected, platforms={"feishu": {"enabled": "private-fixture-input"}})
+    else:
+        (affected / ".env").write_text(
+            "FEISHU_APP_ID=fixture-app\nFEISHU_APP_SECRET=private-fixture-input\n",
+            encoding="utf-8",
+        )
+
+    with pytest.raises(RuntimeError, match="Cannot inspect configured dependencies for") as caught:
+        configured_update_extras(project, strict=True)
+    assert caught.value.__cause__ is not None
+    diagnostic = getattr(caught.value, "diagnostic", lambda: None)()
+    assert diagnostic == {"step": step, "profile_index": profile_index}
+    assert not marker.exists()
+
+
+def test_configured_dependency_diagnostics_leave_online_inspection_best_effort(homes, tmp_path):
+    from hermes_cli.main_install_repair import configured_update_extras
+
+    root, sibling = homes
+    _config(root)
+    _config(sibling, platforms={"feishu": {"enabled": "not-a-boolean"}})
+    project = _dependency_project(tmp_path, ("mcp",))
+    assert configured_update_extras(project) == []
+
+
 @pytest.mark.parametrize("listing_fails", [False, True])
 def test_offline_plugin_grandfathering_distinguishes_empty_inventory_from_failed_scan(
     homes, monkeypatch, listing_fails,

@@ -6,6 +6,7 @@ import shutil
 import sys
 import time as _time
 
+from enum import StrEnum
 from pathlib import Path
 from typing import NoReturn
 from hermes_cli import _early_recovery as _early_recovery_mod
@@ -249,6 +250,26 @@ def _cleanup_quarantined_exes(scripts_dir: Path | None = None) -> None:
             pass  # still locked or in use — try again next run
 
 
+class _ConfiguredDependencyStep(StrEnum):
+    PROFILE_SCOPE = "profile-scope"
+    CONFIGURATION = "configuration"
+    PLATFORM_REQUIREMENTS = "platform-requirements"
+    EXTRA_VALIDATION = "extra-validation"
+
+
+class ConfiguredDependencyInspectionError(RuntimeError):
+    """Strict per-profile inspection failed. Use diagnostic() for public output."""
+
+    def __init__(self, home: Path, profile_index: int, step: _ConfiguredDependencyStep):
+        super().__init__(f"Cannot inspect configured dependencies for {home}")
+        self._profile_index = profile_index
+        self._step = step
+
+    def diagnostic(self) -> dict[str, str | int]:
+        """Return only the fixed failed step and the ordinal in dependency_homes()."""
+        return {"step": self._step.value, "profile_index": self._profile_index}
+
+
 def configured_update_extras(project_root: Path, *, strict: bool = False,
                              environment_root: Path | None = None) -> list[str]:
     """Read source declarations and the chosen install's dependency metadata without activation."""
@@ -273,18 +294,21 @@ def configured_update_extras(project_root: Path, *, strict: bool = False,
     probe = functools.partial(passive_importable, search_paths=selected_paths) if strict else None
     declared = set(declared_extras(project_root))
     required: set[str] = set()
-    for home in dependency_homes():
+    for profile_index, home in enumerate(dependency_homes()):
         home_token = set_hermes_home_override(home)
         secret_token = None
         multiplex_token = None
+        step = _ConfiguredDependencyStep.PROFILE_SCOPE
         try:
             secrets = build_profile_secret_scope(
                 home, strict=strict, include_external=True, authoritative_external=strict)
             secret_token = set_secret_scope(secrets, profile_home=str(home))
             if home.resolve() != get_routing_process_hermes_home().resolve():
                 multiplex_token = set_multiplex_context(True)
+            step = _ConfiguredDependencyStep.CONFIGURATION
             config = read_yaml_layers(home, strict=strict)
             legacy = load_legacy_gateway_json(home, strict=strict)
+            step = _ConfiguredDependencyStep.PLATFORM_REQUIREMENTS
             routed = home.resolve() != get_routing_process_hermes_home().resolve()
             mode = multiplex_for_passive_inspection(config, legacy, get_secret)
             platforms = configured_platform_requirements(
@@ -292,6 +316,7 @@ def configured_update_extras(project_root: Path, *, strict: bool = False,
                 selected_paths=selected_paths if strict else None,
                 multiplex_active=mode if mode is not None else strict,
                 routed=routed)
+            step = _ConfiguredDependencyStep.EXTRA_VALIDATION
             for platform, requirement in platforms.items():
                 for name in requirement.extras:
                     if name not in declared:
@@ -306,7 +331,7 @@ def configured_update_extras(project_root: Path, *, strict: bool = False,
                 required.add("mcp")
         except Exception as exc:
             if strict:
-                raise RuntimeError(f"Cannot inspect configured dependencies for {home}") from exc
+                raise ConfiguredDependencyInspectionError(home, profile_index, step) from exc
             logger.debug("Configured dependencies for %s skipped: %s", home, exc)
         finally:
             if multiplex_token is not None:
