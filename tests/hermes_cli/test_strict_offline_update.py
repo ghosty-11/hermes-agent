@@ -3267,6 +3267,73 @@ def test_selected_site_refuses_modified_virtualenv_module(tmp_path, monkeypatch)
         extras.selected_import_paths(project)
 
 
+def _setuptools_hook(tmp_path, monkeypatch):
+    import hashlib
+    from pm import extras
+
+    project = _dependency_project(tmp_path)
+    site = _selected_site(project)
+    shim = site / "_distutils_hack" / "__init__.py"
+    shim.parent.mkdir()
+    shim.write_bytes(b"raise AssertionError('the passive probe must not load the finder')\n")
+    monkeypatch.setattr(extras, "_CERTIFIED_DISTUTILS_HACK_HASHES",
+                        {hashlib.sha256(shim.read_bytes()).hexdigest()}, raising=False)
+    declaration = site / "distutils-precedence.pth"
+    declaration.write_bytes(
+        b"import os; var = 'SETUPTOOLS_USE_DISTUTILS'; "
+        b"enabled = os.environ.get(var, 'local') == 'local'; "
+        b"enabled and __import__('_distutils_hack').add_shim(); \n")
+    return project, site, shim, declaration
+
+
+def test_selected_site_accepts_pinned_setuptools_hook_without_executing_it(tmp_path, monkeypatch):
+    import py_compile
+    from pm.extras import passive_module_origin, selected_import_paths
+
+    project, site, shim, _ = _setuptools_hook(tmp_path, monkeypatch)
+    py_compile.compile(str(shim), doraise=True)
+    anchor = site / "optional_sdk.py"
+    anchor.write_text("VALUE = 1\n", encoding="utf-8")
+
+    assert passive_module_origin("optional_sdk", search_paths=selected_import_paths(project)) == str(anchor)
+
+
+@pytest.mark.parametrize("alteration", ["statement", "source", "cache", "shadow", "symlink"])
+def test_selected_site_refuses_substituted_setuptools_hook(tmp_path, monkeypatch, alteration):
+    import py_compile
+    from importlib.util import cache_from_source
+    from pm.extras import selected_import_paths
+
+    project, _, shim, declaration = _setuptools_hook(tmp_path, monkeypatch)
+    if alteration == "statement":
+        declaration.write_bytes(declaration.read_bytes() + b"import warnings\n")
+    elif alteration == "source":
+        shim.write_bytes(b"VALUE = 'not the reviewed source'\n")
+    elif alteration == "cache":
+        other = tmp_path / "other.py"
+        other.write_bytes(b"VALUE = 'not the reviewed bytecode'\n")
+        py_compile.compile(str(other), cfile=cache_from_source(str(shim)), doraise=True)
+    elif alteration == "shadow":
+        (project / "_distutils_hack.py").write_bytes(shim.read_bytes())
+    else:
+        renamed = shim.with_name("copy.py")
+        shim.rename(renamed)
+        shim.symlink_to(renamed)
+
+    with pytest.raises(RuntimeError, match="uninspectable import path declaration"):
+        selected_import_paths(project)
+
+
+@pytest.mark.parametrize("anchor", ["distutils.core", "pip", "test.test_distutils"])
+def test_passive_selected_site_refuses_names_intercepted_by_setuptools(tmp_path, monkeypatch, anchor):
+    from pm.extras import passive_module_origin, selected_import_paths
+
+    project, _, _, _ = _setuptools_hook(tmp_path, monkeypatch)
+    paths = selected_import_paths(project)
+    with pytest.raises(RuntimeError, match="intercepted by the setuptools hook"):
+        passive_module_origin(anchor, search_paths=paths)
+
+
 @pytest.mark.parametrize("change", ["statement", "mapping", "namespace"])
 def test_selected_site_refuses_uncertified_editable_finder(tmp_path, change):
     from pm.extras import selected_import_paths

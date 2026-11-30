@@ -102,6 +102,14 @@ _CERTIFIED_VIRTUALENV_HASHES = frozenset({
 _CERTIFIED_EDITABLE_FINGERPRINTS = frozenset({
     "afde38c19f3bc9cf1e9eb341498e85213ad60e6d494fc040d87d47fb414c8267",
 })
+_DISTUTILS_PTH = "distutils-precedence.pth"
+_CERTIFIED_DISTUTILS_PTH_HASH = "2638ce9e2500e572a5e0de7faed6661eb569d1b696fcba07b0dd223da5f5d224"
+# Both locked wheels install the same declaration and equivalent finders.
+_CERTIFIED_DISTUTILS_HACK_HASHES = frozenset({
+    "df81e6bcba34ee3e3952f776551fb669143b9490fdd6c4caeb32609f97e985b4",  # setuptools 83.0.0
+    "ced72e54431ecf2d8d7dbd8a1e27724f1b171af3ca1503c304bf11c59a7fe861",  # setuptools 84.1.0
+})
+_DISTUTILS_HOOK_ROOTS = frozenset({"distutils", "pip", "test"})
 
 
 def _workspace_path(value: str, workspace: Path) -> Path | None:
@@ -292,6 +300,39 @@ def _certified_executable_pth(pth: Path, site: Path, root: Path,
     return ()
 
 
+def _certify_distutils_hook(pth: Path, paths: tuple[Path, ...]) -> None:
+    """Bind the pinned finder and its selected code without running it."""
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import MAGIC_NUMBER, cache_from_source
+    import marshal
+    import stat
+
+    error = f"uninspectable import path declaration: {pth}"
+    if hashlib.sha256(pth.read_bytes()).hexdigest() != _CERTIFIED_DISTUTILS_PTH_HASH:
+        raise RuntimeError(error)
+    shim = pth.parent / "_distutils_hack" / "__init__.py"
+    if (shim.parent.is_symlink() or shim.is_symlink() or not shim.is_file()
+            or passive_module_origin("_distutils_hack", search_paths=paths) != str(shim)):
+        raise RuntimeError(error)
+    source = shim.read_bytes()
+    if hashlib.sha256(source).hexdigest() not in _CERTIFIED_DISTUTILS_HACK_HASHES:
+        raise RuntimeError(error)
+    cache = Path(cache_from_source(str(shim)))
+    try:
+        info = cache.lstat()
+    except FileNotFoundError:
+        return
+    if cache.parent.is_symlink() or not stat.S_ISREG(info.st_mode):
+        raise RuntimeError(error)
+    # A matching source can still be shadowed by its cached executable code.
+    code = SourceFileLoader("_distutils_hack", str(shim)).source_to_code(source, str(shim))
+    expected = marshal.dumps(code)
+    with cache.open("rb") as stream:
+        header = stream.read(16)
+        if len(header) != 16 or header[:4] != MAGIC_NUMBER or stream.read(len(expected) + 1) != expected:
+            raise RuntimeError(error)
+
+
 def selected_import_paths(project_root: Path) -> tuple[Path, ...]:
     """Search roots activated for this install, never the inspecting interpreter's paths."""
     import zipfile
@@ -319,15 +360,19 @@ def selected_import_paths(project_root: Path) -> tuple[Path, ...]:
     if not site.is_dir():
         raise RuntimeError(f"selected dependency environment has no site-packages: {site}")
     paths = [root, site]
+    distutils_pth = None
     # The editable finder follows the project root and exposes only declared keys.
-    # site.addsitedir processes these in filename order. Only the two standard
-    # executable shims can be certified without running their code.
+    # site.addsitedir processes declarations in filename order. Certify only
+    # the bounded effects of known executable shims; never run one here.
     # Enumerate with an error-propagating listing: glob() swallows OSError and
     # would turn an unreadable selected site into an empty, certified inventory.
     for pth in sorted(site / name for name in os.listdir(site) if name.endswith(".pth")):
         # Reading a FIFO would wait for a writer; metadata must be a regular file.
         if not pth.is_file() or pth.is_symlink():
             raise RuntimeError(f"uninspectable import path declaration: {pth}")
+        if pth.name == _DISTUTILS_PTH:
+            distutils_pth = pth
+            continue
         lines = [line for line in pth.read_text(encoding="utf-8-sig").splitlines()
                  if line.strip() and not line.strip().startswith("#")]
         for raw in lines:
@@ -344,7 +389,10 @@ def selected_import_paths(project_root: Path) -> tuple[Path, ...]:
                 paths.append(candidate)
             elif candidate.exists():
                 raise RuntimeError(f"uninspectable import path declaration: {pth}")
-    return tuple(dict.fromkeys(paths))
+    selected_paths = tuple(dict.fromkeys(paths))
+    if distutils_pth is not None:
+        _certify_distutils_hook(distutils_pth, selected_paths)
+    return selected_paths
 
 
 class UnsupportedSelectedExtension(RuntimeError):
@@ -362,6 +410,12 @@ def passive_module_origin(anchor: str, *, search_paths: tuple[Path, ...]) -> str
     suffixes = (*importlib.machinery.EXTENSION_SUFFIXES, ".py", ".pyc")
     extension_suffixes = tuple(importlib.machinery.EXTENSION_SUFFIXES)
     paths = tuple(Path(p) for p in search_paths)
+    # The pinned setuptools finder leaves path order alone, but it can
+    # intercept these names. Filesystem-only lookup cannot certify them.
+    if parts[0] in _DISTUTILS_HOOK_ROOTS and any(
+        (base / _DISTUTILS_PTH).is_file() for base in paths
+    ):
+        raise RuntimeError(f"passive import is intercepted by the setuptools hook: {anchor}")
     origin = None
     for index, part in enumerate(parts):
         namespaces: list[Path] = []
