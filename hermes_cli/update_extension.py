@@ -46,6 +46,12 @@ CONTEXT_KEYS = ("descriptor_path", "descriptor_sha256", "payload")
 CAPTURED_KEYS = (*CONTEXT_KEYS, "frozen")
 PIN_FIELDS = ("sha256", "size", "mode")
 
+#: Optional bundle member: the Root-reviewed platform-admission record the
+#: strict platform inventory consumes (``pm.platform_admission``). The
+#: descriptor pins it like every other member; nothing else may supply it.
+PLATFORM_ADMISSION_NAME = "platform-admission.json"
+PLATFORM_ADMISSION_MAX_BYTES = 1 << 18
+
 # Bounded reads everywhere: a descriptor names its bytes by digest, so
 # anything past a sane bound is a malformed pin, not evidence to grind.
 DESCRIPTOR_MAX_BYTES = 1 << 18
@@ -482,13 +488,9 @@ def load_update_extension_context(path, *, install_root, home, target, frozen) -
             "payload": captured, "frozen": str(frozen)}
 
 
-def complete_update_extension(captured, *, install_root, home, target) -> dict:
-    """Re-verify the captured context and the whole Root-pinned bundle, then
-    run the entrypoint's ``complete_update`` and record its actual facts.
-
-    Runs only after ``_complete_selected`` succeeds and before any capsule
-    seal. Callback exceptions keep every actual effect and follow the native
-    strict-local settlement unchanged."""
+def _require_captured_context(captured) -> None:
+    """The captured request shape: exact keys, a descriptor path, its digest
+    pin and a JSON-object payload (the ``frozen`` root is the callback's)."""
     if not isinstance(captured, dict) or set(captured) != set(CAPTURED_KEYS):
         raise ValueError("captured update-extension context must record exactly "
                          "descriptor_path, descriptor_sha256, payload and frozen")
@@ -499,9 +501,12 @@ def complete_update_extension(captured, *, install_root, home, target) -> dict:
         raise ValueError("captured update-extension context must pin the descriptor by SHA-256")
     if not isinstance(captured["payload"], dict):
         raise ValueError("captured update-extension payload must be a JSON object")
-    frozen = Path(captured["frozen"])
-    if not frozen.is_dir():
-        raise ValueError("update-extension context names a frozen root that is gone")
+
+
+def _load_captured_descriptor(captured, *, install_root, home, target) -> tuple[dict, dict[str, str]]:
+    """Re-verify one captured context: its shape, the concrete install, home
+    and target, the Root-pinned bundle and the descriptor's digest pin."""
+    _require_captured_context(captured)
     root_value = _normalized_absolute(str(install_root), "update-extension install root")
     home_value = _normalized_absolute(str(home), "update-extension home")
     if not isinstance(target, str) or not _TARGET_RE.fullmatch(target):
@@ -511,11 +516,61 @@ def complete_update_extension(captured, *, install_root, home, target) -> dict:
         target=target, owner=ROOT_UID)
     if _sha256(descriptor_bytes) != captured["descriptor_sha256"]:
         raise ValueError("update-extension descriptor bytes do not match the captured pin")
+    return descriptor, sources
+
+
+@contextmanager
+def reviewed_platform_admission(captured, *, install_root, home, target):
+    """Bind a captured bundle's optional ``platform-admission.json`` member to
+    this process's strict platform inventory, for the ``with`` body only.
+
+    ``captured`` is the request's ``update_extension_context``; ``None`` (no
+    extension requested) is a no-op, so the ordinary route never loads or uses
+    optional evidence. Otherwise the captured shape, the exact concrete
+    install, home and target, the Root ownership and ancestry of the whole
+    bundle and the descriptor's digest pin are re-verified here, from the
+    captured authority alone, in each process that consults the inventory. A
+    bundle without the member stays valid and yields no admission. When the
+    member is pinned, its Root-owned bytes are re-read through the pin (bounded)
+    and enter ``pm.platform_admission.use_platform_admission``; a malformed or
+    drifting record fails closed before the body runs."""
+    if captured is None:
+        yield
+        return
+    descriptor, _sources = _load_captured_descriptor(
+        captured, install_root=install_root, home=home, target=target)
+    pin = descriptor["files"].get(PLATFORM_ADMISSION_NAME)
+    if pin is None:
+        yield
+        return
+    member = Path(captured["descriptor_path"]).parent / PLATFORM_ADMISSION_NAME
+    raw = _verify_pinned_file(member, pin, "update-extension platform admission",
+                              owner=ROOT_UID, limit=PLATFORM_ADMISSION_MAX_BYTES)
+    from pm.platform_admission import use_platform_admission
+
+    with use_platform_admission(raw):
+        yield
+
+
+def complete_update_extension(captured, *, install_root, home, target) -> dict:
+    """Re-verify the captured context and the whole Root-pinned bundle, then
+    run the entrypoint's ``complete_update`` and record its actual facts.
+
+    Runs only after ``_complete_selected`` succeeds and before any capsule
+    seal. Callback exceptions keep every actual effect and follow the native
+    strict-local settlement unchanged."""
+    _require_captured_context(captured)
+    frozen = Path(captured["frozen"])
+    if not frozen.is_dir():
+        raise ValueError("update-extension context names a frozen root that is gone")
+    descriptor, sources = _load_captured_descriptor(
+        captured, install_root=install_root, home=home, target=target)
+    transaction = descriptor["transaction"]
     try:
         with _pinned_entry(sources, descriptor["entrypoint"]) as module:
             applied = _require_callback(module, "complete_update")(
-                captured["payload"], install_root=Path(root_value), home=Path(home_value),
-                target=target, frozen=frozen)
+                captured["payload"], install_root=Path(transaction["install_root"]),
+                home=Path(transaction["home"]), target=target, frozen=frozen)
     except SystemExit as exc:
         if isinstance(exc.code, int) and exc.code:
             raise  # a nonzero status keeps the native SystemExit settlement

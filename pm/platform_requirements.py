@@ -42,6 +42,7 @@ def _platform_inventory(config: dict, *, source_root: Path | None = None,
     )
     from hermes_cli.plugins_manifest import manifest_key
     from hermes_yaml import safe_load
+    from pm.platform_admission import current_platform_admission
 
     if source_root is None:
         from pm.paths import repo_root
@@ -87,13 +88,25 @@ def _platform_inventory(config: dict, *, source_root: Path | None = None,
     winners = resolve_manifest_winners(manifests)
     known: set[str] = set(_BUILTIN_PLATFORM_VALUES) | declared_ids
     catalog: dict[str, PlatformRequirements] = {}
+    reviewed = current_platform_admission() if selected_paths is not None else None
+    reviewed_keys: set[str] = set()
+    replacements: set[str] = set()
     for key, manifest in winners.items():
         if manifest.source == "bundled" and key not in bundled_keys:
             continue
         verdict = gate_manifest(manifest, disabled, enabled, strict=True)
         if manifest.source != "bundled":
             if verdict.action in {"load", "defer", "load_now"}:
-                raise ValueError(f"selected custom plugin may register a platform: {key}")
+                if reviewed is None:
+                    raise ValueError(f"selected custom plugin may register a platform: {key}")
+                platforms = reviewed.verify(key, manifest.source, manifest.path)
+                if manifest.kind == "platform" and not platforms:
+                    raise ValueError(f"reviewed platform plugin has no replacement: {key}")
+                if replacements.intersection(platforms):
+                    raise ValueError(f"duplicate reviewed platform replacement: {key}")
+                replacements.update(platforms)
+                reviewed_keys.add(key)
+                continue
             if manifest.kind == "platform" and manifest.path and manifest.source != "entrypoint":
                 # Disabled identities remain known without admitting their requirements.
                 path = Path(manifest.path)
@@ -122,6 +135,10 @@ def _platform_inventory(config: dict, *, source_root: Path | None = None,
             known.add(platform)
             if verdict.action == "defer":
                 catalog[platform] = PlatformRequirements(tuple(extras), tuple(env))
+    if reviewed is not None:
+        reviewed.require_exact(reviewed_keys)
+        if replacements.difference(catalog):
+            raise ValueError("reviewed replacement is not an admitted bundled platform")
     for platform in _BUILTIN_PLATFORM_VALUES - declared_ids:
         catalog[platform] = PlatformRequirements((), ())
     return catalog, known, aliases, declared_ids

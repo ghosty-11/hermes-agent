@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import codecs
 import json
+from contextlib import nullcontext
 import os
 import runpy
 import shutil
@@ -572,6 +573,7 @@ def _complete_selected(request: dict) -> bool:
     from hermes_cli.update_launch_files import refresh_launch_files
     from hermes_cli.update_receipt import (
         TAIL_FOLLOWUPS, record_build_stage, record_followup, record_skip, record_stage)
+    from hermes_cli.update_extension import reviewed_platform_admission
 
     root = Path(request["source"])
     main.PROJECT_ROOT = root
@@ -601,14 +603,23 @@ def _complete_selected(request: dict) -> bool:
         _resume_paused_before_build(request)
 
     try:
-        runtime_safe = complete_source_checkout(
-            root, desktop=request["desktop"], assume_yes=request["assume_yes"],
-            gateway_mode=request["gateway_mode"], pre_update_snapshot_id=request["snapshot_id"],
-            pre_update_version=request["pre_update_version"],
-            completion_message=request.get("completion_message"),
-            announce=None if request.get("completion_message") else "\n✓ Code updated!",
-            followups=followups, after_dependencies=prepare_gateways,
-            **({"offline": True} if request.get("offline") else {}))
+        # The strict offline tail's platform inventory admits a reviewed custom
+        # platform only through the captured bundle's Root-pinned member,
+        # re-verified in this fresh interpreter from the captured authority;
+        # the ordinary route never loads it.
+        admission = (reviewed_platform_admission(
+            request["update_extension_context"], install_root=root, home=Path(request["home"]),
+            target=request["expected_sha"])
+            if request.get("offline") and request.get("update_extension_context") else nullcontext())
+        with admission:
+            runtime_safe = complete_source_checkout(
+                root, desktop=request["desktop"], assume_yes=request["assume_yes"],
+                gateway_mode=request["gateway_mode"], pre_update_snapshot_id=request["snapshot_id"],
+                pre_update_version=request["pre_update_version"],
+                completion_message=request.get("completion_message"),
+                announce=None if request.get("completion_message") else "\n✓ Code updated!",
+                followups=followups, after_dependencies=prepare_gateways,
+                **({"offline": True} if request.get("offline") else {}))
     except (Exception, SystemExit) as exc:  # health: allow BLE001 -- e.g. the shared update lock refused the tail
         if _strict_local(request):
             raise

@@ -64,6 +64,28 @@ The offline tail records release-history fetch and optional new default-tool
 acquisition as not attempted; remote memory-provider profile syncs left core with
 their providers and are not attempted in any mode.
 
+An update-extension bundle can pin `platform-admission.json` for
+strict local dependency inspection. Version 1 maps each canonical
+dependency home to its complete set of reviewed custom plugin winners.
+Each winner binds the canonical directory path, artifact tree digest,
+and the bundled platforms it replaces. An empty replacement list is
+an explicit reviewed assertion, not a result inferred from the plugin
+manifest. The review must cover the plugin's runtime import closure
+as well as the files whose identity the updater checks.
+A named profile may link to a shared plugin directory only if the
+link resolves to the exact reviewed path. Every artifact member must
+have the same owner (the service user or root). Links inside the
+artifact tree refuse. The checks do not make the plugin immutable
+after inspection.
+
+The native preflight and selected-interpreter completion recheck the
+protected member and the current scope. Unknown origins, missing or
+changed winners, and duplicate or unavailable replacements refuse.
+Replacements use the pinned bundled declarations. The record grants
+no plugin capabilities and does not supply configured dependency
+names or authorize secret source loading. Without the pinned member,
+selected custom plugins still make strict platform inspection refuse.
+
 Completion publishes the verified private tool closure into the writable store.
 It reuses entries that already match the target pin and digest without replacing
 their bytes, timestamps or other metadata. Those resources remain part of the

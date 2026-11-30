@@ -660,6 +660,95 @@ def test_native_finish_seals_extension_effect_and_rollback_restores_preimage(nat
     assert json.loads(manifest.read_text())["state"] == "restored"
 
 
+@pytest.mark.parametrize("pinned", [True, False], ids=["protected-member", "caller-payload"])
+def test_native_update_admits_reviewed_platforms_in_both_phases(native_environment, monkeypatch, pinned):
+    from hermes_cli import local_update_preflight, source_completion, update_cmd, update_receipt
+    from pm.platform_admission import current_platform_admission, plugin_tree_sha256
+    from pm.platform_requirements import _platform_inventory
+
+    env = native_environment
+    plugin = env.home / "plugins" / "reviewed-tool"
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.yaml").write_text("name: reviewed-tool\nkind: standalone\n", encoding="utf-8")
+    (plugin / "__init__.py").write_text(
+        'raise AssertionError("strict inventory must not load plugin code")\n', encoding="utf-8")
+    record = {"version": 1, "homes": {str(env.home): {"reviewed-tool": {
+        "path": str(plugin), "tree_sha256": plugin_tree_sha256(plugin), "replaces": ["feishu"],
+    }}}}
+    members = {"ext.py": _ENTRYPOINT, "witness_sidecar.py": _SIDECAR}
+    if pinned:
+        members["platform-admission.json"] = json.dumps(record)
+    built = _write_extension_bundle(env.base, install_root=env.install_value,
+                                    home=env.home_value, target=env.target, members=members)
+    if not pinned:
+        context = json.loads(built.context.read_text(encoding="utf-8"))
+        context["payload"]["platform_admission"] = record
+        built.context.write_text(json.dumps(context), encoding="utf-8")
+    _adapt_root_pinned_trust(monkeypatch)
+    monkeypatch.setattr(update_receipt, "_collection_enabled_now", lambda: None)
+    selected = {"plugins": {"enabled": ["reviewed-tool", "platforms/feishu"]}}
+    scope = Path(__file__).resolve().parents[2]
+    phases = []
+
+    def inspect(phase):
+        catalog, *_ = _platform_inventory(selected, source_root=scope, selected_paths=())
+        assert catalog["feishu"].extras == ("feishu",)
+        phases.append(phase)
+
+    stage = local_update_preflight.stage_local_inputs
+
+    def stage_inputs(*args):
+        inspect("stage")
+        return stage(*args)
+
+    def complete(*args, **kwargs):
+        inspect("completion")
+        return True
+
+    monkeypatch.setattr(local_update_preflight, "stage_local_inputs", stage_inputs)
+    monkeypatch.setattr(source_completion, "complete_source_checkout", complete)
+    args = SimpleNamespace(source_repo=str(env.source), target=env.target,
+                           required_extra=[], update_extension_context=str(built.context))
+    if pinned:
+        update_cmd._cmd_local_update(args, gateway_mode=False)
+        assert phases == ["stage", "completion"]
+        assert _git(env.root, "rev-parse", "HEAD") == env.target
+        assert json.loads(env.capsule_manifest().read_text(encoding="utf-8"))["state"] == "sealed"
+    else:
+        with pytest.raises(ValueError, match="selected custom plugin may register a platform"):
+            update_cmd._cmd_local_update(args, gateway_mode=False)
+        assert not phases
+        assert _git(env.root, "rev-parse", "HEAD") == env.before
+    assert current_platform_admission() is None
+
+
+def test_reviewed_platform_context_rechecks_the_pinned_member(tmp_path, monkeypatch):
+    from hermes_cli import update_extension
+    from pm.platform_admission import current_platform_admission
+
+    installed, home = tmp_path / "installed", tmp_path / "home"
+    installed.mkdir()
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    _adapt_root_pinned_trust(monkeypatch)
+    name = "platform-admission.json"
+    record = {"version": 1, "homes": {str(home): {}}}
+    target = "7" * 40
+    sealed = _write_extension_bundle(
+        tmp_path, install_root=str(installed), home=str(home), target=target,
+        members={"ext.py": _ENTRYPOINT, "witness_sidecar.py": _SIDECAR, name: json.dumps(record)},
+    )
+    captured = update_extension.load_update_extension_context(
+        sealed.context, install_root=installed, home=home, target=target, frozen=installed)
+    (sealed.bundle / name).write_text(json.dumps({**record, "version": 2}), encoding="utf-8")
+    with pytest.raises(ValueError, match="descriptor pin"):
+        with update_extension.reviewed_platform_admission(
+            captured, install_root=installed, home=home, target=target,
+        ):
+            pytest.fail("changed platform authority reached strict inspection")
+    assert current_platform_admission() is None
+
+
 def test_extension_phase_failure_keeps_actual_effects_and_seals_the_capsule(
         native_environment, monkeypatch):
     """A failing complete_update follows the ordinary nonzero settlement: the

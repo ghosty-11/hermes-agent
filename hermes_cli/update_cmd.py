@@ -1840,12 +1840,18 @@ def _cmd_local_update(args, *, gateway_mode: bool) -> None:
     from hermes_cli.local_update_preflight import stage_local_inputs
     from hermes_cli.local_update_rollback import (
         _capsule_authority, _read_manifest, verify_local_update_preimage)
+    from hermes_cli.update_extension import reviewed_platform_admission
 
     opts = _resolve_update_options(args, gateway_mode)
     from pm.process_scope import ProcessStillRunning, retained_directory
     with retained_directory(prefix="hermes-local-preflight-") as temporary:
-        extras = stage_local_inputs(source, root, Path(temporary),
-                                    getattr(args, "required_extra", []))
+        # The strict inventory this preflight runs admits a reviewed custom
+        # platform only through the captured bundle's Root-pinned member,
+        # re-verified here in this process from the captured authority.
+        with reviewed_platform_admission(extension_context, install_root=root, home=home,
+                                         target=target):
+            extras = stage_local_inputs(source, root, Path(temporary),
+                                        getattr(args, "required_extra", []))
         # Object transfer changes no branch or active selection. Keep the
         # validated private bytes until the selected worker has finished.
         transfer_local_source(root, source, target)
