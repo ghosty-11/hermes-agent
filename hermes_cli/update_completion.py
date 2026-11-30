@@ -461,6 +461,17 @@ def _settle_after_commit(request: dict, result_path: Path, step: str, reason: st
     return _write_bootstrap_result(request, result_path, code, receipt)
 
 
+def _reviewed_local_dependencies(request: dict):
+    captured = request.get("update_extension_context")
+    if not request.get("offline") or captured is None:
+        return nullcontext()
+    from hermes_cli.update_extension import reviewed_platform_admission
+
+    return reviewed_platform_admission(
+        captured, install_root=Path(request["source"]), home=Path(request["home"]),
+        target=request["expected_sha"], capsule=request.get("local_rollback_manifest"))
+
+
 def _prepare(request: dict, request_path: Path, result_path: Path) -> int:
     import pm
     from pm import receipt
@@ -482,6 +493,15 @@ def _prepare(request: dict, request_path: Path, result_path: Path) -> int:
         if refused is not None:
             raise RuntimeError("could not join the update's checkout lock "
                                f"({refused.reason or f'held by process {refused.pid}'})")
+    # Revalidate the observed names and the staged graph before publishing
+    # tools or changing dependency state. These names never opt back in.
+    with _reviewed_local_dependencies(request) as names:
+        if names is not None:
+            staged = request.get("required_extras")
+            if not isinstance(staged, list) or not set(names).issubset(staged):
+                raise RuntimeError("the staged dependency graph is missing protected configured names")
+    automatic = list(names) if names is not None else None
+
     from hermes_cli.venv_sync import arm_completion, collect_superseded_generations
 
     # The foreign-owned-venv refusal runs in the parent BEFORE the swap (update_cmd_commit
@@ -525,7 +545,8 @@ def _prepare(request: dict, request_path: Path, result_path: Path) -> int:
             extras = request["required_extras"] if "required_extras" in request else first_generation_selection(root)
             pm.sync_venv(extras, explicit=True, project_root=root,
                          evict_incompatible_plugins=not request.get("offline", False),
-                         **({"offline": True} if request.get("offline") else {}))
+                         **({"offline": True} if request.get("offline") else {}),
+                         **({"automatic": automatic} if automatic is not None else {}))
             if not request.get("offline"):
                 collect_superseded_generations(root)
         finally:
@@ -573,7 +594,6 @@ def _complete_selected(request: dict) -> bool:
     from hermes_cli.update_launch_files import refresh_launch_files
     from hermes_cli.update_receipt import (
         TAIL_FOLLOWUPS, record_build_stage, record_followup, record_skip, record_stage)
-    from hermes_cli.update_extension import reviewed_platform_admission
 
     root = Path(request["source"])
     main.PROJECT_ROOT = root
@@ -603,15 +623,7 @@ def _complete_selected(request: dict) -> bool:
         _resume_paused_before_build(request)
 
     try:
-        # The strict offline tail's platform inventory admits a reviewed custom
-        # platform only through the captured bundle's Root-pinned member,
-        # re-verified in this fresh interpreter from the captured authority;
-        # the ordinary route never loads it.
-        admission = (reviewed_platform_admission(
-            request["update_extension_context"], install_root=root, home=Path(request["home"]),
-            target=request["expected_sha"])
-            if request.get("offline") and request.get("update_extension_context") else nullcontext())
-        with admission:
+        with _reviewed_local_dependencies(request):
             runtime_safe = complete_source_checkout(
                 root, desktop=request["desktop"], assume_yes=request["assume_yes"],
                 gateway_mode=request["gateway_mode"], pre_update_snapshot_id=request["snapshot_id"],

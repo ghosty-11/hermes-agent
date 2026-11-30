@@ -273,6 +273,16 @@ class ConfiguredDependencyInspectionError(RuntimeError):
 def configured_update_extras(project_root: Path, *, strict: bool = False,
                              environment_root: Path | None = None) -> list[str]:
     """Read source declarations and the chosen install's dependency metadata without activation."""
+    if strict:
+        from pm.dependency_names import current_dependency_names
+
+        names = current_dependency_names()
+        if names is not None:
+            from pm.extras import selected_import_paths
+
+            dependency_root = project_root if environment_root is None else environment_root
+            return names.resolve(project_root, selected_import_paths(dependency_root))
+
     from agent.secret_scope import (
         build_profile_secret_scope, get_secret, reset_secret_scope, set_secret_scope,
         reset_multiplex_context, set_multiplex_context,

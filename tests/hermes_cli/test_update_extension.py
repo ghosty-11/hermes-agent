@@ -722,6 +722,222 @@ def test_native_update_admits_reviewed_platforms_in_both_phases(native_environme
     assert current_platform_admission() is None
 
 
+@pytest.mark.parametrize("case", [
+    "valid", "caller-payload", "expired", "future", "wrong-baseline", "config-drift",
+    "legacy-drift", "plugin-drift", "no-platform-proof", "omitted-home", "omitted-mcp",
+    "overstated", "declined", "completion-drift", "missing-sdk",
+])
+def test_native_update_uses_protected_configured_names(native_environment, monkeypatch, case):
+    import time
+
+    from agent import secret_scope
+    from hermes_cli import local_update_preflight, main_install_repair, source_completion, update_cmd, update_receipt
+    from pm import extras
+    from pm.platform_admission import plugin_tree_sha256
+
+    env = native_environment
+    config = env.home / "config.yaml"
+    config.write_text("plugins: {enabled: [reviewed-helper]}\n", encoding="utf-8")
+    sibling = env.home / "profiles" / "research"
+    sibling.mkdir(parents=True)
+    sibling_config = sibling / "config.yaml"
+    sibling_config.write_text("mcp_servers: {review: {command: never-run}}\n", encoding="utf-8")
+    sibling_config_bytes = sibling_config.read_bytes()
+    plugin = env.home / "plugins" / "reviewed-helper"
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.yaml").write_text("name: reviewed-helper\nkind: standalone\n", encoding="utf-8")
+    (plugin / "__init__.py").write_text('raise AssertionError("plugin was imported")\n', encoding="utf-8")
+    base_config = config.read_bytes()
+    anchors = env.base / "selected-imports"
+    anchors.mkdir()
+    for name in ("discord", "mcp"):
+        (anchors / f"{name}.py").write_text('raise AssertionError("anchor was imported")\n', encoding="utf-8")
+    monkeypatch.setattr(extras, "selected_import_paths", lambda root: (anchors,))
+    monkeypatch.setattr(update_receipt, "_collection_enabled_now", lambda: None)
+    if case == "declined":
+        monkeypatch.setattr(extras, "declined_extras", lambda root=None: frozenset({"mcp"}))
+    secret_calls = []
+
+    def unavailable_scope(*args, **kwargs):
+        secret_calls.append(True)
+        raise RuntimeError("masked provider scope is unavailable")
+
+    monkeypatch.setattr(secret_scope, "build_profile_secret_scope", unavailable_scope)
+    now = int(time.time())
+    names = {
+        "version": 1, "baseline_head": env.before,
+        "observed_at": now, "names": ["discord", "mcp"],
+        "homes": {
+            str(env.home): {"config_sha256": hashlib.sha256(base_config).hexdigest(), "legacy_sha256": None},
+            str(sibling): {"config_sha256": hashlib.sha256(sibling_config_bytes).hexdigest(), "legacy_sha256": None},
+        },
+    }
+    if case == "expired":
+        names["observed_at"] -= 7200
+    if case == "future":
+        names["observed_at"] += 7200
+    if case == "wrong-baseline":
+        names["baseline_head"] = "f" * 40
+    if case == "omitted-mcp":
+        names["names"] = ["discord"]
+    if case == "omitted-home":
+        del names["homes"][str(sibling)]
+    if case == "overstated":
+        names["names"] = ["discord", "mcp", "pdf"]
+    members = {"ext.py": _ENTRYPOINT, "witness_sidecar.py": _SIDECAR}
+    if case != "no-platform-proof":
+        members["platform-admission.json"] = json.dumps({"version": 1, "homes": {
+            str(env.home): {
+                "reviewed-helper": {"path": str(plugin), "tree_sha256": plugin_tree_sha256(plugin), "replaces": []},
+            },
+            str(sibling): {},
+        }})
+    if case != "caller-payload":
+        members["configured-dependency-names.json"] = json.dumps(names)
+    built = _write_extension_bundle(
+        env.base, install_root=env.install_value, home=env.home_value, target=env.target, members=members)
+    if case == "caller-payload":
+        caller_context = json.loads(built.context.read_bytes())
+        caller_context["payload"]["configured_dependency_names"] = names
+        built.context.write_text(json.dumps(caller_context), encoding="utf-8")
+    if case == "config-drift":
+        config.write_bytes(base_config + b"# changed\n")
+    if case == "legacy-drift":
+        (env.home / "gateway.json").write_text("{}", encoding="utf-8")
+    if case == "plugin-drift":
+        (plugin / "__init__.py").write_text("def register(ctx): pass\n", encoding="utf-8")
+    _adapt_root_pinned_trust(monkeypatch)
+
+    target_source = Path(__file__).resolve().parents[2]
+    phases = []
+    stage = local_update_preflight.stage_local_inputs
+
+    def stage_inputs(*args):
+        selected, _ = local_update_preflight.admitted_extras(target_source, env.root, [])
+        assert {"discord", "mcp"} <= set(selected)
+        phases.append("stage")
+        stage(*args)
+        if case == "completion-drift":
+            sibling_config.write_bytes(sibling_config_bytes + b"# changed after staging\n")
+        if case == "missing-sdk":
+            (anchors / "discord.py").unlink()
+        return selected
+
+    def complete(*args, **kwargs):
+        main_install_repair._install_configured_features_missing_deps(target_source, offline=True)
+        phases.append("completion")
+        return True
+
+    def run_completion(request):
+        if case == "valid":
+            from contextlib import nullcontext
+
+            import pm
+            from hermes_cli import gitlock, main_web_build, update_completion, venv_sync
+            from pm import build_operations, client, paths, receipt
+            from pm.install import _without_new_declines
+
+            def premature_publication(*args, **kwargs):
+                pytest.fail("bootstrap changed dependency state before rejecting a changed graph")
+
+            with monkeypatch.context() as refused:
+                refused.setattr(venv_sync, "arm_completion", premature_publication)
+                changed = {**request, "required_extras": ["discord"]}
+                with pytest.raises(RuntimeError, match="staged dependency graph"):
+                    update_completion._prepare(changed, env.base / "refused.json", env.base / "unused.json")
+
+            class BootstrapSelectionObserved(Exception):
+                pass
+
+            def observe_sync(staged, *, automatic=None, **kwargs):
+                # A decline landing between admission and the PM lock must
+                # remove the automatic name, not turn it into an opt-in.
+                with monkeypatch.context() as during_sync:
+                    during_sync.setattr(extras, "declined_extras", lambda root=None: frozenset({"mcp"}))
+                    package = SimpleNamespace(project_root=lambda: env.root)
+                    selected = _without_new_declines(package, staged, automatic)
+                assert "mcp" not in selected and "discord" in selected
+                raise BootstrapSelectionObserved
+
+            with monkeypatch.context() as bootstrap:
+                bootstrap.setattr(pm, "sync_venv", observe_sync)
+                for module, name in (
+                    (venv_sync, "arm_completion"), (gitlock, "convert_treeless_checkout_first"),
+                    (main_web_build, "_settle_checkout_bytecode"), (client, "ensure_tools_for_sync"),
+                    (build_operations, "stage_tools"), (receipt, "last_for_update"),
+                ):
+                    bootstrap.setattr(module, name, lambda *args, **kwargs: None)
+                bootstrap.setattr(paths, "lockfile_path", lambda: target_source / "pm" / "lock.json")
+                bootstrap.setattr(receipt, "worker_context", lambda _: nullcontext())
+                with pytest.raises(BootstrapSelectionObserved):
+                    update_completion._prepare(
+                        request, env.base / "bootstrap.json", env.base / "bootstrap-result.json")
+            phases.append("bootstrap")
+
+            # A fresh interpreter gets no contextvars, site hooks or credentials.
+            # Adapt only the fixture's root trust anchor and import roots.
+            child = """
+import json, os, stat, sys
+from pathlib import Path
+source, anchors = map(Path, sys.argv[1:3])
+sys.path[:0] = [str(source), *sys.argv[3:]]
+from agent import secret_scope
+from hermes_cli import main_install_repair, update_extension
+from pm import extras
+def owner_read(*args, **kwargs):
+    raise AssertionError('dependency inspection tried to load an owner scope')
+def fixture_ancestry(directory, label, *, owner=None):
+    info = os.stat(directory)
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o022:
+        raise ValueError('unsafe fixture bundle')
+secret_scope.build_profile_secret_scope = owner_read
+update_extension.ROOT_UID = os.geteuid()
+update_extension.require_protected_ancestry = fixture_ancestry
+extras.selected_import_paths = lambda root: (anchors,)
+request = json.load(sys.stdin)
+with update_extension.reviewed_platform_admission(
+    request['update_extension_context'], install_root=request['source'],
+    home=request['home'], target=request['expected_sha'], capsule=request['local_rollback_manifest'],
+):
+    main_install_repair._install_configured_features_missing_deps(source, offline=True)
+"""
+            interpreter = subprocess.run(
+                [sys.executable, "-I", "-S", "-B", "-c", child, str(target_source), str(anchors),
+                 *(p for p in sys.path if p and Path(p).is_absolute())],
+                input=json.dumps(request), text=True, capture_output=True, timeout=10,
+                env={"PATH": os.defpath, "HOME": str(env.home), "HERMES_HOME": str(env.home),
+                     "HERMES_INSTALL_ROOT": str(env.root)},
+            )
+            assert interpreter.returncode == 0, interpreter.stderr
+            phases.append("fresh-child")
+        return _in_process_completion(request)
+
+    monkeypatch.setattr(local_update_preflight, "stage_local_inputs", stage_inputs)
+    monkeypatch.setattr(source_completion, "complete_source_checkout", complete)
+    monkeypatch.setattr(update_cmd, "run_completion", run_completion)
+    args = SimpleNamespace(source_repo=str(env.source), target=env.target,
+                           required_extra=[], update_extension_context=str(built.context))
+    if case == "valid":
+        update_cmd._cmd_local_update(args, gateway_mode=False)
+        assert phases == ["stage", "bootstrap", "fresh-child", "completion"]
+        assert _git(env.root, "rev-parse", "HEAD") == env.target
+        assert json.loads(env.capsule_manifest().read_bytes())["state"] == "sealed"
+    elif case in {"completion-drift", "missing-sdk"}:
+        with pytest.raises(SystemExit) as failed:
+            update_cmd._cmd_local_update(args, gateway_mode=False)
+        assert failed.value.code == 1
+        assert phases == ["stage"]
+        assert not env.effect.exists()
+        assert json.loads(env.capsule_manifest().read_bytes())["state"] == "sealed"
+    else:
+        expected = main_install_repair.ConfiguredDependencyInspectionError if case == "caller-payload" else ValueError
+        with pytest.raises(expected):
+            update_cmd._cmd_local_update(args, gateway_mode=False)
+        assert not phases
+        assert _git(env.root, "rev-parse", "HEAD") == env.before
+    assert secret_calls == ([True] if case == "caller-payload" else [])
+
+
 def test_reviewed_platform_context_rechecks_the_pinned_member(tmp_path, monkeypatch):
     from hermes_cli import update_extension
     from pm.platform_admission import current_platform_admission

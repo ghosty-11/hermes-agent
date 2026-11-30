@@ -86,6 +86,24 @@ no plugin capabilities and does not supply configured dependency
 names or authorize secret source loading. Without the pinned member,
 selected custom plugins still make strict platform inspection refuse.
 
+For a credential-masked local update, the same bundle can pin
+`configured-dependency-names.json` alongside `platform-admission.json`.
+Version 1 binds the sorted configured extra names to the installed
+baseline, the exact dependency homes, and each home's `config.yaml`
+and `gateway.json` file digests (or their absence). The caller's
+payload and manual `--required-extra` arguments do not supply this
+authority. The issuer must obtain the names from current owner-side
+inspection; an observation expires after one hour.
+
+Staging, dependency preparation, and selected-interpreter completion
+verify the protected record against this transaction. The handoff
+accepts literal file-based selectors without managed configuration
+or plugin-path overrides. It rechecks the plugin winners, required
+declarations, explicit declines, host compatibility, and passive
+availability in the selected interpreter. It never opens dotenv or
+calls a credential provider. If the bundle omits the names member,
+strict dependency inspection keeps its existing behavior.
+
 Completion publishes the verified private tool closure into the writable store.
 It reuses entries that already match the target pin and digest without replacing
 their bytes, timestamps or other metadata. Those resources remain part of the

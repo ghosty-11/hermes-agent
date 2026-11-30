@@ -32,7 +32,7 @@ import re
 import stat
 import sys
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path, PurePosixPath
 
 #: The only identity whose bundle bytes this framework will execute.
@@ -51,6 +51,14 @@ PIN_FIELDS = ("sha256", "size", "mode")
 #: descriptor pins it like every other member; nothing else may supply it.
 PLATFORM_ADMISSION_NAME = "platform-admission.json"
 PLATFORM_ADMISSION_MAX_BYTES = 1 << 18
+#: Optional bundle member: the Root-observed configured dependency names the
+#: strict configured-inspection consumes (``pm.dependency_names``). The
+#: descriptor pins it like every other member; a caller payload or config
+#: field never supplies it, and it requires the sibling platform-admission
+#: record (even with an empty claim set) so plugin artifacts and winners can
+#: be rechecked with the same authority.
+CONFIGURED_NAMES_NAME = "configured-dependency-names.json"
+CONFIGURED_NAMES_MAX_BYTES = 1 << 18
 
 # Bounded reads everywhere: a descriptor names its bytes by digest, so
 # anything past a sane bound is a malformed pin, not evidence to grind.
@@ -519,10 +527,43 @@ def _load_captured_descriptor(captured, *, install_root, home, target) -> tuple[
     return descriptor, sources
 
 
+def captured_capsule_baseline(capsule, *, install_root, home, target) -> str:
+    """The proven pre-update ``before`` head of one exact captured transaction.
+
+    The shared offline reader for every later consumer of the names evidence:
+    the capsule's own authority (owner-only, link-free, bounded) opens and its
+    manifest is read only here — lazily, only when a names member asks for it
+    — and only the exact transaction can stand in for this update's preimage:
+    the captured state, this install, this invoking home, this target. The
+    manifest's ``before`` head is the baseline the names record must repeat."""
+    root_value = _normalized_absolute(str(install_root), "update-extension install root")
+    home_value = _normalized_absolute(str(home), "update-extension home")
+    if not isinstance(target, str) or not _TARGET_RE.fullmatch(target):
+        raise ValueError("update-extension names admission requires a full lowercase 40-hex target")
+    if not isinstance(capsule, (str, os.PathLike)) or not str(capsule):
+        raise ValueError("configured dependency names require this transaction's captured capsule")
+    from hermes_cli.local_update_rollback import _capsule_authority, _read_manifest
+
+    with _capsule_authority(Path(os.fspath(capsule))) as authority:
+        data = _read_manifest(authority)
+    if data["state"] != "captured":
+        raise ValueError("configured dependency names require the captured pre-update capsule state")
+    install, invoking, recorded_target = data.get("install"), data.get("invoking"), data.get("target")
+    if (recorded_target != target
+            or not isinstance(install, str) or Path(install) != Path(root_value)
+            or not isinstance(invoking, str) or Path(invoking) != Path(home_value)):
+        raise ValueError("configured dependency names capsule describes another transaction")
+    before = data.get("before")
+    if not isinstance(before, str) or not _TARGET_RE.fullmatch(before):
+        raise ValueError("configured dependency names capsule names no captured before head")
+    return before
+
+
 @contextmanager
-def reviewed_platform_admission(captured, *, install_root, home, target):
-    """Bind a captured bundle's optional ``platform-admission.json`` member to
-    this process's strict platform inventory, for the ``with`` body only.
+def reviewed_platform_admission(captured, *, install_root, home, target,
+                                baseline=None, capsule=None):
+    """Bind a captured bundle's optional Root-pinned evidence members to this
+    process's strict inventories, for the ``with`` body only.
 
     ``captured`` is the request's ``update_extension_context``; ``None`` (no
     extension requested) is a no-op, so the ordinary route never loads or uses
@@ -530,26 +571,61 @@ def reviewed_platform_admission(captured, *, install_root, home, target):
     install, home and target, the Root ownership and ancestry of the whole
     bundle and the descriptor's digest pin are re-verified here, from the
     captured authority alone, in each process that consults the inventory. A
-    bundle without the member stays valid and yields no admission. When the
-    member is pinned, its Root-owned bytes are re-read through the pin (bounded)
-    and enter ``pm.platform_admission.use_platform_admission``; a malformed or
-    drifting record fails closed before the body runs."""
+    bundle without a member stays valid and yields no evidence for it; when a
+    member is pinned, its Root-owned bytes are re-read through the pin
+    (bounded) and its inventory enters for the body; a malformed or drifting
+    record fails closed before the body runs.
+
+    ``platform-admission.json`` enters ``pm.platform_admission
+    .use_platform_admission``. ``configured-dependency-names.json`` also
+    requires that sibling record, even for an empty claim set, and enters
+    ``pm.dependency_names.use_dependency_names`` bound to the observed
+    pre-checkout head: the stage consumer passes ``baseline`` (the actual
+    ``before`` head it just proved), while every later consumer leaves it None
+    and only then is the captured capsule manifest (``capsule``) opened to
+    prove the same transaction's recorded ``before``. A names member can thus
+    never widen what any phase observed, and a foreign, sealed or restored
+    capsule is refused."""
     if captured is None:
         yield
         return
     descriptor, _sources = _load_captured_descriptor(
         captured, install_root=install_root, home=home, target=target)
-    pin = descriptor["files"].get(PLATFORM_ADMISSION_NAME)
-    if pin is None:
-        yield
-        return
-    member = Path(captured["descriptor_path"]).parent / PLATFORM_ADMISSION_NAME
-    raw = _verify_pinned_file(member, pin, "update-extension platform admission",
-                              owner=ROOT_UID, limit=PLATFORM_ADMISSION_MAX_BYTES)
-    from pm.platform_admission import use_platform_admission
+    files = descriptor["files"]
+    admission_pin = files.get(PLATFORM_ADMISSION_NAME)
+    names_pin = files.get(CONFIGURED_NAMES_NAME)
+    baseline_head = None
+    if names_pin is not None:
+        if admission_pin is None:
+            raise ValueError("configured dependency names require the sibling "
+                             "platform-admission.json member")
+        if baseline is None:
+            baseline_head = captured_capsule_baseline(
+                capsule, install_root=install_root, home=home, target=target)
+        else:
+            if not isinstance(baseline, str) or not _TARGET_RE.fullmatch(baseline):
+                raise ValueError("configured dependency names baseline must be the "
+                                 "observed pre-checkout head")
+            baseline_head = baseline
+    bundle = Path(captured["descriptor_path"]).parent
+    with ExitStack() as bound:
+        names = None
+        if admission_pin is not None:
+            raw = _verify_pinned_file(bundle / PLATFORM_ADMISSION_NAME, admission_pin,
+                                      "update-extension platform admission",
+                                      owner=ROOT_UID, limit=PLATFORM_ADMISSION_MAX_BYTES)
+            from pm.platform_admission import use_platform_admission
 
-    with use_platform_admission(raw):
-        yield
+            bound.enter_context(use_platform_admission(raw))
+        if names_pin is not None:
+            raw = _verify_pinned_file(bundle / CONFIGURED_NAMES_NAME, names_pin,
+                                      "update-extension configured dependency names",
+                                      owner=ROOT_UID, limit=CONFIGURED_NAMES_MAX_BYTES)
+            from pm.dependency_names import use_dependency_names
+
+            names = bound.enter_context(use_dependency_names(
+                raw, install_root=Path(install_root), baseline=baseline_head))
+        yield names
 
 
 def complete_update_extension(captured, *, install_root, home, target) -> dict:

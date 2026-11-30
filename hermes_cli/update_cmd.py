@@ -1849,7 +1849,7 @@ def _cmd_local_update(args, *, gateway_mode: bool) -> None:
         # platform only through the captured bundle's Root-pinned member,
         # re-verified here in this process from the captured authority.
         with reviewed_platform_admission(extension_context, install_root=root, home=home,
-                                         target=target):
+                                         target=target, baseline=before):
             extras = stage_local_inputs(source, root, Path(temporary),
                                         getattr(args, "required_extra", []))
         # Object transfer changes no branch or active selection. Keep the

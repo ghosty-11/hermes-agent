@@ -185,7 +185,7 @@ def _stage_tool_store(source: Path, store: Path, target: str, host_python: str) 
                      digest=tree_digest(entry))
 
 
-def _admit_override_preflight(tmp_path, monkeypatch):
+def _admit_override_preflight(tmp_path, monkeypatch, *, protected_names=False):
     """``stage_local_inputs`` must validate the target venv against the lock it
     was synced from: a candidate whose ``uv.lock`` resolves an intentional
     ``override-dependencies`` entry (the browser-harness/Pillow shape) is
@@ -212,12 +212,16 @@ def _admit_override_preflight(tmp_path, monkeypatch):
     wheels.mkdir()
     _wheel(wheels, "provider", "1.0", requirements=("fixturedep>=2.0",))
     _wheel(wheels, "fixturedep", "1.0")
+    if protected_names:
+        for name in ("discord", "mcp"):
+            _wheel(wheels, name, "1.0")
 
     monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_INSTALL_ROOT", str(installed))
     monkeypatch.setenv("HERMES_RUNTIME_DIR", str(store))
-    # The extras channel is not this defect: the existing suite substitutes it
-    # the same way (test_local_source_update.py).
-    monkeypatch.setattr(main_install_repair, "configured_update_extras", lambda *_a, **_k: [])
+    if not protected_names:
+        # The configured-extras resolver is outside the lock-override tests.
+        monkeypatch.setattr(main_install_repair, "configured_update_extras", lambda *_a, **_k: [])
     # Resolution must survive the harness's ambient UV_NO_CONFIG=1 (which makes
     # uv skip the candidate manifest's [tool.uv]): UV_FIND_LINKS and UV_NO_INDEX
     # are index/transport knobs pm forwards into EVERY engine uv command
@@ -228,6 +232,7 @@ def _admit_override_preflight(tmp_path, monkeypatch):
 
     # The candidate resolves one dependency against its manifest's explicit
     # override — exactly the lock shape the reviewer's browser-harness case has.
+    reviewed_groups = 'discord=["discord==1.0"]\nmcp=["mcp==1.0"]\n' if protected_names else ""
     (source / "pyproject.toml").write_text(
         "[project]\n"
         'name = "preflight-proof"\n'
@@ -236,6 +241,7 @@ def _admit_override_preflight(tmp_path, monkeypatch):
         'dependencies = ["provider==1.0"]\n'
         "[project.optional-dependencies]\n"
         "all = []\n"
+        f"{reviewed_groups}"
         "[tool.uv]\n"
         "package = false\n"
         "no-index = true\n"
@@ -260,7 +266,38 @@ def _admit_override_preflight(tmp_path, monkeypatch):
 
     _stage_tool_store(source, store, target, host_python)
 
-    stage_local_inputs(source, installed, tmp_path / "staging", [])
+    from contextlib import ExitStack
+
+    with ExitStack() as admission:
+        if protected_names:
+            import hashlib
+            import time
+
+            from agent import secret_scope
+            from pm.dependency_names import use_dependency_names
+            from pm.platform_admission import use_platform_admission
+
+            plugin = source / "plugins" / "platforms" / "discord"
+            plugin.mkdir(parents=True)
+            shutil.copy2(REPO / "plugins/platforms/discord/plugin.yaml", plugin / "plugin.yaml")
+            config = b"mcp_servers: {fixture: {command: never-run}}\n"
+            (home / "config.yaml").write_bytes(config)
+
+            def credentials_missing(*args, **kwargs):
+                pytest.fail("protected names inspection crossed the credential boundary")
+
+            monkeypatch.setattr(secret_scope, "build_profile_secret_scope", credentials_missing)
+            baseline = "1" * 40
+            admission.enter_context(use_platform_admission(
+                json.dumps({"version": 1, "homes": {str(home): {}}}).encode()))
+            admission.enter_context(use_dependency_names(json.dumps({
+                "version": 1, "baseline_head": baseline, "observed_at": int(time.time()),
+                "names": ["discord", "mcp"],
+                "homes": {str(home): {"config_sha256": hashlib.sha256(config).hexdigest(), "legacy_sha256": None}},
+            }).encode(), install_root=installed, baseline=baseline))
+        staged = stage_local_inputs(source, installed, tmp_path / "staging", [])
+    if protected_names:
+        assert {"discord", "mcp"} <= set(staged)
 
     # Admission consulted THE RESOLVED LOCK: the workspace lock records the
     # intentional override, and the override's version is what got installed.
@@ -277,12 +314,24 @@ def _admit_override_preflight(tmp_path, monkeypatch):
         capture_output=True, text=True, timeout=60, check=False)
     assert installed_version.returncode == 0, installed_version.stderr
     assert installed_version.stdout.strip() == "1.0"
+    if protected_names:
+        installed_names = subprocess.run(
+            [str(venv_python), "-I", "-c",
+             "import importlib.metadata as m; print(m.version('discord'), m.version('mcp'))"],
+            capture_output=True, text=True, timeout=10, check=False)
+        assert installed_names.returncode == 0, installed_names.stderr
+        assert installed_names.stdout.strip() == "1.0 1.0"
     return home, source, installed
 
 
 @pytest.mark.platforms("posix")
 def test_offline_preflight_admits_the_locks_intentional_override(tmp_path, monkeypatch):
     _admit_override_preflight(tmp_path, monkeypatch)
+
+
+@pytest.mark.platforms("posix")
+def test_real_offline_preflight_builds_the_reviewed_configured_names(tmp_path, monkeypatch):
+    _admit_override_preflight(tmp_path, monkeypatch, protected_names=True)
 
 
 @pytest.mark.platforms("posix")
