@@ -275,12 +275,20 @@ def _admit_override_preflight(tmp_path, monkeypatch, *, protected_names=False):
 
             from agent import secret_scope
             from pm.dependency_names import use_dependency_names
-            from pm.platform_admission import use_platform_admission
+            from pm.platform_admission import plugin_tree_sha256, use_platform_admission
 
             plugin = source / "plugins" / "platforms" / "discord"
             plugin.mkdir(parents=True)
             shutil.copy2(REPO / "plugins/platforms/discord/plugin.yaml", plugin / "plugin.yaml")
-            config = b"mcp_servers: {fixture: {command: never-run}}\n"
+            # Reproduce a real selected directory plugin without packages.
+            standalone = home / "plugins" / "fixture-standalone"
+            standalone.mkdir(parents=True)
+            (standalone / "plugin.yaml").write_text(
+                "name: fixture-standalone\nkind: standalone\n", encoding="utf-8")
+            (standalone / "__init__.py").write_text(
+                'raise AssertionError("offline stage must not import the plugin")\n', encoding="utf-8")
+            config = (b"plugins: {enabled: [fixture-standalone]}\n"
+                      b"mcp_servers: {fixture: {command: never-run}}\n")
             (home / "config.yaml").write_bytes(config)
 
             def credentials_missing(*args, **kwargs):
@@ -289,7 +297,9 @@ def _admit_override_preflight(tmp_path, monkeypatch, *, protected_names=False):
             monkeypatch.setattr(secret_scope, "build_profile_secret_scope", credentials_missing)
             baseline = "1" * 40
             admission.enter_context(use_platform_admission(
-                json.dumps({"version": 1, "homes": {str(home): {}}}).encode()))
+                json.dumps({"version": 1, "homes": {str(home): {"fixture-standalone": {
+                    "path": str(standalone), "tree_sha256": plugin_tree_sha256(standalone), "replaces": [],
+                }}}}).encode()))
             admission.enter_context(use_dependency_names(json.dumps({
                 "version": 1, "baseline_head": baseline, "observed_at": int(time.time()),
                 "names": ["discord", "mcp"],

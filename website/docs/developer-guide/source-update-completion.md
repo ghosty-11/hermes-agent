@@ -104,6 +104,10 @@ availability in the selected interpreter. It never opens dotenv or
 calls a credential provider. If the bundle omits the names member,
 strict dependency inspection keeps its existing behavior.
 
+Offline staging validates every selected plugin's manifest. Only
+plugins that install packages into the shared environment join the
+dependency workspace; standalone plugins without packages stay out.
+
 Completion publishes the verified private tool closure into the writable store.
 It reuses entries that already match the target pin and digest without replacing
 their bytes, timestamps or other metadata. Those resources remain part of the

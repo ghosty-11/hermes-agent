@@ -132,7 +132,7 @@ def stage_local_inputs(source_root: Path, installed_root: Path, staging: Path,
             reason = manifest_version_error(declaration.manifest, path.name)
             if reason:
                 raise RuntimeError(f"configured plugin is incompatible with target: {reason}")
-            if declaration.is_member:
+            if declaration.installs_packages:
                 members.append(path)
         workspace = staging / "workspace"
         candidate = staging / "venv"
