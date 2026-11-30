@@ -306,6 +306,7 @@ def _certify_distutils_hook(pth: Path, paths: tuple[Path, ...]) -> None:
     from importlib.util import MAGIC_NUMBER, cache_from_source
     import marshal
     import stat
+    import subprocess
 
     error = f"uninspectable import path declaration: {pth}"
     if hashlib.sha256(pth.read_bytes()).hexdigest() != _CERTIFIED_DISTUTILS_PTH_HASH:
@@ -329,7 +330,33 @@ def _certify_distutils_hook(pth: Path, paths: tuple[Path, ...]) -> None:
     expected = marshal.dumps(code)
     with cache.open("rb") as stream:
         header = stream.read(16)
-        if len(header) != 16 or header[:4] != MAGIC_NUMBER or stream.read(len(expected) + 1) != expected:
+        if len(header) != 16 or header[:4] != MAGIC_NUMBER:
+            raise RuntimeError(error)
+        if stream.read(len(expected) + 1) == expected:
+            return
+
+        # Object sharing can change marshal bytes independently of the code.
+        # Compare with a clean compiler too; never unmarshal the installed cache.
+        compile_payload = (
+            "import marshal, sys\n"
+            "code = compile(sys.stdin.buffer.read(), sys.argv[1], 'exec', "
+            "dont_inherit=True, optimize=int(sys.argv[2]))\n"
+            "sys.stdout.buffer.write(marshal.dumps(code))\n"
+        )
+        env = {}
+        if os.name == "nt" and "SystemRoot" in os.environ:
+            env["SystemRoot"] = os.environ["SystemRoot"]
+        try:
+            clean = subprocess.run(
+                [sys.executable, "-I", "-S", "-B", "-c", compile_payload,
+                 str(shim), str(sys.flags.optimize)],
+                input=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env=env, check=True, timeout=5,
+            ).stdout
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(error) from exc
+        stream.seek(16)
+        if not clean or stream.read(len(clean) + 1) != clean:
             raise RuntimeError(error)
 
 

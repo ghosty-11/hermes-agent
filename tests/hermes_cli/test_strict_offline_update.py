@@ -3312,7 +3312,7 @@ def test_selected_site_refuses_modified_virtualenv_module(tmp_path, monkeypatch)
         extras.selected_import_paths(project)
 
 
-def _setuptools_hook(tmp_path, monkeypatch):
+def _setuptools_hook(tmp_path, monkeypatch, *, source=None):
     import hashlib
     from pm import extras
 
@@ -3320,7 +3320,9 @@ def _setuptools_hook(tmp_path, monkeypatch):
     site = _selected_site(project)
     shim = site / "_distutils_hack" / "__init__.py"
     shim.parent.mkdir()
-    shim.write_bytes(b"raise AssertionError('the passive probe must not load the finder')\n")
+    if source is None:
+        source = b"raise AssertionError('the passive probe must not load the finder')\n"
+    shim.write_bytes(source)
     monkeypatch.setattr(extras, "_CERTIFIED_DISTUTILS_HACK_HASHES",
                         {hashlib.sha256(shim.read_bytes()).hexdigest()}, raising=False)
     declaration = site / "distutils-precedence.pth"
@@ -3341,6 +3343,38 @@ def test_selected_site_accepts_pinned_setuptools_hook_without_executing_it(tmp_p
     anchor.write_text("VALUE = 1\n", encoding="utf-8")
 
     assert passive_module_origin("optional_sdk", search_paths=selected_import_paths(project)) == str(anchor)
+
+
+def test_selected_site_accepts_setuptools_cache_from_clean_compiler(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    from importlib.util import cache_from_source
+
+    from pm.extras import passive_module_origin, selected_import_paths
+
+    source = (
+        b"class Finder:\n"
+        b"    def find(self):\n"
+        b"        class Loader:\n"
+        b"            pass\n"
+        b"        return Loader\n"
+        b"raise AssertionError('passive inspection must not import the finder')\n"
+    )
+    project, site, shim, _ = _setuptools_hook(tmp_path, monkeypatch, source=source)
+    subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c",
+         "import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], "
+         "doraise=True, optimize=int(sys.argv[3]))",
+         str(shim), cache_from_source(str(shim)), str(sys.flags.optimize)],
+        check=True, timeout=5,
+    )
+    # Keep compiler objects alive while inspecting bytes from a clean process.
+    resident_code = compile(source, str(shim), "exec", dont_inherit=True)
+    anchor = site / "optional_sdk.py"
+    anchor.write_text("VALUE = 1\n", encoding="utf-8")
+
+    assert passive_module_origin("optional_sdk", search_paths=selected_import_paths(project)) == str(anchor)
+    del resident_code
 
 
 @pytest.mark.parametrize("alteration", ["statement", "source", "cache", "shadow", "symlink"])
