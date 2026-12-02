@@ -81,6 +81,41 @@ def test_linked_worktree_source_preserves_install_history(transaction):
     assert git(install, "cat-file", "-p", target).startswith("tree ")
 
 
+def test_capture_drift_reports_changed_relative_path_before_publication(transaction, monkeypatch):
+    from hermes_cli import local_update_rollback as rollback
+
+    install, source, home, sibling, before, target = transaction
+    victim = sibling / "skills" / "sample.md"
+    later = b"a private fixture edit made during capture\n"
+    stamp = victim.stat()
+    preflight_record = rollback._preflight_record
+    changed = False
+
+    def preflight_with_concurrent_edit(record, capsule):
+        nonlocal changed
+        preflight_record(record, capsule)
+        if not changed:
+            victim.write_bytes(later)
+            os.utime(victim, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 2_000_000_000))
+            changed = True
+
+    monkeypatch.setattr(rollback, "_preflight_record", preflight_with_concurrent_edit)
+    prefix = "mutable data changed during rollback capture: "
+    with pytest.raises(ValueError, match=f"^{prefix}") as refusal:
+        capture_local_update_capsule(install, home, source, target)
+
+    text = str(refusal.value)
+    detail = json.loads(text.removeprefix(prefix))
+    assert detail["record_kind"] == "home"
+    assert detail["root"] == home.name
+    assert detail["path"] == "profiles/work/skills/sample.md"
+    assert set(detail["fields"]) == {"sha256", "size", "mtime_ns"}
+    assert str(home) not in text and later.decode().strip() not in text
+    assert victim.read_bytes() == later
+    assert git(install, "rev-parse", "HEAD") == before
+    assert not list((home / "local-update-capsules").glob("*/manifest.json"))
+
+
 def test_postimage_drift_refuses_before_any_mutation(transaction):
     install, source, home, sibling, _before, target = transaction
     manifest = capture_local_update_capsule(install, home, source, target)

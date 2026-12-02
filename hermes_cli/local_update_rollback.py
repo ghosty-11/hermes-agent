@@ -960,15 +960,28 @@ def _publish_artifacts(authority: _CapsuleAuthority, data: dict, private: Path) 
     authority._check()
 
 
-def _same(actual: list[dict], expected: list[dict]) -> bool:
+def _image_difference(actual: list[dict], expected: list[dict]) -> tuple[str, str | None, tuple[str, ...]] | None:
     keys = ("path", "kind", "mode", "uid", "gid", "xattrs_sha256", "xattrs_size",
             "target", "sha256", "size", "hardlink_group")
     for current, saved in zip(actual, expected):
         if any(current.get(key) != saved.get(key) for key in keys):
-            return False
+            if current.get("path") != saved.get("path"):
+                return saved.get("path") or ".", current.get("path"), ("path",)
+            fields = tuple(key for key in keys if current.get(key) != saved.get(key))
+            if (current.get("kind") == saved.get("kind") != "dir"
+                    and current.get("mtime_ns") != saved.get("mtime_ns")):
+                fields += ("mtime_ns",)
+            return saved.get("path") or ".", None, fields
         if current["kind"] != "dir" and current["mtime_ns"] != saved["mtime_ns"]:
-            return False
-    return len(actual) == len(expected)
+            return saved.get("path") or ".", None, ("mtime_ns",)
+    if len(actual) != len(expected):
+        longer = actual if len(actual) > len(expected) else expected
+        return longer[min(len(actual), len(expected))].get("path") or ".", None, ("path",)
+    return None
+
+
+def _same(actual: list[dict], expected: list[dict]) -> bool:
+    return _image_difference(actual, expected) is None
 
 def _regenerated_parts(actual: list[dict], expected: list[dict], record: dict,
                        homes: list[Path]) -> tuple[set[str], set[str]]:
@@ -1071,17 +1084,48 @@ def _preflight_record(record: dict, capsule: Path) -> None:
             _preflight_hardlink_group(root / marker, parent)
 
 
+def _record_image(record: dict, homes: list[Path], install: Path) -> list[dict]:
+    if record["kind"] == "metadata":
+        return []
+    root = Path(record["path"])
+    return _image(root, set(homes), install, immutable=record["kind"] == "resource",
+                  owner_kind=record["kind"],
+                  retained_dirs=frozenset(root / item["path"] for item in record["pre"]
+                                          if item["kind"] == "dir"),
+                  **_filters(record))
+
+
 def _matches(record: dict, homes: list[Path], install: Path, field: str,
              *, regenerated: bool = False) -> bool:
-    root = Path(record["path"])
-    actual = ([] if record["kind"] == "metadata" else
-              _image(root, set(homes), install, immutable=record["kind"] == "resource",
-                     owner_kind=record["kind"],
-                     retained_dirs=frozenset(root / item["path"] for item in record["pre"]
-                                             if item["kind"] == "dir"),
-                     **_filters(record)))
+    actual = _record_image(record, homes, install)
     return (_regenerated_image_matches(actual, record[field], record, homes) if regenerated
             else _same(actual, record[field]))
+
+
+def _capture_path_label(path: str) -> str:
+    sensitive = (".env", "auth", "secret", "token", "credential", "password", "api_key", "api-key")
+    label = "/".join("<redacted>" if any(marker in part.casefold() for marker in sensitive) else part
+                     for part in path.split("/"))
+    return label if len(label) <= 144 else label[:141] + "..."
+
+
+def _capture_mismatch(record: dict, homes: list[Path], install: Path) -> dict | None:
+    root = Path(record["path"])
+    difference = _image_difference(_record_image(record, homes, install), record["pre"])
+    if difference is None:
+        metadata = {"mode": stat.S_IMODE(root.stat().st_mode), **_metadata(root)}
+        fields = tuple(key for key in ("mode", "uid", "gid", "xattrs_sha256", "xattrs_size")
+                       if metadata[key] != record["pre_metadata"][key])
+        if not fields:
+            return None
+        difference = ".", None, fields
+    path, observed, fields = difference
+    result = {"record_kind": record["kind"], "record_id": record["id"],
+              "root": _capture_path_label(root.name or "."), "path": _capture_path_label(path),
+              "fields": fields}
+    if observed is not None:
+        result["observed_path"] = _capture_path_label(observed)
+    return result
 
 
 def _resource_matches(record: dict, homes: list[Path], install: Path) -> bool:
@@ -1194,12 +1238,10 @@ def capture_local_update_capsule(install_root, hermes_home, source_repo, target)
             for record in records:
                 _preflight_record(record, private)
             for record in records:
-                root = Path(record["path"])
-                if (not _matches(record, homes, install, "pre")
-                        or {"mode": stat.S_IMODE(root.stat().st_mode), **_metadata(root)}
-                        != {key: record["pre_metadata"][key] for key in
-                            ("mode", "uid", "gid", "xattrs_sha256", "xattrs_size")}):
-                    raise ValueError("mutable data changed during rollback capture")
+                mismatch = _capture_mismatch(record, homes, install)
+                if mismatch is not None:
+                    detail = json.dumps(mismatch, ensure_ascii=True, separators=(",", ":"))
+                    raise ValueError(f"mutable data changed during rollback capture: {detail}")
             if _git(install, "rev-parse", "HEAD") != before:
                 raise ValueError("installed code changed during rollback capture")
             _quiescent(homes)
