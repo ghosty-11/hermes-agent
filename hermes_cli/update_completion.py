@@ -472,6 +472,55 @@ def _reviewed_local_dependencies(request: dict):
         target=request["expected_sha"], capsule=request.get("local_rollback_manifest"))
 
 
+def _admitted_local_dependency_names(request: dict) -> list[str] | None:
+    with _reviewed_local_dependencies(request) as names:
+        if names is None:
+            return None
+        staged = request.get("required_extras")
+        if not isinstance(staged, list) or not set(names).issubset(staged):
+            raise RuntimeError("the staged dependency graph is missing protected configured names")
+        return list(names)
+
+
+def verify_local_dependency_bootstrap(request: dict, source_root: Path) -> None:
+    """Run the paired names admission from the frozen source, before apply."""
+    from pm.offline import offline_environment
+
+    admission = {key: request[key] for key in (
+        "offline", "source", "home", "expected_sha", "local_rollback_manifest",
+        "update_extension_context", "required_extras",
+    )}
+    command = [sys.executable, "-I", "-S", "-B", "-c", """
+import json
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from hermes_cli.update_completion import _admitted_local_dependency_names
+
+if _admitted_local_dependency_names(json.load(sys.stdin)) is None:
+    raise RuntimeError("protected configured names were not admitted")
+""", str(source_root)]
+    env = offline_environment(dict(os.environ, HERMES_HOME=request["home"],
+                                   HERMES_LOCAL_UPDATE_CONTEXT="1"))
+    for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):
+        env.pop(key, None)
+    failure = "local dependency bootstrap refused before apply"
+    try:
+        result = subprocess.run(
+            command, input=json.dumps(admission), encoding="utf-8", errors="replace",
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, cwd=source_root, env=env,
+            timeout=30, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"{failure}: isolated admission timed out") from exc
+    except OSError as exc:
+        raise RuntimeError(f"{failure}: could not start isolated admission") from exc
+    if result.returncode:
+        lines = result.stderr.rstrip().splitlines()
+        reason = lines[-1][:300] if lines else f"isolated admission exited {result.returncode}"
+        raise RuntimeError(f"{failure}: {reason}")
+
+
 def _prepare(request: dict, request_path: Path, result_path: Path) -> int:
     import pm
     from pm import receipt
@@ -495,12 +544,7 @@ def _prepare(request: dict, request_path: Path, result_path: Path) -> int:
                                f"({refused.reason or f'held by process {refused.pid}'})")
     # Revalidate the observed names and the staged graph before publishing
     # tools or changing dependency state. These names never opt back in.
-    with _reviewed_local_dependencies(request) as names:
-        if names is not None:
-            staged = request.get("required_extras")
-            if not isinstance(staged, list) or not set(names).issubset(staged):
-                raise RuntimeError("the staged dependency graph is missing protected configured names")
-    automatic = list(names) if names is not None else None
+    automatic = _admitted_local_dependency_names(request)
 
     from hermes_cli.venv_sync import arm_completion, collect_superseded_generations
 

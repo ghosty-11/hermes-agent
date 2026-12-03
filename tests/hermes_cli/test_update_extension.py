@@ -726,6 +726,7 @@ def test_native_update_admits_reviewed_platforms_in_both_phases(native_environme
     "valid", "caller-payload", "expired", "future", "wrong-baseline", "config-drift",
     "legacy-drift", "plugin-drift", "no-platform-proof", "omitted-home", "omitted-mcp",
     "overstated", "declined", "completion-drift", "missing-sdk",
+    "preapply-drift", "preapply-sealed", "preapply-malformed",
 ])
 def test_native_update_uses_protected_configured_names(native_environment, monkeypatch, case):
     import time
@@ -817,8 +818,6 @@ def test_native_update_uses_protected_configured_names(native_environment, monke
         assert {"discord", "mcp"} <= set(selected)
         phases.append("stage")
         stage(*args)
-        if case == "completion-drift":
-            sibling_config.write_bytes(sibling_config_bytes + b"# changed after staging\n")
         if case == "missing-sdk":
             (anchors / "discord.py").unlink()
         return selected
@@ -828,8 +827,70 @@ def test_native_update_uses_protected_configured_names(native_environment, monke
         phases.append("completion")
         return True
 
+    # Adapt only the fixture trust anchor inside the actual isolated child.
+    strict_fixture = """
+import importlib.util
+import json
+import os
+import stat
+import sys
+
+sys.path.insert(0, sys.argv[1])
+assert sys.flags.isolated and sys.flags.no_site
+assert importlib.util.find_spec("ruamel") is None
+from hermes_cli import update_extension
+
+def fixture_ancestry(directory, label, *, owner=None):
+    info = os.stat(directory)
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o022:
+        raise ValueError(f"{label} has unsafe fixture ancestry")
+
+update_extension.ROOT_UID = os.geteuid()
+update_extension.require_protected_ancestry = fixture_ancestry
+"""
+    run = subprocess.run
+    pending = update_cmd.local_transaction_marker(env.root)
+
+    def run_with_fixture_trust(command, *args, **kwargs):
+        if not (isinstance(command, list)
+                and command[:5] == [sys.executable, "-I", "-S", "-B", "-c"]
+                and command[-1] == str(target_source)):
+            return run(command, *args, **kwargs)
+        assert _git(env.root, "rev-parse", "HEAD") == env.before
+        assert not pending.exists()
+        phases.append("preapply")
+        manifest = env.capsule_manifest()
+        original = manifest.read_bytes()
+        if case == "preapply-drift":
+            sibling_config.write_bytes(sibling_config_bytes + b"# changed after staging\n")
+        elif case == "preapply-sealed":
+            manifest.write_text(json.dumps({**json.loads(original), "state": "sealed"}), encoding="utf-8")
+        elif case == "preapply-malformed":
+            manifest.write_text("{", encoding="utf-8")
+        try:
+            return run([*command[:5], strict_fixture + command[5], *command[6:]], *args, **kwargs)
+        finally:
+            if case in {"preapply-sealed", "preapply-malformed"}:
+                manifest.write_bytes(original)
+
     def run_completion(request):
+        if case == "completion-drift":
+            sibling_config.write_bytes(sibling_config_bytes + b"# changed after pre-apply admission\n")
         if case == "valid":
+            child = strict_fixture + """
+from hermes_cli import update_completion
+with update_completion._reviewed_local_dependencies(json.load(sys.stdin)) as names:
+    print(json.dumps(list(names)))
+"""
+            interpreter = run(
+                [sys.executable, "-I", "-S", "-B", "-c", child, str(target_source)],
+                input=json.dumps(request), text=True, capture_output=True, timeout=10,
+                env={"PATH": os.defpath, "HOME": str(env.home), "HERMES_HOME": str(env.home),
+                     "HERMES_INSTALL_ROOT": str(env.root)},
+            )
+            assert interpreter.returncode == 0, interpreter.stderr
+            assert json.loads(interpreter.stdout) == ["discord", "mcp"]
+
             from contextlib import nullcontext
 
             import pm
@@ -915,20 +976,29 @@ with update_extension.reviewed_platform_admission(
     monkeypatch.setattr(local_update_preflight, "stage_local_inputs", stage_inputs)
     monkeypatch.setattr(source_completion, "complete_source_checkout", complete)
     monkeypatch.setattr(update_cmd, "run_completion", run_completion)
+    monkeypatch.setattr(subprocess, "run", run_with_fixture_trust)
     args = SimpleNamespace(source_repo=str(env.source), target=env.target,
                            required_extra=[], update_extension_context=str(built.context))
     if case == "valid":
         update_cmd._cmd_local_update(args, gateway_mode=False)
-        assert phases == ["stage", "bootstrap", "fresh-child", "completion"]
+        assert phases == ["stage", "preapply", "bootstrap", "fresh-child", "completion"]
         assert _git(env.root, "rev-parse", "HEAD") == env.target
         assert json.loads(env.capsule_manifest().read_bytes())["state"] == "sealed"
     elif case in {"completion-drift", "missing-sdk"}:
         with pytest.raises(SystemExit) as failed:
             update_cmd._cmd_local_update(args, gateway_mode=False)
         assert failed.value.code == 1
-        assert phases == ["stage"]
+        assert phases == ["stage", "preapply"]
         assert not env.effect.exists()
         assert json.loads(env.capsule_manifest().read_bytes())["state"] == "sealed"
+    elif case.startswith("preapply-"):
+        with pytest.raises(RuntimeError, match="(?i)bootstrap"):
+            update_cmd._cmd_local_update(args, gateway_mode=False)
+        assert phases == ["stage", "preapply"]
+        assert _git(env.root, "rev-parse", "HEAD") == env.before
+        assert not pending.exists()
+        assert not env.effect.exists()
+        assert json.loads(env.capsule_manifest().read_bytes())["state"] == "captured"
     else:
         expected = main_install_repair.ConfiguredDependencyInspectionError if case == "caller-payload" else ValueError
         with pytest.raises(expected):

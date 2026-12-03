@@ -23,7 +23,7 @@ from hermes_cli.config import get_hermes_home
 from hermes_cli import update_handoff as _update_handoff
 from hermes_cli.update_cmd_common import _best_effort, _record_stop
 # Captured BEFORE a checkout swap: parent transport/lifecycle never imports new code.
-from hermes_cli.update_completion import run_completion
+from hermes_cli.update_completion import run_completion, verify_local_dependency_bootstrap
 from hermes_cli.update_channel import adopt_retired_channel
 from pm.receipt import accept_worker_receipt as _accept_completion_pm_receipt
 from hermes_cli import update_receipt as _completion_receipt, update_cmd_config as _completion_config
@@ -1818,9 +1818,10 @@ def _cmd_local_update(args, *, gateway_mode: bool) -> None:
         # BEFORE any framework or module mutation, capsule capture included.
         from hermes_cli.update_extension import load_update_extension_context
 
+        frozen = Path(__file__).resolve().parents[1]
         extension_context = load_update_extension_context(
             args.update_extension_context, install_root=root, home=home, target=target,
-            frozen=Path(__file__).resolve().parents[1])
+            frozen=frozen)
     refuse_active_backups(home)
     # Quick snapshots are maintenance safety nets, not the full rollback image.
     backup_mode = _resolve_pre_update_backup_mode(args)
@@ -1838,8 +1839,8 @@ def _cmd_local_update(args, *, gateway_mode: bool) -> None:
         raise RuntimeError("local update requires a successful quick snapshot before checkout")
     import tempfile
     from hermes_cli.local_update_preflight import stage_local_inputs
-    from hermes_cli.local_update_rollback import (
-        _capsule_authority, _read_manifest, verify_local_update_preimage)
+    from hermes_cli.local_update_rollback import verify_local_update_preimage
+    from hermes_cli.local_update_capsule import capsule_authority, read_manifest
     from hermes_cli.update_extension import reviewed_platform_admission
 
     opts = _resolve_update_options(args, gateway_mode)
@@ -1849,7 +1850,7 @@ def _cmd_local_update(args, *, gateway_mode: bool) -> None:
         # platform only through the captured bundle's Root-pinned member,
         # re-verified here in this process from the captured authority.
         with reviewed_platform_admission(extension_context, install_root=root, home=home,
-                                         target=target, baseline=before):
+                                         target=target, baseline=before) as names:
             extras = stage_local_inputs(source, root, Path(temporary),
                                         getattr(args, "required_extra", []))
         # Object transfer changes no branch or active selection. Keep the
@@ -1870,6 +1871,8 @@ def _cmd_local_update(args, *, gateway_mode: bool) -> None:
         verify_local_update_preimage(capsule, expected_install_root=root, expected_hermes_home=home)
         if pending.exists():
             raise RuntimeError("an earlier local transaction requires explicit recovery")
+        if names is not None:
+            verify_local_dependency_bootstrap(request, frozen)
         from pm.filesystem import durable_write_bytes
         import json
         durable_write_bytes(pending, json.dumps({
@@ -1899,8 +1902,8 @@ def _cmd_local_update(args, *, gateway_mode: bool) -> None:
                     and getattr(failure, "retained_paths", None) is None
                     and (failure is None or
                          isinstance(failure, Exception) and type(failure).__name__ != "CancelledError")):
-                with _capsule_authority(capsule) as authority:
-                    state = _read_manifest(authority)["state"]
+                with capsule_authority(capsule) as authority:
+                    state = read_manifest(authority)["state"]
                 if state == "captured":
                     seal_local_update_capsule(capsule, expected_install_root=root, expected_hermes_home=home)
 def _pause_gateways_for_update(opts):

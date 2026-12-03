@@ -18,6 +18,7 @@ from pathlib import Path
 from contextlib import ExitStack, contextmanager
 
 from hermes_cli.backup_sqlite import _safe_copy_db
+from hermes_cli import local_update_capsule
 from hermes_cli.local_update_attestation import (
     publish as publish_attestation, sync_capsule_tree, sync_restored_git,
     verify as verify_attestation,
@@ -357,87 +358,31 @@ def _image(root: Path, homes: set[Path], install: Path, objects: Path | None = N
     return entries
 
 
-@contextmanager
-def _directory_fd(name, parent=None):
-    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                 **({"dir_fd": parent} if parent is not None else {}))
-    try:
-        yield fd
-    finally:
-        os.close(fd)
-
-
 def _ensure_host_obligation_parent(path: Path) -> None:
     """Create the external selection anchor without following existing components."""
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError(f"host obligation path has no absolute creation anchor: {path}")
     with ExitStack() as stack:
-        parent = stack.enter_context(_directory_fd(Path("/")))
+        parent = stack.enter_context(local_update_capsule.directory_fd(Path("/")))
         for component in path.parent.parts[1:]:
             try:
                 os.mkdir(component, 0o700, dir_fd=parent)
             except FileExistsError:
                 pass
             try:
-                parent = stack.enter_context(_directory_fd(component, parent))
+                parent = stack.enter_context(local_update_capsule.directory_fd(component, parent))
             except OSError as exc:
                 raise ValueError(
                     f"host obligation owner has a symlink or non-directory component: {path.parent}"
                 ) from exc
 
 
-class _CapsuleAuthority:
-    """Hold the selected capsule and every non-following ancestor through publication."""
-
-    def __init__(self, manifest: Path, stack: ExitStack, *, create: bool = False):
-        if (not manifest.is_absolute() or manifest.name != "manifest.json"
-                or len(manifest.parent.name) != 32
-                or any(c not in "0123456789abcdef" for c in manifest.parent.name)):
-            raise ValueError("invalid rollback manifest path")
-        self.path = manifest
-        self.storage = manifest.parent.parent
-        self.chain = []
-        parent = stack.enter_context(_directory_fd(Path("/")))
-        for index, component in enumerate(self.storage.parts[1:], 1):
-            if create and index == len(self.storage.parts) - 1:
-                try:
-                    os.mkdir(component, 0o700, dir_fd=parent)
-                except FileExistsError:
-                    pass
-            fd = stack.enter_context(_directory_fd(component, parent))
-            self.chain.append((parent, component, fd))
-            parent = fd
-        self.storage_fd = parent
-        if create:
-            os.mkdir(manifest.parent.name, 0o700, dir_fd=parent)
-        self.capsule_fd = stack.enter_context(_directory_fd(manifest.parent.name, parent))
-        self._check()
-
-    def _check(self) -> None:
-        for parent, name, fd in (*self.chain,
-                                 (self.storage_fd, self.path.parent.name, self.capsule_fd)):
-            named = os.stat(name, dir_fd=parent, follow_symlinks=False)
-            held = os.fstat(fd)
-            if (named.st_dev, named.st_ino) != (held.st_dev, held.st_ino):
-                raise ValueError("rollback capsule namespace changed")
-        for fd in (self.storage_fd, self.capsule_fd):
-            st = os.fstat(fd)
-            if st.st_uid != os.geteuid() or st.st_mode & 0o077:
-                raise ValueError("rollback capsule storage must be owner-only")
-
-
 @contextmanager
-def _capsule_authority(manifest: Path, *, create: bool = False):
-    with ExitStack() as stack:
-        yield _CapsuleAuthority(manifest, stack, create=create)
-
-
-@contextmanager
-def _producer_staging(authority: _CapsuleAuthority):
+def _producer_staging(authority: local_update_capsule.CapsuleAuthority):
     authority._check()
     name = ".rollback-producer-" + uuid.uuid4().hex
     os.mkdir(name, 0o700, dir_fd=authority.storage_fd)
-    with _directory_fd(name, authority.storage_fd) as fd:
+    with local_update_capsule.directory_fd(name, authority.storage_fd) as fd:
         owned = os.fstat(fd)
         try:
             yield authority.storage / name
@@ -453,7 +398,7 @@ def _producer_staging(authority: _CapsuleAuthority):
                     shutil.rmtree(authority.storage / name)
 
 
-def _write_manifest(authority: _CapsuleAuthority, data: dict) -> None:
+def _write_manifest(authority: local_update_capsule.CapsuleAuthority, data: dict) -> None:
     authority._check()
     name = ".manifest-" + uuid.uuid4().hex
     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
@@ -489,57 +434,6 @@ def _write_manifest(authority: _CapsuleAuthority, data: dict) -> None:
             if (named.st_dev, named.st_ino) == (staged.st_dev, staged.st_ino):
                 os.unlink(name, dir_fd=authority.storage_fd)
         raise
-
-def _has_group_markers(data: dict) -> bool:
-    for record in data["roots"]:
-        for phase in ("pre", "post"):
-            if phase in record and any("hardlink_group" in item for item in record[phase]):
-                return True
-    return any("hardlink_group" in item for selection in data.get("new_selections") or ()
-               for item in selection["post"])
-
-
-def _read_manifest(authority: _CapsuleAuthority) -> dict:
-    authority._check()
-    try:
-        fd = os.open("manifest.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                     dir_fd=authority.capsule_fd)
-    except OSError as exc:
-        raise ValueError("invalid rollback manifest") from exc
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError("invalid rollback manifest")
-        with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as stream:
-            data = json.load(stream)
-        if data["version"] not in (4, 5, 6) or data["state"] not in {"captured", "sealed", "restored"}:
-            raise ValueError("unknown rollback capsule format or state")
-        if Path(data["capsule"]) != authority.path.parent:
-            raise ValueError("rollback manifest path mismatch")
-        if not isinstance(data["roots"], list) or not isinstance(data["homes"], list):
-            raise ValueError("invalid rollback roots")
-        if data["version"] == 4 and _has_group_markers(data):
-            raise ValueError("hardlink groups require rollback capsule version 5")
-        for record in data["roots"]:
-            if not isinstance(record, dict):
-                raise ValueError("invalid rollback root record")
-            namespaces = record.get("testenv_namespaces")
-            required = data["version"] == 6 and record["kind"] in {"home", "state"}
-            if not required:
-                if "testenv_namespaces" in record:
-                    raise ValueError("test-environment scopes require a version 6 home or state image")
-                continue
-            if (not isinstance(namespaces, list) or not namespaces
-                    or any(not isinstance(value, str) or not Path(value).is_absolute()
-                           or str(Path(value)) != value or ".." in Path(value).parts
-                           for value in namespaces)
-                    or len(set(namespaces)) != len(namespaces)):
-                raise ValueError("invalid test-environment scopes")
-        authority._check()
-    except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
-        raise ValueError("malformed rollback capsule") from exc
-    finally:
-        os.close(fd)
-    return data
 
 
 def _admitted_resource(path: Path, runtime: dict, homes: list[Path], install: Path) -> bool:
@@ -873,7 +767,7 @@ def _verified_artifact(parent_fd: int, name: str, digest: str, size: int,
         os.close(fd)
 
 
-def _checked_artifacts(authority: _CapsuleAuthority, data: dict) -> None:
+def _checked_artifacts(authority: local_update_capsule.CapsuleAuthority, data: dict) -> None:
     authority._check()
     install = Path(data["install"])
     if not install.is_dir() or install.resolve(strict=True) != install:
@@ -884,7 +778,7 @@ def _checked_artifacts(authority: _CapsuleAuthority, data: dict) -> None:
         for directory, name, digest, size, _ in _artifact_specs(data):
             if directory not in directories:
                 directories[directory] = stack.enter_context(
-                    _directory_fd(directory, authority.capsule_fd))
+                    local_update_capsule.directory_fd(directory, authority.capsule_fd))
             _verified_artifact(directories[directory], name, digest, size)
             if directory:
                 root = data["roots"][int(directory)]
@@ -903,7 +797,7 @@ def _checked_artifacts(authority: _CapsuleAuthority, data: dict) -> None:
     authority._check()
 
 
-def _private_artifacts(authority: _CapsuleAuthority, data: dict, private: Path) -> None:
+def _private_artifacts(authority: local_update_capsule.CapsuleAuthority, data: dict, private: Path) -> None:
     """Copy only attested lengths into private inodes before restore-side mutation."""
     _checked_artifacts(authority, data)
     if private.resolve().is_relative_to(authority.path.parent):
@@ -913,7 +807,7 @@ def _private_artifacts(authority: _CapsuleAuthority, data: dict, private: Path) 
         for directory, name, digest, size, db in _artifact_specs(data):
             if directory not in directories:
                 directories[directory] = stack.enter_context(
-                    _directory_fd(directory, authority.capsule_fd))
+                    local_update_capsule.directory_fd(directory, authority.capsule_fd))
             destination_dir = private / directory
             destination_dir.mkdir(mode=0o700, exist_ok=True)
             destination = destination_dir / name
@@ -934,19 +828,19 @@ def _private_artifacts(authority: _CapsuleAuthority, data: dict, private: Path) 
     authority._check()
 
 
-def _publish_artifacts(authority: _CapsuleAuthority, data: dict, private: Path) -> None:
+def _publish_artifacts(authority: local_update_capsule.CapsuleAuthority, data: dict, private: Path) -> None:
     """Stream private producer bytes into exclusive capsule entries, never into aliases."""
     with ExitStack() as stack:
-        source = stack.enter_context(_directory_fd(private))
+        source = stack.enter_context(local_update_capsule.directory_fd(private))
         sources = {"": source}
         targets = {"": authority.capsule_fd}
         for directory, name, digest, size, _ in _artifact_specs(data):
             authority._check()
             if directory not in sources:
-                sources[directory] = stack.enter_context(_directory_fd(directory, source))
+                sources[directory] = stack.enter_context(local_update_capsule.directory_fd(directory, source))
                 os.mkdir(directory, 0o700, dir_fd=authority.capsule_fd)
                 targets[directory] = stack.enter_context(
-                    _directory_fd(directory, authority.capsule_fd))
+                    local_update_capsule.directory_fd(directory, authority.capsule_fd))
             fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                          0o600, dir_fd=targets[directory])
             try:
@@ -1159,7 +1053,7 @@ def capture_local_update_capsule(install_root, hermes_home, source_repo, target)
             raise ValueError(f"host obligation mutation root is a symlink: {host_obligation}")
     root_mtimes = {root: root.stat().st_mtime_ns for root in roots}
     manifest = roots[0] / _CAPSULE_DIR / uuid.uuid4().hex / "manifest.json"
-    with _capsule_authority(manifest, create=True) as authority:
+    with local_update_capsule.capsule_authority(manifest, create=True) as authority:
         # The storage parent belongs to the home but the selected UUID does not
         # control this sibling producer directory.
         with _producer_staging(authority) as private:
@@ -1258,12 +1152,12 @@ def capture_local_update_capsule(install_root, hermes_home, source_repo, target)
 
 def seal_local_update_capsule(manifest, *, expected_install_root, expected_hermes_home) -> dict:
     """Seal the actual before/target HEAD and mutable postimages of an attempted update."""
-    with _capsule_authority(Path(manifest)) as authority:
-        data = _read_manifest(authority)
+    with local_update_capsule.capsule_authority(Path(manifest)) as authority:
+        data = local_update_capsule.read_manifest(authority)
         return _seal_verified(authority, data, expected_install_root, expected_hermes_home)
 
 
-def _seal_verified(authority: _CapsuleAuthority, data: dict, install_root, hermes_home) -> dict:
+def _seal_verified(authority: local_update_capsule.CapsuleAuthority, data: dict, install_root, hermes_home) -> dict:
     path = authority.path
     if data["state"] != "captured":
         raise ValueError("rollback capsule is not awaiting seal")
@@ -1305,7 +1199,7 @@ def _seal_verified(authority: _CapsuleAuthority, data: dict, install_root, herme
         _restorable_identity(root, record["post_metadata"])
         for item in record["post"]:
             _restorable_identity(root / item["path"], item)
-    if data["version"] == 4 and _has_group_markers(data):
+    if data["version"] == 4 and local_update_capsule.has_group_markers(data):
         raise ValueError("hardlink groups require rollback capsule version 5")
     if any(not _matches(record, homes, install, "post")
            or {"mode": stat.S_IMODE(Path(record["path"]).stat().st_mode), **_metadata(Path(record["path"]))}
@@ -1379,12 +1273,12 @@ def _verify_unmanaged_interpreters(data: dict) -> None:
 
 def verify_local_update_preimage(manifest, *, expected_install_root, expected_hermes_home) -> dict:
     """Bind the admitted roots and verify all captured inputs before checkout."""
-    with _capsule_authority(Path(manifest)) as authority:
-        data = _read_manifest(authority)
+    with local_update_capsule.capsule_authority(Path(manifest)) as authority:
+        data = local_update_capsule.read_manifest(authority)
         return _verify_preimage(authority, data, expected_install_root, expected_hermes_home)
 
 
-def _verify_preimage(authority: _CapsuleAuthority, data: dict, install_root, hermes_home) -> dict:
+def _verify_preimage(authority: local_update_capsule.CapsuleAuthority, data: dict, install_root, hermes_home) -> dict:
     install, homes = _scope(data, install_root, hermes_home)
     if data["state"] != "captured":
         raise ValueError("rollback capsule no longer has a captured preimage")
@@ -1535,8 +1429,8 @@ def restore_local_update_capsule(manifest, *, expected_install_root, expected_he
     """Refuse later history before restoring resources, then publish selections last."""
     if not acknowledge_data_rollback:
         raise ValueError("acknowledge data rollback explicitly")
-    with _capsule_authority(Path(manifest)) as authority:
-        data = _read_manifest(authority)
+    with local_update_capsule.capsule_authority(Path(manifest)) as authority:
+        data = local_update_capsule.read_manifest(authority)
         install, homes = _scope(data, expected_install_root, expected_hermes_home)
         if data["state"] != "sealed":
             raise ValueError("rollback capsule has no sealed postimage")
@@ -1568,7 +1462,7 @@ def _preflight_archive_parents(record: dict, root: Path) -> None:
             raise ValueError(f"rollback archive path crosses a symlink: {dest}")
 
 
-def _restore_verified(authority: _CapsuleAuthority, data: dict, install: Path, homes: list[Path],
+def _restore_verified(authority: local_update_capsule.CapsuleAuthority, data: dict, install: Path, homes: list[Path],
                       private: Path) -> dict:
     path = authority.path
     authority._check()

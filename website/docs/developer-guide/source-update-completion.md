@@ -96,8 +96,14 @@ authority. The issuer must obtain the names from current owner-side
 inspection; an observation expires after one hour.
 
 Staging, dependency preparation, and selected-interpreter completion
-verify the protected record against this transaction. The handoff
-accepts literal file-based selectors without managed configuration
+verify the protected record against this transaction. After capture and
+before the checkout moves, an isolated Python process runs the frozen
+target's admission code to check the capsule baseline and staged names
+without application packages. If it refuses, the checkout stays
+unchanged and no pending-transaction marker is written. The capsule
+remains captured and the update receipt records its path.
+Dependency preparation repeats the check before changing dependency state.
+The handoff accepts literal file-based selectors without managed configuration
 or plugin-path overrides. It rechecks the plugin winners, required
 declarations, explicit declines, host compatibility, and passive
 availability in the selected interpreter. It never opens dotenv or

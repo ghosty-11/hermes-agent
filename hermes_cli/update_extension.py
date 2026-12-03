@@ -531,7 +531,7 @@ def captured_capsule_baseline(capsule, *, install_root, home, target) -> str:
     """The proven pre-update ``before`` head of one exact captured transaction.
 
     The shared offline reader for every later consumer of the names evidence:
-    the capsule's own authority (owner-only, link-free, bounded) opens and its
+    the capsule's own authority (owner-only, link-free) opens and its
     manifest is read only here — lazily, only when a names member asks for it
     — and only the exact transaction can stand in for this update's preimage:
     the captured state, this install, this invoking home, this target. The
@@ -542,10 +542,10 @@ def captured_capsule_baseline(capsule, *, install_root, home, target) -> str:
         raise ValueError("update-extension names admission requires a full lowercase 40-hex target")
     if not isinstance(capsule, (str, os.PathLike)) or not str(capsule):
         raise ValueError("configured dependency names require this transaction's captured capsule")
-    from hermes_cli.local_update_rollback import _capsule_authority, _read_manifest
+    from hermes_cli.local_update_capsule import capsule_authority, read_manifest
 
-    with _capsule_authority(Path(os.fspath(capsule))) as authority:
-        data = _read_manifest(authority)
+    with capsule_authority(Path(os.fspath(capsule))) as authority:
+        data = read_manifest(authority)
     if data["state"] != "captured":
         raise ValueError("configured dependency names require the captured pre-update capsule state")
     install, invoking, recorded_target = data.get("install"), data.get("invoking"), data.get("target")
