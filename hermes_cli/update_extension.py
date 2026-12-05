@@ -499,9 +499,13 @@ def load_update_extension_context(path, *, install_root, home, target, frozen) -
 def _require_captured_context(captured) -> None:
     """The captured request shape: exact keys, a descriptor path, its digest
     pin and a JSON-object payload (the ``frozen`` root is the callback's)."""
-    if not isinstance(captured, dict) or set(captured) != set(CAPTURED_KEYS):
-        raise ValueError("captured update-extension context must record exactly "
-                         "descriptor_path, descriptor_sha256, payload and frozen")
+    from hermes_cli.local_update_issuer import DESCRIPTOR_RECEIPT_KEY, hex_id
+
+    fields = set(CAPTURED_KEYS)
+    if not isinstance(captured, dict) or set(captured) not in (fields, fields | {DESCRIPTOR_RECEIPT_KEY}):
+        raise ValueError("invalid captured update-extension context fields")
+    if DESCRIPTOR_RECEIPT_KEY in captured and not hex_id(captured[DESCRIPTOR_RECEIPT_KEY], 64):
+        raise ValueError("invalid late issuer receipt pin")
     if not isinstance(captured["descriptor_path"], str) or not captured["descriptor_path"]:
         raise ValueError("captured update-extension context must name the descriptor path")
     if (not isinstance(captured["descriptor_sha256"], str)
@@ -525,6 +529,30 @@ def _load_captured_descriptor(captured, *, install_root, home, target) -> tuple[
     if _sha256(descriptor_bytes) != captured["descriptor_sha256"]:
         raise ValueError("update-extension descriptor bytes do not match the captured pin")
     return descriptor, sources
+
+
+def _late_intent(captured, files, *, install_root, home, target):
+    from hermes_cli.local_update_issuer import DESCRIPTOR_RECEIPT_KEY, INTENT_NAME, parse_intent
+
+    pin = files.get(INTENT_NAME)
+    if pin is None:
+        if DESCRIPTOR_RECEIPT_KEY in captured:
+            raise ValueError("late issuer receipt has no pinned intent")
+        return None
+    if CONFIGURED_NAMES_NAME in files or PLATFORM_ADMISSION_NAME not in files:
+        raise ValueError("late issuer intent requires platform admission and no early names")
+    descriptor = Path(captured["descriptor_path"])
+    raw = _verify_pinned_file(descriptor.parent / INTENT_NAME, pin, "late issuer intent",
+                              owner=ROOT_UID, limit=1 << 14)
+    return parse_intent(raw, descriptor=descriptor, install_root=install_root, home=home, target=target)
+
+
+def load_late_issuer_intent(captured, *, install_root, home, target):
+    """Resolve late mode only from the admitted Root-pinned descriptor."""
+    if captured is None:
+        return None
+    descriptor, _ = _load_captured_descriptor(captured, install_root=install_root, home=home, target=target)
+    return _late_intent(captured, descriptor["files"], install_root=install_root, home=home, target=target)
 
 
 def captured_capsule_baseline(capsule, *, install_root, home, target) -> str:
@@ -595,6 +623,17 @@ def reviewed_platform_admission(captured, *, install_root, home, target,
     admission_pin = files.get(PLATFORM_ADMISSION_NAME)
     names_pin = files.get(CONFIGURED_NAMES_NAME)
     baseline_head = None
+    late = _late_intent(captured, files, install_root=install_root, home=home, target=target)
+    if late is not None:
+        from hermes_cli.local_update_issuer import DESCRIPTOR_RECEIPT_KEY, read_observation
+
+        if capsule is None or DESCRIPTOR_RECEIPT_KEY not in captured:
+            raise ValueError("late issuer receipt and verified capture are required")
+        if baseline is not None and baseline != late.before:
+            raise ValueError("late issuer baseline differs")
+        baseline_head = late.before
+        late_names = read_observation(late, descriptor_sha256=captured["descriptor_sha256"],
+                                      capsule=capsule, receipt_sha256=captured[DESCRIPTOR_RECEIPT_KEY])
     if names_pin is not None:
         if admission_pin is None:
             raise ValueError("configured dependency names require the sibling "
@@ -617,10 +656,13 @@ def reviewed_platform_admission(captured, *, install_root, home, target,
             from pm.platform_admission import use_platform_admission
 
             bound.enter_context(use_platform_admission(raw))
-        if names_pin is not None:
-            raw = _verify_pinned_file(bundle / CONFIGURED_NAMES_NAME, names_pin,
-                                      "update-extension configured dependency names",
-                                      owner=ROOT_UID, limit=CONFIGURED_NAMES_MAX_BYTES)
+        if late is not None or names_pin is not None:
+            if late is not None:
+                raw = late_names
+            else:
+                raw = _verify_pinned_file(bundle / CONFIGURED_NAMES_NAME, names_pin,
+                                          "update-extension configured dependency names",
+                                          owner=ROOT_UID, limit=CONFIGURED_NAMES_MAX_BYTES)
             from pm.dependency_names import use_dependency_names
 
             names = bound.enter_context(use_dependency_names(

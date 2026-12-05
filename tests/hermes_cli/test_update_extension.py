@@ -523,7 +523,7 @@ def native_environment(tmp_path, monkeypatch):
     native completion seam running in-process."""
     from hermes_cli import (
         local_update_preflight, main, source_completion, update_cmd, update_inventory,
-        update_receipt,
+        update_receipt, version_info,
     )
     from hermes_constants import get_hermes_home
 
@@ -554,6 +554,10 @@ def native_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path / "gateway-locks"))
     monkeypatch.setenv("HERMES_LOCAL_UPDATE_CONTEXT", "1")
     monkeypatch.setattr(main, "PROJECT_ROOT", root)
+    # Receipt commit identity must come from the disposable installed checkout,
+    # not from a readable .git directory in the executing test source.
+    monkeypatch.setattr(version_info, "project_root_str", lambda: str(root))
+    version_info._reset_version_info_cache()
     monkeypatch.setattr(update_inventory, "collect_runtime_inventory",
                         lambda: update_inventory.UpdatePlan())
     monkeypatch.setattr(update_cmd, "_resolve_pre_update_backup_mode", lambda _args: "quick")
@@ -593,6 +597,7 @@ def native_environment(tmp_path, monkeypatch):
         effect=home / EFFECT_RELATIVE, home_value=str(get_hermes_home()),
         install_value=str(root.resolve()), capsule_manifest=capsule_manifest)
     update_receipt._current.set(None)
+    version_info._reset_version_info_cache()
 
 
 @pytest.fixture
@@ -1534,3 +1539,172 @@ def test_duplicate_import_identity_is_refused_before_any_bundle_code_runs(
     assert not (home / EFFECT_RELATIVE).exists()
     assert not [name for name in sys.modules
                 if name.startswith("hermes_update_extension_")]
+
+
+def _late_intent_bundle(env, *, entry=_ENTRYPOINT):
+    env.home.joinpath("config.yaml").write_text("{}\n", encoding="utf-8")
+    group, = [
+        row.removeprefix("0::") for row in Path("/proc/self/cgroup").read_text().splitlines()
+        if row.startswith("0::")
+    ]
+    release = "a" * 32
+    built = _write_extension_bundle(
+        env.base, install_root=env.install_value, home=env.home_value, target=env.target,
+        members={
+            "ext.py": entry,
+            "witness_sidecar.py": _SIDECAR,
+            "payload.json": json.dumps(WITNESS_PAYLOAD),
+            "platform-admission.json": json.dumps({"version": 1, "homes": {str(env.home): {}}}),
+            "late-issuer-intent.json": json.dumps({
+                "version": 1, "release_id": release, "baseline_head": env.before,
+                "owner_uid": os.getuid(), "owner_gid": os.getgid(),
+                "activation_cgroup": group, "reserve_seconds": 60,
+            }),
+        },
+    )
+    return built, release, group
+
+
+def test_missing_late_issuer_cannot_apply(native_environment, monkeypatch):
+    from hermes_cli import update_cmd, update_receipt
+    from hermes_cli._early_recovery import local_transaction_marker
+
+    env = native_environment
+    built, _, _ = _late_intent_bundle(env)
+    _adapt_root_pinned_trust(monkeypatch)
+    monkeypatch.setattr(update_receipt, "_collection_enabled_now", lambda: None)
+    with pytest.raises((ValueError, RuntimeError), match="late issuer"):
+        update_cmd._cmd_local_update(
+            SimpleNamespace(source_repo=str(env.source), target=env.target,
+                            required_extra=[], update_extension_context=str(built.context)),
+            gateway_mode=False)
+    assert _git(env.root, "rev-parse", "HEAD") == env.before
+    assert not local_transaction_marker(env.root).exists()
+    assert not env.effect.exists()
+
+
+def test_postcapture_issuer_native_upgrade_and_rollback(native_environment, monkeypatch):
+    """A fresh receipt follows the real verified capture and survives native completion."""
+    from concurrent.futures import ThreadPoolExecutor
+    import sqlite3
+    from contextlib import closing
+
+    from hermes_cli import local_update_issuer as issuer, local_update_rollback, update_cmd, update_receipt
+    from hermes_cli._early_recovery import local_transaction_marker
+    from hermes_cli.update_lock import UpdateLock, checkout_lock_path
+    from pm import dependency_names
+    from pm.writer_claim import domains, writer_claim
+
+    env = native_environment
+    entry = _ENTRYPOINT + '''
+original_complete = complete_update
+def complete_update(payload, *, install_root, home, target, frozen):
+    from contextlib import closing
+    import sqlite3
+    with closing(sqlite3.connect(home / "state.db")) as db, db:
+        db.execute("UPDATE fixture SET value = 'target'")
+    return original_complete(payload, install_root=install_root, home=home, target=target, frozen=frozen)
+'''
+    built, release, group = _late_intent_bundle(env, entry=entry)
+    with closing(sqlite3.connect(env.home / "state.db")) as db, db:
+        db.execute("CREATE TABLE fixture (value TEXT NOT NULL)")
+        db.execute("INSERT INTO fixture VALUES ('baseline')")
+    _adapt_root_pinned_trust(monkeypatch)
+    monkeypatch.setattr(issuer, "ROOT_UID", os.getuid())
+    # Keep the real receipt lifecycle; suppress external telemetry delivery.
+    monkeypatch.setattr(update_receipt, "_collection_enabled_now", lambda: None)
+    clock = [1_796_351_536]
+    monkeypatch.setattr(issuer, "time", SimpleNamespace(time=lambda: clock[0]))
+    monkeypatch.setattr(dependency_names, "time", SimpleNamespace(time=lambda: clock[0]))
+    captured = local_update_rollback.capture_local_update_capsule
+    verify_preimage = local_update_rollback.verify_local_update_preimage
+    order = []
+
+    def capture(*args, **kwargs):
+        manifest = captured(*args, **kwargs)
+        order.append("capture")
+        clock[0] += 4110
+        return manifest
+
+    def verify(*args, **kwargs):
+        result = verify_preimage(*args, **kwargs)
+        order.append("preimage")
+        return result
+
+    monkeypatch.setattr(local_update_rollback, "capture_local_update_capsule", capture)
+    monkeypatch.setattr(local_update_rollback, "verify_local_update_preimage", verify)
+    context = json.loads(built.context.read_bytes())
+    intent = issuer.Intent(release, env.before, env.target, env.root, env.home,
+                           os.getuid(), os.getgid(), group, env.base / f"issuer-{release}", 60)
+
+    def observe(observed_intent, checkpoint):
+        assert observed_intent == intent and order == ["capture", "preimage"]
+        assert checkpoint["capture_id"] == env.capsule_manifest().parent.name
+        assert checkpoint["capture_sha256"] == _pin(env.capsule_manifest())["sha256"]
+        assert _git(env.root, "rev-parse", "HEAD") == env.before
+        assert not local_transaction_marker(env.root).exists()
+        order.append("observe")
+        return {"names": [], "homes": {str(env.home): {
+            "config_sha256": _pin(env.home / "config.yaml")["sha256"], "legacy_sha256": None,
+        }}}
+
+    # Adapt UID and scratch ancestry inside the actual -I -S admission child.
+    original_run = subprocess.run
+    frozen = Path(__file__).resolve().parents[2]
+
+    def run_with_fixture_authority(command, *args, **kwargs):
+        if (isinstance(command, list) and command[:5] == [sys.executable, "-I", "-S", "-B", "-c"]
+                and command[-1] == str(frozen)):
+            prefix = f"""
+import os, stat, sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+from hermes_cli import update_extension, local_update_issuer
+from pm import dependency_names
+update_extension.ROOT_UID = local_update_issuer.ROOT_UID = os.geteuid()
+def fixture_ancestry(path, label, *, owner):
+    info = path.lstat()
+    if info.st_uid != owner or not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o022:
+        raise ValueError('unsafe issuer fixture ancestry')
+update_extension.require_protected_ancestry = fixture_ancestry
+local_update_issuer.time = dependency_names.time = SimpleNamespace(time=lambda: {clock[0] + 30})
+"""
+            order.append("isolated-preapply")
+            return original_run([*command[:5], prefix + command[5], *command[6:]], *args, **kwargs)
+        return original_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run_with_fixture_authority)
+    leases = (*domains(env.root), checkout_lock_path(env.root))
+    with writer_claim(install=env.root), UpdateLock(install_root=env.root) as checkout:
+        assert checkout.acquired
+        with issuer.open_issuer(intent) as listener, ThreadPoolExecutor(1) as pool:
+            exchange = pool.submit(issuer.serve_observation, listener, intent,
+                                   descriptor_sha256=context["descriptor_sha256"],
+                                   lease_paths=leases, observe=observe, timeout=7)
+            update_cmd._cmd_local_update(
+                SimpleNamespace(source_repo=str(env.source), target=env.target,
+                                required_extra=[], update_extension_context=str(built.context)),
+                gateway_mode=False)
+            digest = exchange.result(timeout=7)
+
+    assert order == ["capture", "preimage", "observe", "preimage", "isolated-preapply"]
+    assert digest == _pin(intent.slot / "observation.json")["sha256"]
+    assert _git(env.root, "rev-parse", "HEAD") == env.target
+    assert not local_transaction_marker(env.root).exists()
+    assert env.effect.is_file()
+    with closing(sqlite3.connect(env.home / "state.db")) as db:
+        assert db.execute("SELECT value FROM fixture").fetchall() == [("target",)]
+    manifest = env.capsule_manifest()
+    assert json.loads(manifest.read_text())["state"] == "sealed"
+    outcome = local_update_rollback.restore_local_update_capsule(
+        manifest, expected_install_root=env.root, expected_hermes_home=env.home,
+        acknowledge_data_rollback=True)
+    assert outcome["before"] == env.before
+    assert _git(env.root, "rev-parse", "HEAD") == env.before
+    assert not env.effect.exists() and not local_transaction_marker(env.root).exists()
+    assert (env.home / "config.yaml").read_text() == "{}\n"
+    with closing(sqlite3.connect(env.home / "state.db")) as db:
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert db.execute("SELECT value FROM fixture").fetchall() == [("baseline",)]
+    assert json.loads(manifest.read_text())["state"] == "restored"

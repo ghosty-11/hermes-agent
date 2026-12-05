@@ -197,6 +197,12 @@ def has_writer_claim() -> bool:
     return getattr(_local, "active", None) is not None
 
 
+def writer_lease_fds() -> tuple[int, ...]:
+    """Borrow the active writer descriptions, without process liveness pipes."""
+    active = getattr(_local, "active", None)
+    return tuple(active[1]) if active is not None else ()
+
+
 LIVENESS_ENV = "HERMES_OWNED_LIVENESS_FDS"
 
 

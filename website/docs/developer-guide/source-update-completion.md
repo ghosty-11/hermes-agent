@@ -107,8 +107,26 @@ The handoff accepts literal file-based selectors without managed configuration
 or plugin-path overrides. It rechecks the plugin winners, required
 declarations, explicit declines, host compatibility, and passive
 availability in the selected interpreter. It never opens dotenv or
-calls a credential provider. If the bundle omits the names member,
-strict dependency inspection keeps its existing behavior.
+calls a credential provider. If the bundle pins neither a names member nor a
+late issuer intent, strict dependency inspection keeps its existing behavior.
+
+A Linux paired update can pin `late-issuer-intent.json` instead of a names
+member. The protected activation controller reserves a private issuer slot
+before starting the owner worker. After capture and preimage verification,
+the worker requests the observation over that slot's Unix socket and passes
+duplicates of its existing writer and checkout locks. The issuer verifies
+kernel peer identity, activation group, exact locks, descriptor and capture
+before invoking the approved owner projection. It publishes one immutable
+Root-owned receipt. The worker does not provide an observation timestamp,
+receipt pathname or alternate credential source.
+
+The worker stages dependencies against that receipt, rechecks preimages and
+requires the intent's remaining freshness reserve before checkout. The
+receipt digest travels with the captured extension context. The isolated
+pre-apply reader, dependency preparation and completion each verify the
+receipt and capture again. An unavailable or failed issuer never falls back
+to legacy names discovery. Its reservation is not reusable; the captured
+rollback capsule remains available.
 
 Offline staging validates every selected plugin's manifest. Only
 plugins that install packages into the shared environment join the

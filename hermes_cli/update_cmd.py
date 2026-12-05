@@ -1822,6 +1822,21 @@ def _cmd_local_update(args, *, gateway_mode: bool) -> None:
         extension_context = load_update_extension_context(
             args.update_extension_context, install_root=root, home=home, target=target,
             frozen=frozen)
+    from hermes_cli.update_extension import load_late_issuer_intent
+
+    late = load_late_issuer_intent(extension_context, install_root=root, home=home, target=target)
+    if late is not None:
+        from hermes_cli.local_update_issuer import (
+            DESCRIPTOR_RECEIPT_KEY, read_observation, request_observation)
+        from hermes_cli.update_lock import checkout_lock_fds
+        from pm.writer_claim import writer_lease_fds
+
+        if late.before != before or (os.geteuid(), os.getegid()) != (late.owner_uid, late.owner_gid):
+            raise ValueError("late issuer: approved baseline or owner differs")
+        writer_fds, checkout_fds = writer_lease_fds(), checkout_lock_fds(root)
+        if len(writer_fds) != 3 or len(checkout_fds) != 1:
+            raise ValueError("late issuer: native writer and checkout leases are required")
+        lease_fds = (*writer_fds, *checkout_fds)
     refuse_active_backups(home)
     # Quick snapshots are maintenance safety nets, not the full rollback image.
     backup_mode = _resolve_pre_update_backup_mode(args)
@@ -1845,21 +1860,47 @@ def _cmd_local_update(args, *, gateway_mode: bool) -> None:
 
     opts = _resolve_update_options(args, gateway_mode)
     from pm.process_scope import ProcessStillRunning, retained_directory
+
+    def capture_candidate():
+        # Object transfer changes no branch or active selection.
+        transfer_local_source(root, source, target)
+        if prepare_local_source(root, source, target) != before:
+            raise RuntimeError("installed checkout changed during local object transfer")
+        result = capture_local_update_capsule(root, home, source, target)
+        _completion_receipt.record_fact("local_rollback_manifest", str(result))
+        return result
+
+    def verify_before_apply(capsule):
+        verify_local_update_preimage(capsule, expected_install_root=root, expected_hermes_home=home)
+        if os.path.lexists(local_transaction_marker(root)):
+            raise RuntimeError("an earlier local transaction requires explicit recovery")
+
+    capsule = None
+    if late is not None:
+        # The slow capture precedes the one-shot observation. A failed
+        # handoff retains the capture but never reaches checkout or staging.
+        capsule = capture_candidate()
+        verify_before_apply(capsule)
+        digest = request_observation(late, descriptor_sha256=extension_context["descriptor_sha256"],
+                                     capsule=capsule, lease_fds=lease_fds)
+        extension_context = {**extension_context, DESCRIPTOR_RECEIPT_KEY: digest}
+
+    def verify_names_reserve(capsule):
+        read_observation(late, descriptor_sha256=extension_context["descriptor_sha256"],
+                         capsule=capsule, receipt_sha256=extension_context[DESCRIPTOR_RECEIPT_KEY],
+                         minimum_remaining=late.reserve_seconds)
+
     with retained_directory(prefix="hermes-local-preflight-") as temporary:
         # The strict inventory this preflight runs admits a reviewed custom
         # platform only through the captured bundle's Root-pinned member,
         # re-verified here in this process from the captured authority.
         with reviewed_platform_admission(extension_context, install_root=root, home=home,
-                                         target=target, baseline=before) as names:
+                                         target=target, baseline=before if late is None else None,
+                                         capsule=capsule) as names:
             extras = stage_local_inputs(source, root, Path(temporary),
                                         getattr(args, "required_extra", []))
-        # Object transfer changes no branch or active selection. Keep the
-        # validated private bytes until the selected worker has finished.
-        transfer_local_source(root, source, target)
-        if prepare_local_source(root, source, target) != before:
-            raise RuntimeError("installed checkout changed during local object transfer")
-        capsule = capture_local_update_capsule(root, home, source, target)
-        _completion_receipt.record_fact("local_rollback_manifest", str(capsule))
+        if capsule is None:
+            capsule = capture_candidate()
         request = _source_completion_request(opts, plan, snapshot_id, None, False, gateway_mode)
         request.update(offline=True, no_gateway_restart=True, expected_sha=target,
                        apply_mode="local", branch=_current_branch_name(_base_git_cmd()),
@@ -1868,11 +1909,13 @@ def _cmd_local_update(args, *, gateway_mode: bool) -> None:
         if extension_context is not None:
             request["update_extension_context"] = extension_context
         pending = local_transaction_marker(root)
-        verify_local_update_preimage(capsule, expected_install_root=root, expected_hermes_home=home)
-        if pending.exists():
-            raise RuntimeError("an earlier local transaction requires explicit recovery")
+        verify_before_apply(capsule)
+        if late is not None:
+            verify_names_reserve(capsule)
         if names is not None:
             verify_local_dependency_bootstrap(request, frozen)
+        if late is not None:
+            verify_names_reserve(capsule)
         from pm.filesystem import durable_write_bytes
         import json
         durable_write_bytes(pending, json.dumps({
