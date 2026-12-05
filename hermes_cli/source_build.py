@@ -223,7 +223,7 @@ def _require_prepared_webapp(source_root: Path, installed_root: Path) -> bool:
     from hermes_cli.webapp import webapp_bundle_stale, webapp_dist_dir
     from pm.plugins_state import dependency_homes
 
-    if not any(webapp_settings(home).enabled for home in dependency_homes()):
+    if not any(webapp_settings(home, read_only=True).enabled for home in dependency_homes()):
         return False
     output = webapp_dist_dir(installed_root)
     if (not (output / "index.html").is_file() or webapp_bundle_stale(output)

@@ -64,24 +64,27 @@ class WebappMount:
     public_url: str = ""
 
 
-def _config_document(home: Path) -> dict:
+def _config_document(home: Path, *, read_only: bool) -> dict:
     """Inspect merged settings for the active home; use the raw config for other homes."""
-    from hermes_cli.config import inspect_config, read_user_config_raw
+    from hermes_cli.config import inspect_config, load_config_readonly, read_user_config_raw
     from hermes_constants import get_hermes_home
     try:
         own = home.resolve() == Path(get_hermes_home()).resolve()
     except OSError:
         own = False
-    return inspect_config() if own else read_user_config_raw(home / "config.yaml")
+    if not own:
+        return read_user_config_raw(home / "config.yaml")
+    return inspect_config() if read_only else load_config_readonly()
 
 
-def webapp_settings(home, *, document: dict | None = None) -> WebappSettings:
+def webapp_settings(home, *, document: dict | None = None, read_only: bool = False) -> WebappSettings:
     """``webapp:`` from *home*'s config. A missing, unreadable or malformed block reads as off, so a
     typo never exposes the listener; a block that cannot be used carries the reason in ``reason``.
     A present block's valid ``host``, ``port`` and ``public_url`` are read whether or not it turns
     the Webapp on (an invalid one reads as the default), so Web Access shows and registers the
-    address the gateway will bind. *document*: the config to judge instead of reading *home*'s (a
-    caller that resolved it without the side effects of ``load_config``)."""
+    address the gateway will bind. Pass *document* to parse an already resolved config.
+    Pass *read_only* to inspect settings without initializing the home or writing backups.
+    """
     path = Path(home) / "config.yaml"
     from ruamel.yaml.error import YAMLError
 
@@ -90,7 +93,8 @@ def webapp_settings(home, *, document: dict | None = None) -> WebappSettings:
         return replace(configured, reason=reason)
 
     try:
-        document = _config_document(Path(home)) if document is None else document
+        if document is None:
+            document = _config_document(Path(home), read_only=read_only)
     except (OSError, ValueError, YAMLError) as exc:  # the gateway's own config load reports it
         return off(f"{path} could not be read ({exc})")
     block = document.get("webapp") if isinstance(document, dict) else None
