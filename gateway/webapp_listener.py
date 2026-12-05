@@ -65,16 +65,14 @@ class WebappMount:
 
 
 def _config_document(home: Path) -> dict:
-    """*home*'s config: the merged one (managed overlay, ``${ENV}`` expansion) for this process's own
-    home, which is always the case in the gateway; otherwise that home's file as written, which only
-    ``hermes webapp`` reads, about the gateway it targets, before asking that gateway itself."""
-    from hermes_cli.config import load_config_readonly, read_user_config_raw
+    """Inspect merged settings for the active home; use the raw config for other homes."""
+    from hermes_cli.config import inspect_config, read_user_config_raw
     from hermes_constants import get_hermes_home
     try:
         own = home.resolve() == Path(get_hermes_home()).resolve()
     except OSError:
         own = False
-    return load_config_readonly() if own else read_user_config_raw(home / "config.yaml")
+    return inspect_config() if own else read_user_config_raw(home / "config.yaml")
 
 
 def webapp_settings(home, *, document: dict | None = None) -> WebappSettings:

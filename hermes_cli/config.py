@@ -60,7 +60,7 @@ from hermes_cli.config_backend import (
 from hermes_cli.config_read_errors import (
     _CONFIG_PARSE_FAILURES, _FIX_PERMS, _FIX_YAML, FailedConfigRead, _backups_dir_display,
     _refuse_failed_read, _refuse_overwrite, _warn_config_parse_failure, _yaml_error_details,
-    _yaml_error_location)
+    _yaml_error_location, format_config_parse_failure)
 
 logger = logging.getLogger(__name__)
 
@@ -1786,10 +1786,24 @@ def load_config() -> dict[str, Any]:
 
 
 def load_config_readonly() -> dict[str, Any]:
-    """``load_config()`` without the defensive deepcopy (~half of the 265us cache-hit cost).
-    **Mutating the returned dict (or any nested structure) corrupts the in-process cache for
-    every subsequent caller** — only for code paths that never write to the result."""
+    """``load_config()`` without the defensive deepcopy.
+
+    A cache miss can initialize the home and write config backups. Use ``inspect_config()``
+    to avoid those writes. Do not mutate this shared result.
+    """
     return _load_config_impl(want_deepcopy=False)
+
+
+def inspect_config() -> dict[str, Any]:
+    """Read merged config without initializing the home or writing config backups.
+
+    Inspection can reuse an existing runtime cache entry but cannot publish one. Do not
+    mutate the returned mapping.
+    """
+    from hermes_constants import assert_named_profile_home_live
+
+    assert_named_profile_home_live(get_hermes_home())
+    return _load_config_impl(want_deepcopy=False, maintain_home=False)
 
 
 def _ensure_dict(parent: dict[str, Any], key: str) -> dict[str, Any]:
@@ -1929,7 +1943,8 @@ def _load_config_cache_sig(config_path: Path) -> tuple[Optional[tuple[Any, ...]]
     return user_sig, (*(user_sig or (0, 0, 0, 0, "")), *managed_sig)
 
 
-def _last_known_good_fallback(config_path: Path, path_key: str, cache_sig, exc: Exception) -> Optional[dict[str, Any]]:
+def _last_known_good_fallback(config_path: Path, path_key: str, cache_sig, exc: Exception, *,
+                              maintain_home: bool) -> Optional[dict[str, Any]]:
     """Warn about a parse failure and return the last-known-good config, or None (-> defaults).
     A parse failure must not silently replace the effective config with defaults — that drops
     EVERY user override, including security-critical ``approvals.deny`` rules, when a gateway
@@ -1955,8 +1970,11 @@ def _last_known_good_fallback(config_path: Path, path_key: str, cache_sig, exc: 
             expanded_good: dict[str, Any] = config_primitives._expand_env_vars(normalized)  # type: ignore[assignment]
             lkg, _ = _merge_managed_overlay(expanded_good)
             fallback = "last-known-good-backup"
-    _warn_config_parse_failure(
-        config_path, exc, fallback=fallback if lkg is not None else "defaults")
+    outcome = fallback if lkg is not None else "defaults"
+    if maintain_home:
+        _warn_config_parse_failure(config_path, exc, fallback=outcome)
+    else:
+        logger.warning("%s", format_config_parse_failure(config_path, exc, fallback=outcome))
     if lkg is None:
         return None
     # save_config() stores the pre-expansion dict (templates preserved); the load path stores the
@@ -2015,7 +2033,7 @@ def _load_config_cache_hit(path_key: str, cache_sig: Any) -> Optional[dict[str, 
     return None
 
 
-def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
+def _load_config_impl(*, want_deepcopy: bool, maintain_home: bool = True) -> dict[str, Any]:
     snapshot = _worker_config_snapshot()
     if snapshot is not None:
         return config_primitives._deep_merge(copy.deepcopy(DEFAULT_CONFIG), snapshot)
@@ -2038,7 +2056,8 @@ def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
         pass
 
     with _CONFIG_LOCK:
-        ensure_hermes_home()
+        if maintain_home:
+            ensure_hermes_home()
         config_path = get_config_path()
         path_key = str(config_path)
 
@@ -2047,13 +2066,16 @@ def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
         hit = _load_config_cache_hit(path_key, cache_sig)
         if hit is not None:
             return copy.deepcopy(hit) if want_deepcopy else hit
+        if not maintain_home:
+            cache_sig = None  # Inspection cannot satisfy the first normal load.
 
         config = copy.deepcopy(DEFAULT_CONFIG)
 
         if user_sig is not None:
             try:
                 user_config = read_config_doc(config_path) or {}
-                _CONFIG_PARSE_FAILURES.pop(path_key, None)  # the file reads now (a transient error left the record)
+                if maintain_home:
+                    _CONFIG_PARSE_FAILURES.pop(path_key, None)
 
                 if "max_turns" in user_config:
                     agent_user_config = dict(user_config.get("agent") or {})
@@ -2065,13 +2087,14 @@ def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
                 config = config_primitives._deep_merge(config, user_config)
                 from hermes_cli.moa_config import apply_user_moa_presets
                 apply_user_moa_presets(config, user_config)
-                # A copy of the file that just parsed is what a FRESH process falls back to when the
-                # next edit breaks the YAML (see _last_known_good_fallback). backup_config() skips
-                # byte-identical repeats and keeps a bounded count, so steady-state loads cost one stat.
-                from hermes_cli.config_backups import backup_config
-                backup_config(config_path, "good")
+                if maintain_home:
+                    # Preserve the last successful parse for recovery in a fresh process.
+                    from hermes_cli.config_backups import backup_config
+
+                    backup_config(config_path, "good")
             except Exception as e:
-                lkg_copy = _last_known_good_fallback(config_path, path_key, cache_sig, e)
+                lkg_copy = _last_known_good_fallback(
+                    config_path, path_key, cache_sig, e, maintain_home=maintain_home)
                 if lkg_copy is not None:
                     return copy.deepcopy(lkg_copy) if want_deepcopy else lkg_copy
                 # Defaults stand in for the unreadable file: never the next last-known-good,
@@ -2084,6 +2107,8 @@ def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
 
         normalized = _canonicalize_config(config)
         expanded, managed_config = _merge_managed_overlay(config_primitives._expand_env_vars(normalized))
+        if not maintain_home:
+            return expanded
         _LAST_EXPANDED_CONFIG_BY_PATH[path_key] = copy.deepcopy(expanded)
         _note_policy("note_config_policy", (expanded.get("security") or {}).get("redact_secrets"))
         if cache_sig is not None:
