@@ -410,7 +410,7 @@ def _refresh_recorded_env(package, facts, store, entry, previous, target, *, sel
     from pm.lock import install_owner
 
     env = package.env(entry, target)
-    unclaimed = (install_owner() not in (previous.get("owners") or ())
+    unclaimed = (facts.tracks_owners and install_owner() not in (previous.get("owners") or ())
                  and store.root == Store(paths.writable_store_root()).root)
     if select or unclaimed or facts.env_for(package.name, store.root) != env:
         facts.record(package.name, previous["version"], previous["entry"], env, store.root,
@@ -429,14 +429,14 @@ def _refresh_found_env(package, location, target, operation) -> None:
     entry = store.entry(found["entry"])
     # A checkout using an entry another one recorded claims it, so that one's deletion leaves
     # it in place (#149497).
-    claimed = install_owner() in (found.get("owners") or ())
+    claimed = not facts.tracks_owners or install_owner() in (found.get("owners") or ())
     if ((claimed and facts.env_for(package.name, store.root) == package.env(entry, target))
             or store.root != Store(paths.writable_store_root()).root):
         return
     with nullcontext() if operation is not None else store.install_lock():
         # A fresh read: ``facts`` is the caller's per-checkout view, and reloading it would hand
         # the caller whatever another checkout selected last.
-        shared = Facts(facts.path)
+        shared = Facts(facts.path, track_owners=facts.tracks_owners)
         previous = next((row for row in shared.variants(package.name)
                          if row["entry"] == entry.name), None)
         if previous is None:

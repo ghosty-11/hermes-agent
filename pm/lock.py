@@ -23,11 +23,24 @@ from __future__ import annotations
 import json
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from pathlib import Path
 
 SCHEMA = 1
 STORE_TOKEN = "{{store}}"
+_PRIVATE_TOOL_FACTS: ContextVar[Path | None] = ContextVar("private_tool_facts", default=None)
+
+
+@contextmanager
+def private_tool_facts(path: Path):
+    """Keep nested package resolution from claiming owners for these private facts."""
+    token = _PRIVATE_TOOL_FACTS.set(path.resolve())
+    try:
+        yield
+    finally:
+        _PRIVATE_TOOL_FACTS.reset(token)
 
 
 def _read(path: Path, *, strict: bool = False) -> dict:
@@ -161,8 +174,10 @@ def termux_docker_digest() -> str:
 class Facts:
     """The installed-state file. Written only by pm."""
 
-    def __init__(self, path: Path, *, strict: bool = False):
+    def __init__(self, path: Path, *, strict: bool = False, track_owners: bool = True):
         self.path = path
+        private_path = _PRIVATE_TOOL_FACTS.get()
+        self.tracks_owners = track_owners and (private_path is None or path.resolve() != private_path)
         self._packages = _read(path, strict=strict)["packages"]
 
     def reload(self) -> None:
@@ -179,6 +194,7 @@ class Facts:
         """Return a per-install view without changing the shared selection."""
         view = Facts.__new__(Facts)
         view.path = self.path
+        view.tracks_owners = self.tracks_owners
         view._packages = {**self._packages, name: {k: v for k, v in fact.items() if k != "previous"}}
         return view
 
@@ -257,7 +273,7 @@ class Facts:
         on_disk = _read(self.path, strict=True)["packages"]
         for key, value in self._packages.items():
             on_disk.setdefault(key, value)
-        if "entry" in fact:
+        if self.tracks_owners and "entry" in fact:
             fact = _with_history(fact, on_disk.get(name))
         self._packages = on_disk
         self._packages[name] = fact

@@ -171,7 +171,7 @@ def test_stage_tools_preserves_current_destination_resources_while_installing_mi
     leaf_fact = destination_facts.get("copy-leaf")
     source_facts_bytes = (source / "facts.json").read_bytes()
     result = build_operations.stage_tools(["copy-tool"], source_store=source, out=destination,
-                                          target=target, lock=lock, reuse_current=True)
+                                          target=target, lock=lock, reuse_current=True, publish=True)
     assert result == destination
     # The verified same-pin destination entry is reused as-is: byte- and
     # metadata-identical, never republished from the source copy.
@@ -197,7 +197,78 @@ def test_stage_tools_preserves_current_destination_resources_while_installing_mi
     (source / source_facts.get("copy-tool")["entry"] / "data").write_text("corrupt", encoding="utf-8")
     with pytest.raises(InstallError, match="source failed verification"):
         build_operations.stage_tools(["copy-tool"], source_store=source, out=destination,
-                                     target=target, lock=lock, reuse_current=True)
+                                     target=target, lock=lock, reuse_current=True, publish=True)
+
+
+def test_private_tool_copy_claims_ownership_only_at_live_publication(tmp_path, monkeypatch):
+    from hermes_cli.local_update_preflight import _private_store
+    from pm import build_operations, paths
+    from pm.environments import install_key
+    from pm.install import ensure
+    from pm.lock import Facts, Lockfile
+    from pm.package import Package
+    from pm.registry import _packages
+    from pm.store import current_target, tree_digest
+
+    class CopyPin(Package):
+        name = "private-copy-pin"
+
+        def env(self, entry, target):
+            return {"PIN_ROOT": str(entry)}
+
+    home = tmp_path / "home"
+    previous_checkout = tmp_path / "previous"
+    checkout = tmp_path / "checkout"
+    source = tmp_path / "seed"
+    destination = tmp_path / "prepared"
+    for path in (home, previous_checkout, checkout, source):
+        path.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(paths, "repo_root", lambda: previous_checkout)
+    pin = CopyPin()
+    monkeypatch.setitem(_packages, pin.name, pin)
+    target = current_target()
+    digest = "d" * 64
+    lock = Lockfile(tmp_path / "lock.json")
+    lock.set_pin(pin.name, "1.0", {target: {"url": "https://invalid.test/tool.tgz", "sha256": digest}})
+    lock.save()
+    entry = source / pin.store_entry("1.0", target)
+    entry.mkdir()
+    (entry / "data").write_bytes(b"verified fixture")
+    Facts(source / "facts.json").record(
+        pin.name, "1.0", entry.name, pin.env(entry, target), source,
+        target=target, artifacts=[digest], digest=tree_digest(entry),
+    )
+    existing_owner = install_key(previous_checkout)
+    prior_claim = home / "installs" / existing_owner / "inputs" / ".project-root"
+    assert prior_claim.read_text() == str(previous_checkout)
+    monkeypatch.setattr(paths, "repo_root", lambda: checkout)
+    owner = install_key(checkout)
+    claim = home / "installs" / owner / "inputs" / ".project-root"
+
+    build_operations.stage_tools([pin.name], source_store=source, out=destination, target=target, lock=lock)
+    private = Facts(destination / "facts.json").get(pin.name)
+    assert not claim.exists(), "private staging created a shared-store owner claim"
+    assert "owners" not in private and "previous" not in private
+    assert private["artifacts"] == [digest] and private["digest"] == tree_digest(entry)
+    copied = destination / private["entry"] / "data"
+    assert copied.read_bytes() == b"verified fixture" and not copied.samefile(entry / "data")
+    identity = copied.stat()
+
+    monkeypatch.setattr("pm.install._lockfile", lambda: lock)
+    with _private_store(destination):
+        ensure(pin.name, explicit=True, offline=True)
+    assert not claim.exists(), "using a private pin created a shared-store owner claim"
+    assert Facts(destination / "facts.json").get(pin.name) == private
+
+    monkeypatch.setattr(paths, "writable_store_root", lambda project_root=None: destination)
+    build_operations.stage_tools([pin.name], source_store=source, out=destination,
+                                 target=target, lock=lock, reuse_current=True, publish=True)
+    published = Facts(destination / "facts.json").get(pin.name)
+    assert published["owners"] == [owner]
+    assert claim.read_text() == str(checkout)
+    assert prior_claim.read_text() == str(previous_checkout)
+    assert (copied.stat().st_ino, copied.stat().st_mtime_ns) == (identity.st_ino, identity.st_mtime_ns)
 
 
 @pytest.mark.parametrize("damage", [None, "entry", "env", "bytes", "pin", "binary"])

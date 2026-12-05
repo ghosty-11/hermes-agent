@@ -6,10 +6,13 @@ from pathlib import Path
 
 @contextmanager
 def _private_store(path: Path):
+    from pm.lock import private_tool_facts
+
     previous = os.environ.get("HERMES_RUNTIME_DIR")
     os.environ["HERMES_RUNTIME_DIR"] = str(path)
     try:
-        yield
+        with private_tool_facts(path / "facts.json"):
+            yield
     finally:
         if previous is None:
             os.environ.pop("HERMES_RUNTIME_DIR", None)

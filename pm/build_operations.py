@@ -141,7 +141,7 @@ def prepare_tools(names: Sequence[str], *, out: Path, target: str,
     out = Path(out).resolve()
     store, lock = Store(out), _lockfile()
     with store.install_lock():
-        facts = Facts(out / "facts.json", strict=True)
+        facts = Facts(out / "facts.json", strict=True, track_owners=False)
         for package in packages:
             _install(package, lock, facts, store, target, _lock_held=True)
     return out
@@ -227,17 +227,16 @@ def verified_tools(names: Sequence[str], *, source_store: Path, target: str,
 
 
 def stage_tools(names: Sequence[str], *, source_store: Path, out: Path, target: str,
-                lock: Lockfile | None = None, reuse_current: bool = False) -> Path:
-    """Publish a verified tool closure without acquisition.
+                lock: Lockfile | None = None, reuse_current: bool = False,
+                publish: bool = False) -> Path:
+    """Copy a verified tool closure without acquisition.
 
     Writable stores are locked during verification and copying. A sealed source
     is immutable; the destination publication lock still covers each copy.
-    Staging defaults to independent copies: even a current destination entry is
-    fresh-copied, breaking hardlink aliases into the source or another caller's
-    tree. ``reuse_current=True`` — completion's live-store publication — instead
-    reuses a destination entry the lock still pins: the same current pin/digest
-    verification runs, then the realized entry stays byte- and metadata-identical
-    while noncurrent pins install from the source.
+    By default, even current destination entries are copied independently to
+    break hardlink aliases. ``reuse_current`` keeps verified current pins as-is.
+    Set ``publish`` only when publishing into the shared store: private facts
+    record pins and digests without claiming ownership in the Hermes home.
     """
     from contextlib import ExitStack, nullcontext
     from pm.install import _entry_verified, _install, _lockfile
@@ -271,7 +270,7 @@ def stage_tools(names: Sequence[str], *, source_store: Path, out: Path, target: 
             assert fact is not None  # Admission requires the selected fact under the same store lock.
             if not _entry_verified(package, fact, source, target):
                 raise InstallError(package.name, "tool copy source failed verification", "run preparation again")
-        staged = Facts(out / "facts.json", strict=True)
+        staged = Facts(out / "facts.json", strict=True, track_owners=publish)
         for package in packages:
             started = time.monotonic()
             _install(package, lock, staged, destination, target,

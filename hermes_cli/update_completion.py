@@ -578,7 +578,7 @@ def _prepare(request: dict, request_path: Path, result_path: Path) -> int:
                 stage_tools(list(dict.fromkeys((*tool_roots(Lockfile(lockfile_path()).names()), "uv"))),
                             source_store=Path(request["staged_tools"]),
                             out=writable_store_root(), target=current_target(),
-                            reuse_current=True)
+                            reuse_current=True, publish=True)
             # This file runs from the new tree, so its lockfile carries the new
             # pins; tools (incl. bumped uv/python) land before the sync uses them.
             ensure_tools_for_sync(**({"offline": True} if request.get("offline") else {}))
