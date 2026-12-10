@@ -188,8 +188,12 @@ class StoreAdmin(Protocol):
         """``{valid, message, size}`` for a database file with no live store behind it: its size, its header, then a full integrity check, or a cheap structural probe instead for a file over ``max_bytes`` (2 GiB by default)."""
         ...
 
-    def restore_from(self, snapshot: Path, *, maintenance_homes: Iterable[Path]) -> bool:
-        """Replace the store's pages with ``snapshot``'s under the caller-identified runtime-home reservations (an empty collection raises ``ValueError``: database location does not establish runtime ownership); the snapshot is never modified."""
+    def restore_from(self, snapshot: Path, *, maintenance_homes: Iterable[Path],
+                     before_publish: Optional[Callable[[], None]] = None) -> bool:
+        """Replace the store's pages with ``snapshot``'s under the caller-identified runtime-home reservations (an empty
+        collection raises ``ValueError``: database location does not establish runtime ownership); the snapshot is never
+        modified. ``before_publish`` runs once right before the store first changes, while no other writer can commit; if
+        it raises, nothing is published."""
         ...
 
     def restore_epoch_floor(self) -> int:
@@ -238,6 +242,14 @@ class ProfileRepairAdmin(Protocol):
 
     def list_gateway_routing_rows(self) -> list[dict[str, Any]]:
         """Every gateway routing row."""
+        ...
+
+    def gateway_routing_row(self, scope: str, keys: Iterable[str]) -> dict[str, Any] | None:
+        """The first of the keys, in order, holding a routing row under the scope; None when none does."""
+        ...
+
+    def stale_legacy_receipt_ids(self, profile: str) -> list[str]:
+        """Sessions already keyed to the profile whose stored receipt still routes the legacy namespace."""
         ...
 
     def find_profile_less_telegram_topic_rows(self) -> list[dict[str, Any]]:

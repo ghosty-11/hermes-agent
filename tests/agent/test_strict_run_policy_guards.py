@@ -78,8 +78,8 @@ def _make_agent(**agent_kwargs):
 
     client = _shaped_mock_client()
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI", return_value=client),
         patch("hermes_logging.setup_logging"),
     ):
@@ -229,7 +229,7 @@ def test_strict_no_tools_fabricated_call_runs_zero_handlers_sequential():
     assistant_message = SimpleNamespace(tool_calls=_fabricated_tool_calls(1))
     messages: list = []
 
-    with patch("model_tools.handle_function_call", handler):
+    with patch("tools.calls.handle_function_call", handler):
         execute_tool_calls_sequential(
             agent, assistant_message, messages, "task-strict"
         )
@@ -254,7 +254,7 @@ def test_strict_no_tools_fabricated_calls_run_zero_handlers_concurrent():
     assistant_message = SimpleNamespace(tool_calls=_fabricated_tool_calls(3))
     messages: list = []
 
-    with patch("model_tools.handle_function_call", handler):
+    with patch("tools.calls.handle_function_call", handler):
         execute_tool_calls_concurrent(
             agent, assistant_message, messages, "task-strict"
         )
@@ -282,7 +282,7 @@ def test_non_strict_fabricated_call_still_reaches_handlers():
     assistant_message = SimpleNamespace(tool_calls=_fabricated_tool_calls(1))
     messages: list = []
 
-    with patch("model_tools.handle_function_call", handler):
+    with patch("tools.calls.handle_function_call", handler):
         execute_tool_calls_sequential(
             agent, assistant_message, messages, "task-ordinary"
         )
@@ -402,7 +402,7 @@ def test_strict_no_tools_fabricated_call_ends_turn_without_second_model_round():
     fabricated.choices[0].finish_reason = "tool_calls"
     second_round = _mock_response("SECOND ROUND ANSWER")
 
-    with patch("model_tools.handle_function_call", handler):
+    with patch("tools.calls.handle_function_call", handler):
         result, calls = _run_with(agent, [fabricated, second_round])
 
     handler.assert_not_called()
@@ -489,8 +489,8 @@ def test_strict_no_tools_snapshot_rebuild_keeps_tool_surface_empty(monkeypatch):
     """The shared tool-snapshot rebuild (between-turns MCP refresh and the
     compaction commit both route through it) must not re-grant tools to a
     tool_policy:none agent."""
-    import model_tools
-    from tools import mcp_tool_agent
+    import tools.schemas
+    from agent import tool_snapshot
 
     agent = _make_agent()
     agent._hermes_strict_run = True
@@ -499,14 +499,14 @@ def test_strict_no_tools_snapshot_rebuild_keeps_tool_surface_empty(monkeypatch):
     agent.valid_tool_names = set()
 
     registry_defs = [_tool_def("terminal"), _tool_def("mcp_late_tool")]
-    monkeypatch.setattr(model_tools, "get_tool_definitions", lambda **kw: registry_defs)
+    monkeypatch.setattr(tools.schemas, "get_tool_definitions", lambda **kw: registry_defs)
 
-    added = mcp_tool_agent.refresh_agent_mcp_tools(agent, quiet_mode=True, preserve_prefix=True)
+    added = tool_snapshot.refresh_agent_mcp_tools(agent, quiet_mode=True, preserve_prefix=True)
     assert added == set()
     assert agent.tools == []
     assert agent.valid_tool_names == set()
 
-    added = mcp_tool_agent.refresh_agent_mcp_tools(agent, content_aware=True)
+    added = tool_snapshot.refresh_agent_mcp_tools(agent, content_aware=True)
     assert added == set()
     assert agent.tools == []
     assert agent.valid_tool_names == set()
@@ -514,7 +514,7 @@ def test_strict_no_tools_snapshot_rebuild_keeps_tool_surface_empty(monkeypatch):
 
 @pytest.mark.parametrize("strict_no_tools", [False, True])
 def test_saved_tool_prefix_respects_strict_no_tools(monkeypatch, strict_no_tools):
-    from tools import mcp_tool_agent
+    from agent import tool_snapshot
     from tools.registry import registry
 
     agent = _make_agent()
@@ -526,7 +526,7 @@ def test_saved_tool_prefix_respects_strict_no_tools(monkeypatch, strict_no_tools
     monkeypatch.setattr(registry, "get_entry", lambda name: entry)
     monkeypatch.setattr(registry, "get_all_entries", lambda: [entry])
 
-    restored = mcp_tool_agent.restore_agent_tool_prefix(agent, ["terminal"])
+    restored = tool_snapshot.restore_agent_tool_prefix(agent, ["terminal"])
 
     assert restored is (not strict_no_tools)
     expected_names = set() if strict_no_tools else {"terminal"}

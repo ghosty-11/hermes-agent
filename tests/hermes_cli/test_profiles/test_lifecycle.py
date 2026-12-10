@@ -195,12 +195,6 @@ class TestCreateProfile:
         assert cfg["model"]["default"] == "some/model"
 
 
-
-
-
-
-
-
 # ===================================================================
 # TestNoSkillsOptOut
 # ===================================================================
@@ -1530,7 +1524,7 @@ def _live_bot_desktop_launcher(profile_dir: Path):
     """A synthetic Bot Desktop launcher for ``profile_dir``: its own session (like launcher.sh) with the
     identity file + env runtime.status() reads, so the profile op sees a running screen."""
     import subprocess
-    from tools.bot_desktop import runtime
+    from bots.desktop import runtime
 
     proc = subprocess.Popen(["sleep", "60"], start_new_session=True)
     sd = profile_dir / "bot-desktop"
@@ -1547,7 +1541,7 @@ def test_profile_delete_and_rename_stop_the_profiles_bot_desktop(profile_env, op
     Xvnc/Xfce session otherwise keeps running against a directory that no longer exists (or now belongs to
     another name), holding its display number and an rfb.sock nobody can reach through status()."""
     import time
-    from tools.bot_desktop import runtime
+    from bots.desktop import runtime
 
     profile_dir = create_profile("coder", no_alias=True)
     proc = _live_bot_desktop_launcher(profile_dir)

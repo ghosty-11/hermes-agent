@@ -448,7 +448,8 @@ def test_offline_maintenance_refuses_unrestored_corrupt_state(
     _config(root)
     _config(sibling)
     state = root / "state.db"
-    snapshot = root / "state-snapshots" / "pre-update" / "state.db"
+    snapshot_id = "pre-update"  # the guard resolves <home>/state-snapshots/<id>/state.db
+    snapshot = root / "state-snapshots" / snapshot_id / "state.db"
     snapshot.parent.mkdir(parents=True)
     with sqlite3.connect(snapshot) as conn:
         conn.execute("CREATE TABLE sessions (id INTEGER PRIMARY KEY, name TEXT)")
@@ -468,7 +469,6 @@ def test_offline_maintenance_refuses_unrestored_corrupt_state(
     damaged[page_size:] = b"\xde" * (len(damaged) - page_size)  # every page after the schema page
     state.write_bytes(damaged)
     assert not verify_sqlite_integrity(state, check_header=True, run_pragma=True)["valid"]
-    monkeypatch.setattr("persistence.sqlite.admin._backup._foreign_db_holder_pids", lambda path: [])
     monkeypatch.setattr("hermes_cli.model_catalog.seed_cache_from_checkout", lambda path: False)
     monkeypatch.setattr("hermes_cli.update_receipt.record_skip", lambda *args: None)
     if failure == "copy":
@@ -476,13 +476,22 @@ def test_offline_maintenance_refuses_unrestored_corrupt_state(
         # Fail that write boundary; sqlite3.Connection.backup is an immutable C method.
         from persistence.sqlite.admin import _backup as store_backup
 
-        def fail_state_copy(source, destination):
+        copy_attempts: list[tuple[Path, Path]] = []
+
+        def fail_state_copy(source, destination, before_publish=None):
+            copy_attempts.append((Path(source).resolve(), Path(destination).resolve()))
             raise OSError("snapshot copy failed")
 
         monkeypatch.setattr(store_backup, "_restore_db_pages", fail_state_copy)
     else:
         from hermes_cli.sqlite_safe_read import connect_tracked
 
+        restore_refusals: list[None] = []
+
+        def record_restore_refusal():
+            restore_refusals.append(None)
+
+        monkeypatch.setattr(update_cmd_maint, "_print_restore_refused", record_restore_refusal)
         held = connect_tracked(state, connect_fn=sqlite3.connect, check_same_thread=False)
     # These independent maintenance tasks cannot affect database recovery.
     monkeypatch.setattr(update_cmd_maint, "_invalidate_live_plugin_catalog_caches", lambda: None)
@@ -491,13 +500,22 @@ def test_offline_maintenance_refuses_unrestored_corrupt_state(
     monkeypatch.setattr(update_cmd, "_check_and_apply_config_migration", lambda **kw: None)
     monkeypatch.setattr(update_cmd_maint, "_print_post_update_notices_and_self_heals", lambda **kw: None)
     monkeypatch.setattr(update_cmd, "_post_update_sqlite_runtime_status", lambda: (True, object()))
-    args = dict(assume_yes=True, gateway_mode=False, pre_update_snapshot_id=None,
+    args = dict(assume_yes=True, gateway_mode=False, pre_update_snapshot_id=snapshot_id,
                 had_desktop_app_before_update=False, pre_update_version=None,
                 completion_message="✓ Complete")
     try:
         assert update_cmd._run_post_update_maintenance(**args, offline=False) is True
+        if failure == "copy":
+            expected = (snapshot.resolve(), state.resolve())
+            assert copy_attempts[0] == expected
+        else:
+            assert restore_refusals == [None]
         with pytest.raises(RuntimeError):
             update_cmd._run_post_update_maintenance(**args, offline=True)
+        if failure == "copy":
+            assert len(copy_attempts) == 2 and copy_attempts[1] == expected
+        else:
+            assert len(restore_refusals) == 2
         assert not verify_sqlite_integrity(state, check_header=True, run_pragma=True)["valid"]
         with sqlite3.connect(snapshot) as conn:
             assert conn.execute("SELECT name FROM sessions").fetchone() == ("saved",)

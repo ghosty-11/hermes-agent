@@ -371,14 +371,14 @@ class _Applier:
                                          "remove one binding or reorder secrets.sources)")
             return False
         existed = bool(self.env.get(var))
-        if existed and (var in self.preserve or not override):
+        if existed and not overrides_existing(var, override, self.preserve):
             sr.skipped_existing.append(var)
             return False
         self.env[var] = value
         self.claimed[var] = source.name
         sr.applied.append(var)
         self.report.provenance[var] = AppliedVar(var, source.name, source.shape, overrode_env=existed,
-                                                 authoritative=override and var not in self.preserve)
+                                                 authoritative=overrides_existing(var, override, self.preserve))
         return True
 
 
@@ -398,6 +398,12 @@ def reconcile_application(report: ApplyReport, environ: MutableMapping[str, str]
         applier.apply_source(source, cfg, replace(result, warnings=list(result.warnings)),
                              report._profile, report._supplied_directly)
     return committed
+
+
+def overrides_existing(var: str, override: bool, preserve: frozenset) -> bool:
+    """Whether a source with *override* (its ``override_existing``) replaces a value *var* already has.
+    The one rule startup applies and ``hermes secrets <source> sync`` previews and applies."""
+    return override and var not in preserve
 
 
 def apply_all(secrets_cfg: dict, home_path: Path,

@@ -1,5 +1,10 @@
-"""One stdlib JSON-line PM request per isolated process."""
+"""Stdlib JSON-line PM requests: one isolated worker process per request.
+
+Each request carries its own context, so it runs as it would in a worker of its own; the writer
+claim a mutating request joins is handed to this process alone and ends with it.
+"""
 from __future__ import annotations
+from typing import Any
 
 import json
 import os
@@ -19,8 +24,9 @@ def _read_controls(messages, pause, fd):
             while b"\n" in pending:
                 line, pending = pending.split(b"\n", 1)
                 message = json.loads(line)
-                if request_id is None:
+                if "operation" in message:  # the next request: the client sends one once the last one answered
                     request_id = message["id"]
+                    pause.clear()
                 if message["id"] != request_id:
                     raise ValueError("unexpected PM control request id")
                 if message.get("cancel"):
@@ -86,10 +92,12 @@ def _execute_owned(request, wire, receive, pause):
     from pm.registry import load_package_definitions
     from pm.runtime import lease_current_runtime
     from pm.worker_operations import OPERATIONS
+
     lease_current_runtime()
     context = request["context"]
-    paths.repo_root = lambda: Path(context["repo"])
-    paths.lockfile_path = lambda: Path(context["lockfile"])
+    paths_mod: Any = paths
+    paths_mod.repo_root = lambda: Path(context["repo"])
+    paths_mod.lockfile_path = lambda: Path(context["lockfile"])
 
     call = 0
     callback_lock = threading.Lock()
@@ -106,6 +114,8 @@ def _execute_owned(request, wire, receive, pause):
         call += 1
         send({"type": "callback", "callback": name, "call": call, "args": args})
         reply = receive()
+        if reply is None:
+            raise RuntimeError("PM client disconnected")
         if reply["id"] != request["id"] or reply["call"] != call:
             raise RuntimeError("unexpected PM callback response")
         if "error" in reply:
@@ -130,8 +140,8 @@ def _execute_owned(request, wire, receive, pause):
                 result = None  # Runner is reconstructed from the caller's base env.
             if isinstance(result, Path):
                 result = str(result)
-            response = {"result": result}
-        except BaseException as exc:
+            response: dict[str, Any] = {"result": result}
+        except BaseException as exc:  # health: allow BLE001 -- every failure is this request's answer on the wire; the client re-raises it
             error = {"type": type(exc).__name__, "message": str(exc)}
             if isinstance(exc, InstallError):
                 error.update(package=exc.package, cause=exc.cause, remedy=exc.remedy)

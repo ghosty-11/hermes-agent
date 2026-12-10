@@ -208,7 +208,7 @@ If an MCP tool call fails, any credential-like patterns in the error message are
 - GitHub PATs (`ghp_...`)
 - OpenAI-style keys (`sk-...`)
 - Bearer tokens
-- Generic `token=`, `key=`, `API_KEY=`, `password=`, `secret=` patterns
+- Generic assignments to `token`, `key`, `API_KEY`, `password` and `secret` names
 
 ## Troubleshooting
 
@@ -290,6 +290,8 @@ mcp_servers:
       GITHUB_PERSONAL_ACCESS_TOKEN: "${GITHUB_PERSONAL_ACCESS_TOKEN}"
     timeout: 60
 ```
+
+`${VAR}` placeholders resolve from the environment (which includes `~/.hermes/.env`) when Hermes loads the server configuration, so the token itself never sits in `config.yaml`.
 
 Registers tools such as `mcp__github__list_issues` and `mcp__github__create_pull_request`.
 

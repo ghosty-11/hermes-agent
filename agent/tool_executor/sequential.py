@@ -66,3 +66,4 @@ class _SequentialDispatch:
     finish_spinner: bool = True
     finish_in_finally: bool = True  # inline tools print their completion line only on success
     transform_applied: bool = False  # True when execute already fired transform_tool_result
+    emit_tool_start: bool = True  # False when dispatch emits the event after approval and wrapper resolution

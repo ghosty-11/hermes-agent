@@ -72,7 +72,7 @@ def drop_carried_route_state(old: Any, new: Any, config: dict) -> None:
     if _route_of(new.get("provider"), "")[0] == "custom" and same_base_url_origin(old_route[1], base_url):
         return  # bare custom's key binds to its URL's origin (#130410), as clear_aux_credentials_on_route_change
     fields = _CARRIED_CREDENTIAL_FIELDS[2:] if old_route == ("", "") else _CARRIED_CREDENTIAL_FIELDS
-    from hermes_cli.config import _expand_env_vars
+    from hermes_cli.config_primitives import _expand_env_vars
     for key in fields:
         # GET hands the form a ``${VAR}`` key expanded (aux keys are stored that way), so the old
         # key comes back as its expansion, not as the reference.

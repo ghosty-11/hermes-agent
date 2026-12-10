@@ -35,12 +35,12 @@ def _deep_merge(base: dict, override: dict) -> dict:
 
 
 def _env_ref_lookup(name: str) -> str | None:
-    """Honor the active profile's secret scope, not another profile's process env."""
-    try:
-        from agent.secret_scope import current_secret_scope, get_secret
-    except Exception:
-        return os.environ.get(name)
-    return os.environ.get(name) if current_secret_scope() is None else get_secret(name)
+    """Honor the active profile's secret scope, not another profile's process env.
+
+    The policy lives in ``config_env_refs``: it consults ``agent.secret_scope`` only once something
+    loaded it, so this module never imports it (the installer's tail ships no ``agent`` package)."""
+    from hermes_cli.config_env_refs import _env_ref_lookup as _scoped_lookup
+    return _scoped_lookup(name)
 
 
 def _is_non_env_secret_ref(ref: str) -> bool:

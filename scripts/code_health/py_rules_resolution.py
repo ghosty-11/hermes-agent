@@ -1,4 +1,4 @@
-"""HX018: resource discovery outside the canonical platform resolver.
+"""HX019: resource discovery outside the canonical platform resolver.
 
 Selected tools can live outside an arbitrary process's PATH. A bare lookup can miss
 the selected tool or choose an unmanaged copy. Every canonical ``shutil.which`` call
@@ -32,7 +32,9 @@ _KNOWN_PATH_FRAGMENTS = (
 def _is_which(call: ast.Call) -> bool:
     """A canonical ``shutil.which`` call: the imported module, under any alias."""
     func = call.func
-    root = func.value if isinstance(func, ast.Attribute) else None
+    if not isinstance(func, ast.Attribute):
+        return False
+    root = func.value
     return (isinstance(root, ast.Name) and root.id == "shutil"
             and func.attr == "which" and getattr(root, "imported", False))
 

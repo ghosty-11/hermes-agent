@@ -673,3 +673,41 @@ def test_unknown_worker_operation_is_not_dispatched(client, monkeypatch, tmp_pat
         assert response["error"]["type"] == "KeyError", response
         assert operation in response["error"]["message"]
     assert not paths.facts_path().exists()
+
+
+@pytest.mark.platforms("posix")
+def test_sequential_shared_mutations_each_get_their_own_claim_scoped_worker(client, tmp_path, monkeypatch,
+                                                                            isolated_python):
+    """Every shared-mutation request starts a worker of its own: the writer claim the client hands it
+    is released when that worker exits, so the next request can take the claim and start. A reused
+    worker would keep the first claim for its whole lifetime and the second request would refuse."""
+    import os
+
+    from pm.writer_claim import writer_claim
+    from tests.pm._fixtures import worker_toolchain
+
+    worker_toolchain(client, monkeypatch, isolated_python,
+        "import os\nfrom pm import build_operations, writer_claim\n"
+        "def probe(cache, ci=False):\n"
+        "    held = writer_claim.writer_lease_fds()\n"
+        "    open(cache + '.pid', 'w').write(f'{os.getpid()}:{len(held)}')\n"
+        "    return os.getpid()\n"
+        "build_operations.prune_cache = probe\n")
+    monkeypatch.setattr(client, "is_runtime", lambda: False)
+
+    def worker_pid(name):
+        pid = client._python_operation("prune_cache", {"cache": tmp_path / name})
+        return pid, (tmp_path / f"{name}.pid").read_text()
+
+    first, first_claim = worker_pid("first")
+    assert first_claim == f"{first}:3", "the worker did not hold the three handed-off writer claim descriptors"
+    second, second_claim = worker_pid("second")
+    assert second != first, "a sequential shared mutation reused the previous worker"
+    assert second_claim == f"{second}:3"
+    # The claim travels with the request, not with the caller: none is left advertised afterwards.
+    assert "HERMES_RETAINED_WRITER_CLAIMS" not in os.environ
+    with writer_claim():
+        third, _ = worker_pid("third")
+    assert third not in (first, second)
+
+

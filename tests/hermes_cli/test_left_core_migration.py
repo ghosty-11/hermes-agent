@@ -11,11 +11,14 @@ from pathlib import Path
 import pytest
 
 import hermes_cli.left_core_migration as lcm
+from hermes_cli.left_core_migration import homes as lcm_homes
+from hermes_cli.left_core_migration import migrate as lcm_migrate
+from hermes_cli.left_core_migration import notices as lcm_notices
 
 
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
-    monkeypatch.setattr(lcm, "_attempted", set())
+    monkeypatch.setattr(lcm_migrate, "_attempted", set())
     monkeypatch.delenv("HASS_TOKEN", raising=False)
     # A catalog that lists every left-core plugin; never the network.
     import hermes_cli.memory_provider_migration as mpm
@@ -83,6 +86,15 @@ def test_homeassistant_not_in_use(tmp_path, env, config):
 _JSON_ON = '{"platforms": {"homeassistant": {"enabled": true, "token": "t"}}}'
 
 
+def test_a_malformed_platform_extra_falls_back_to_gateway_json_like_the_loader(tmp_path):
+    """Another platform's non-mapping ``extra`` makes the gateway drop config.yaml for gateway.json;
+    the migration reads the same layers instead of raising out of the home's whole migration."""
+    home = _home(tmp_path, config="platforms:\n  homeassistant:\n    enabled: false\n"
+                                    "  discord:\n    extra: null\n")
+    (home / "gateway.json").write_text(_JSON_ON, encoding="utf-8")
+    assert lcm.homeassistant_in_use(home) is True
+
+
 @pytest.mark.parametrize(("gateway_json", "config", "in_use"), [
     (_JSON_ON, "", True),
     ("", "gateway:\n  homeassistant:\n    enabled: true\n    token: t\n", True),
@@ -106,6 +118,19 @@ def test_process_env_token_counts_only_for_the_active_home(tmp_path, monkeypatch
     assert lcm.homeassistant_in_use(home, process_env=True) is True
 
 
+def test_offline_preflight_only_reads_the_launch_homes_process_env(tmp_path, monkeypatch):
+    import hermes_constants
+
+    active = _home(tmp_path, "active")
+    other = _home(tmp_path, "other")
+    monkeypatch.setattr(hermes_constants, "get_routing_process_hermes_home", lambda: active)
+    monkeypatch.setenv("HASS_TOKEN", "fixture-token")
+
+    lcm.validate_offline_home(other)
+    with pytest.raises(RuntimeError, match="Configured plugin 'homeassistant' is unavailable locally"):
+        lcm.validate_offline_home(active)
+
+
 def test_migrate_home_installs_the_catalog_plugin_once(tmp_path):
     home = _home(tmp_path, env="HASS_TOKEN=abc\n")
     calls, said = [], []
@@ -127,12 +152,12 @@ def test_migrate_home_installs_the_catalog_plugin_once(tmp_path):
 def test_migration_keeps_a_toolset_off_where_core_had_it_off(tmp_path):
     """Core's homeassistant toolset was on only where a platform's saved list (or default composite)
     carried it; as a plugin toolset it is on everywhere not in known_plugin_toolsets."""
-    from hermes_cli.tools_config import _enabled_plugin_toolsets
+    from tools.toolsets import _enabled_plugin_toolsets
     home = _home(tmp_path, env="HASS_TOKEN=abc\n", config=(
         "platform_toolsets:\n  telegram: [web, terminal, file]\n  discord: [hermes-discord]\n"
         "  slack: [web, homeassistant]\n"))
     lcm.migrate_home(home, install=lambda n: {"ok": True}, say=lambda m: None)
-    config = lcm._read_config(home)
+    config = lcm_homes._read_config(home)
     enabled = {p: bool(_enabled_plugin_toolsets(config, p, sel, {"homeassistant"})) for p, sel in {
         "telegram": ["web", "terminal", "file"], "discord": ["hermes-discord"], "slack": ["web", "homeassistant"],
         "cli": ["hermes-cli"], "webhook": ["hermes-webhook"], "acp": ["hermes-acp"]}.items()}
@@ -165,13 +190,14 @@ def test_a_preinstalled_plugin_gets_the_scope_conversion_once(tmp_path):
     """A plugin installed before the update (inert while core shipped HA) is not proof the core-era
     toolset scope was converted; the conversion runs once and never undoes a later user choice."""
     from hermes_cli.config import read_user_config_raw, save_config
-    from hermes_cli.tools_config import _enabled_plugin_toolsets, _save_platform_tools
+    from hermes_cli.tools_config import _save_platform_tools
+    from tools.toolsets import _enabled_plugin_toolsets
     home = _home(tmp_path, env="HASS_TOKEN=abc\n", config="platform_toolsets:\n  telegram: [web]\n")
     (home / "plugins" / "homeassistant").mkdir(parents=True)
     selections = {"telegram": ["web"], "acp": ["hermes-acp"], "webhook": ["hermes-webhook"]}
 
     def ha_on() -> dict:
-        config = lcm._read_config(home)
+        config = lcm_homes._read_config(home)
         selections["telegram"] = config["platform_toolsets"]["telegram"]
         return {p: bool(_enabled_plugin_toolsets(config, p, sel, {"homeassistant"})) for p, sel in selections.items()}
 
@@ -212,7 +238,7 @@ def test_migrate_all_homes_migrates_only_the_profile_that_used_it(tmp_path, monk
             return {"ok": True}
         return _install
 
-    monkeypatch.setattr(lcm, "_install_into", install_into)
+    monkeypatch.setattr(lcm_migrate, "_install_into", install_into)
     said = []
     assert lcm.migrate_all_homes(say=said.append) == ["homeassistant"]
     assert installed_into == [(a, "homeassistant")]
@@ -224,7 +250,7 @@ def test_startup_honours_lazy_install_opt_out(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     import pm.install
     monkeypatch.setattr(pm.install, "lazy_installs_allowed", lambda: False)
-    monkeypatch.setattr(lcm, "_install_into", lambda h, **_kw: pytest.fail("installed"))
+    monkeypatch.setattr(lcm_migrate, "_install_into", lambda h, **_kw: pytest.fail("installed"))
     said = []
     assert lcm.recover_at_startup(say=said.append) == []
     assert "allow_lazy_installs is off" in said[0] and "plugins install homeassistant" in said[0]
@@ -238,7 +264,7 @@ def test_gateway_start_outcome_waits_for_the_first_agent(tmp_path, monkeypatch):
     import pm.install
     monkeypatch.setattr(pm.install, "lazy_installs_allowed", lambda: True)
     consents = []
-    monkeypatch.setattr(lcm, "_install_into",
+    monkeypatch.setattr(lcm_migrate, "_install_into",
                         lambda h, consent=None: consents.append(consent) or (lambda name: {"ok": True}))
     assert lcm.recover_at_startup() == ["homeassistant"]  # gateway start: nobody to tell yet
     # Agent init cannot answer a dependency prompt (the chat input owns the terminal): the feature
@@ -258,10 +284,10 @@ def test_an_agent_start_install_of_a_platform_keeps_the_restart_hint(tmp_path, m
     monkeypatch.setenv("HERMES_HOME", str(home))
     import pm.install
     monkeypatch.setattr(pm.install, "lazy_installs_allowed", lambda: True)
-    monkeypatch.setattr(lcm, "_install_into", lambda h, consent=None: lambda name: {"ok": True})
-    monkeypatch.setattr(lcm, "_gateway_serves", lambda h: True)
+    monkeypatch.setattr(lcm_migrate, "_install_into", lambda h, consent=None: lambda name: {"ok": True})
+    monkeypatch.setattr(lcm_migrate, "_gateway_serves", lambda h: True)
     assert lcm.recover_at_startup(gateway_start=gateway_start) == ["homeassistant"]
-    kept = lcm._claim_notices(home)
+    kept = lcm_notices._claim_notices(home)
     assert kept[0].startswith("✓ Home Assistant moved out of core")
     assert any("hermes gateway restart" in message for message in kept) is not gateway_start
 
@@ -274,7 +300,7 @@ def test_a_malformed_route_url_does_not_abort_the_home_migration(tmp_path, monke
     monkeypatch.setenv("HERMES_HOME", str(home))
     import pm.install
     monkeypatch.setattr(pm.install, "lazy_installs_allowed", lambda: True)
-    monkeypatch.setattr(lcm, "_install_into", lambda h, consent=None: lambda name: {"ok": True})
+    monkeypatch.setattr(lcm_migrate, "_install_into", lambda h, consent=None: lambda name: {"ok": True})
     assert lcm.recover_at_startup() == ["homeassistant"]
 
 
@@ -304,7 +330,7 @@ def test_the_migration_installs_once_so_a_removal_sticks(tmp_path, monkeypatch):
     assert lcm.migrate_home(home, install=install, say=quiet) == []
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(pm.install, "lazy_installs_allowed", lambda: True)
-    monkeypatch.setattr(lcm, "_install_into", lambda h, **_kw: install)
+    monkeypatch.setattr(lcm_migrate, "_install_into", lambda h, **_kw: install)
     assert lcm.recover_at_startup(say=quiet) == []
     assert calls == ["homeassistant"] and not plugin.exists()
 
@@ -323,13 +349,13 @@ def test_a_failed_startup_install_backs_off_and_reports_one_line(tmp_path, monke
                  "Details: Cloning into '/h/plugins/.install-1'...\n"
                  "fatal: unable to access 'https://github.com/x/y/': Could not resolve host: github.com\n")
     failing = lambda name: {"ok": False, "error": git_error}
-    monkeypatch.setattr(lcm, "_install_into", lambda h, **_kw: failing)
+    monkeypatch.setattr(lcm_migrate, "_install_into", lambda h, **_kw: failing)
     said = []
     assert lcm.recover_at_startup(say=said.append) == []
     assert len(said) == 1 and "\n" not in said[0] and "Could not resolve host: github.com" in said[0]
     assert "plugins install homeassistant" in said[0]
 
-    lcm._attempted.clear()  # the next `hermes chat` process
+    lcm_migrate._attempted.clear()  # the next `hermes chat` process
     assert lcm.recover_at_startup(say=said.append) == []
     assert lookups == ["homeassistant"] and len(said) == 1
     assert lcm.migrate_home(home, install=failing, say=said.append) == []
@@ -348,13 +374,13 @@ def test_repeated_startup_failures_back_off_exponentially(tmp_path, monkeypatch)
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(pm.install, "lazy_installs_allowed", lambda: True)
     attempts = []
-    monkeypatch.setattr(lcm, "_install_into", lambda h, **_kw: lambda n: attempts.append(n) or {"ok": False, "error": "x"})
+    monkeypatch.setattr(lcm_migrate, "_install_into", lambda h, **_kw: lambda n: attempts.append(n) or {"ok": False, "error": "x"})
     stamp = mpm._failure_stamp(home, "homeassistant")
 
     def start_after(hours: float) -> None:
         then = time.time() - hours * 3600
         os.utime(stamp, (then, then))
-        lcm._attempted.clear()  # a fresh agent/gateway process
+        lcm_migrate._attempted.clear()  # a fresh agent/gateway process
         lcm.recover_at_startup(say=lambda _m: None)
 
     lcm.recover_at_startup(say=lambda _m: None)          # failure 1 → next try after 1h
@@ -479,3 +505,105 @@ def test_old_langfuse_plugin_key_keeps_naming_the_catalog_plugin(tmp_path, monke
     # The old key in plugins.disabled still names the plugin, so with the new key enabled both lists do.
     assert gate_manifest(manifest, {"observability/langfuse"}, {"langfuse"}).error == IN_BOTH_LISTS
     assert gate_manifest(manifest, {"observability/langfuse"}, None).error == "disabled via config"
+
+
+@pytest.mark.parametrize("watched", [False, True], ids=["gateway-start", "watched-start"])
+def test_a_start_reports_a_row_once_when_its_pass_repeats(tmp_path, monkeypatch, caplog, watched):
+    """A catalog miss stamps the row's failure marker, which changes the settings fingerprint, so the start
+    makes a second pass. That pass must not report the same row again: one line in the log and one for the user."""
+    import logging
+    import hermes_cli.memory_provider_migration as mpm
+    import pm.install
+    home = _home(tmp_path, env="HASS_TOKEN=abc\n")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(pm.install, "lazy_installs_allowed", lambda: True)
+    monkeypatch.setattr(mpm, "catalog_source", lambda name: None)
+    said = []
+    with caplog.at_level(logging.WARNING, logger=lcm.__name__):
+        assert lcm.recover_at_startup(say=said.append if watched else None, gateway_start=True) == []
+    told = said if watched else lcm_notices._claim_notices(home)
+    assert len(told) == 1 and "cannot find in the plugin catalog" in told[0]
+    assert len([r for r in caplog.records if "cannot find in the plugin catalog" in r.getMessage()]) == 1
+
+
+def test_offline_completion_refuses_a_missing_replacement_without_writes_or_catalog(tmp_path, monkeypatch):
+    """A home still using a removed-core feature without its plugin fails the offline preflight and
+    the offline update before any catalog read, config write or install: zero mutation, zero egress."""
+    import hermes_cli.memory_provider_migration as mpm
+    import pm.plugins_state as ps
+
+    home = _home(tmp_path, env="HASS_TOKEN=abc\n")
+    monkeypatch.setattr(ps, "dependency_homes", lambda: [home])
+    monkeypatch.setattr(mpm, "catalog_source",
+                        lambda name: pytest.fail(f"offline completion read the catalog for {name}"))
+    with pytest.raises(RuntimeError, match="Configured plugin 'homeassistant' is unavailable locally"):
+        lcm.validate_offline_home(home)
+    said: list[str] = []
+    with pytest.raises(RuntimeError, match="Configured plugin 'homeassistant' is unavailable locally"):
+        lcm.migrate_all_homes(say=said.append, offline=True)
+    assert said == [] and not (home / "config.yaml").exists() and not (home / "cache").exists()
+
+
+def test_offline_migration_records_scope_for_an_installed_home_without_installing(tmp_path, monkeypatch):
+    """An installed replacement passes the offline scan: the update records the home's toolset scope
+    and returns without installing — the catalog is never consulted, no install is queued."""
+    import hermes_cli.memory_provider_migration as mpm
+    import pm.plugins_state as ps
+
+    home = _home(tmp_path, env="HASS_TOKEN=abc\n")
+    (home / "plugins" / "homeassistant").mkdir(parents=True)
+    monkeypatch.setattr(ps, "dependency_homes", lambda: [home])
+    monkeypatch.setattr(mpm, "catalog_source",
+                        lambda name: pytest.fail(f"offline completion read the catalog for {name}"))
+    monkeypatch.setattr(lcm_migrate, "_install_into",
+                        lambda *a, **k: pytest.fail("offline completion installed a plugin"))
+    said: list[str] = []
+    lcm.validate_offline_home(home)  # installed: no refusal
+    assert lcm.migrate_all_homes(say=said.append, offline=True) == []
+    assert said == []
+    config = lcm_homes._read_config(home)
+    assert config["_left_core_installed"] == ["homeassistant"]
+    assert config["_left_core_scoped"] == ["homeassistant"]
+    assert config["known_plugin_toolsets"] == {"acp": ["homeassistant"], "webhook": ["homeassistant"]}
+
+
+def test_offline_scan_refuses_a_replacement_that_vanished_after_its_recheck(tmp_path, monkeypatch):
+    """The plugin was present at the pass's recheck and gone by its install decision (a concurrent
+    `hermes plugins remove`): the offline scan raises instead of consulting the catalog or queuing
+    an install."""
+    import hermes_cli.memory_provider_migration as mpm
+
+    home = _home(tmp_path, env="HASS_TOKEN=abc\n")
+    monkeypatch.setattr(lcm_migrate, "validate_offline_home", lambda home_: None)  # it passed at scan time
+    monkeypatch.setattr(mpm, "catalog_source",
+                        lambda name: pytest.fail(f"offline completion read the catalog for {name}"))
+    said: list[str] = []
+    with pytest.raises(RuntimeError, match="disappeared during offline migration"):
+        lcm_migrate._pending(home, say=said.append, offline=True)
+
+
+def test_offline_migration_propagates_a_failed_scope_write(tmp_path, monkeypatch):
+    """A scope write that fails fails the offline update loudly; online the same failure is reported
+    for the home and skipped, so the update can still finish."""
+    import pm.plugins_state as ps
+
+    home = _home(tmp_path, env="HASS_TOKEN=abc\n")
+    (home / "plugins" / "homeassistant").mkdir(parents=True)
+    monkeypatch.setattr(ps, "dependency_homes", lambda: [home])
+
+    def unwritable(home_, feature_):
+        raise OSError("config.yaml is not writable")
+
+    monkeypatch.setattr(lcm_migrate, "_record_migration", unwritable)
+    with pytest.raises(OSError, match="config.yaml is not writable"):
+        lcm.migrate_all_homes(say=lambda m: None, offline=True)
+    said: list[str] = []
+    assert lcm.migrate_all_homes(say=said.append) == []  # online: reported and skipped
+    assert len(said) == 1 and "could not be kept" in said[0]
+
+
+@pytest.mark.parametrize("record", ["_left_core_installed", "_default_plugins_installed"])
+def test_offline_scan_honours_a_removal_after_a_recorded_install(tmp_path, record):
+    """A later removal stays removed regardless of which installer placed the plugin."""
+    home = _home(tmp_path, env="HASS_TOKEN=abc\n", config=f"{record}: [homeassistant]\n")
+    lcm.validate_offline_home(home)  # no refusal: the recorded install spent the row

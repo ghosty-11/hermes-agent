@@ -8,8 +8,13 @@ one answer for OS family, native architecture (`IsWow64Process2` → `platform.m
 WSL/container/Termux. Facts are cached per process and take **no environment-variable input**, so
 a hardware recognizer (`host/products.py`) cannot be set from a shell. Distinguish the control
 host (where this Python runs) from the terminal execution target (SSH/container) and the Desktop
-client (another machine): `host.*` answers only the first. Native code-health rule HX018 blocks
+client (another machine): `host.*` answers only the first. Code-health rule `HX019` blocks
 new unreviewed resource-discovery calls and known-path tables in product code outside
 `hermes_platform/resolver/`; plugins own their resolution policy. Existing sites are baselined,
 and reviewed exceptions use a reasoned `health: allow` comment.
-Resolvers land in `hermes_platform/resolver/`. Lookup never installs, downloads or starts anything.
+Resolvers land in `hermes_platform/resolver/`. Lookup never installs, downloads or starts
+anything, with one exception: `resolver/git.py` may run `/usr/bin/xcode-select -p` (macOS only,
+when the git found is `/usr/bin/git` and `DEVELOPER_DIR` is unset; bounded at 2 s; a positive
+answer cached for the process, a negative one for 5 s). Only Apple's own lookup says whether
+that stub would open the Command Line Tools dialog, and the link files it reads are
+undocumented and change between releases.

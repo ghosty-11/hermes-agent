@@ -141,12 +141,13 @@ class VisionMessagePrepMixin:
             config = load_config()
             provider = (getattr(self, "provider", "") or "").strip()
             model = (getattr(self, "model", "") or "").strip()
+            requested_provider = requested_provider or (getattr(self, "requested_provider", "") or "").strip()
             if require_configured_model:
                 return _lookup_declared_supports_vision(
                     provider, model, config, requested_provider=requested_provider,
                 ) is True
             return _lookup_supports_vision(
-                provider, model, config, requested_provider=requested_provider or "",
+                provider, model, config, requested_provider=requested_provider,
             ) is True
         except Exception:
             return False

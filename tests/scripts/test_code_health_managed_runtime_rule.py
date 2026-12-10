@@ -13,7 +13,7 @@ _PROBE = "import shutil\n\nNODE = shutil.which('node')\n"
 
 
 def _hits(src: str) -> list[int]:
-    return sorted(set(CHECKERS["HX018"](canonical_tree(ast.parse(src)), Ctx())))
+    return sorted(set(CHECKERS["HX019"](canonical_tree(ast.parse(src)), Ctx())))
 
 
 @pytest.mark.parametrize("src,expected_lines", [
@@ -51,7 +51,7 @@ def test_non_discovery_is_not_flagged(src):
     ("tests/test_x.py", False), ("scripts/maintain.py", False),
 ])
 def test_scope_is_product_code(path, applies):
-    assert rule_applies(RULES_BY_ID["HX018"], path) is applies
+    assert rule_applies(RULES_BY_ID["HX019"], path) is applies
 
 
 @pytest.mark.parametrize("path", ["tools/probe.py", "hermes_platform/host/products.py"])
@@ -59,20 +59,20 @@ def test_new_bare_managed_runtime_discovery_blocks(tmp_path, capsys, path):
     repo, base = _repo(tmp_path)
     code, output = _verdict(repo, base, {path: _PROBE}, capsys)
     assert code == 1, output
-    assert "HX018" in output and path in output, output
+    assert "HX019" in output and path in output, output
 
 
 def test_existing_site_is_grandfathered(tmp_path, capsys):
     repo, _ = _repo(tmp_path)
     base = _commit(repo, {"tools/probe.py": _PROBE})
     code, out = _verdict(repo, base, {"tools/probe.py": _PROBE + "\nMORE = 1\n"}, capsys)
-    assert code == 0 and "HX018" not in out, out
+    assert code == 0 and "HX019" not in out, out
 
 
 def test_reasoned_allow_silences_a_new_site(tmp_path, capsys):
     repo, base = _repo(tmp_path)
     allowed = _PROBE.replace("NODE = shutil.which('node')",
-                             "NODE = shutil.which('node')  # health: allow HX018"
+                             "NODE = shutil.which('node')  # health: allow HX019"
                              " -- the model's terminal subshell")
     code, out = _verdict(repo, base, {"tools/probe.py": allowed}, capsys)
     assert code == 0 and "the model's terminal subshell" in out, out
@@ -82,4 +82,4 @@ def test_head_cannot_relax_the_enforcement_switch(tmp_path, capsys):
     repo, base = _repo(tmp_path)
     head = {"tools/probe.py": _PROBE, "scripts/code_health/config.py": 'ENFORCEMENT = "off"\n'}
     code, out = _verdict(repo, base, head, capsys)
-    assert code == 1 and "HX018" in out, out
+    assert code == 1 and "HX019" in out, out

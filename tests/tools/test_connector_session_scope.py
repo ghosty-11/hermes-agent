@@ -1,6 +1,7 @@
 """Connector capabilities follow session grants, not process-wide credentials."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,7 +17,8 @@ import pytest
     (None, [], True),
 ])
 def test_connector_scope_controls_schema_discovery_and_execution(monkeypatch, enabled, disabled, allowed):
-    import model_tools
+    from tools import calls as call_path
+    from tools import schemas as tool_schemas
     from tools.connectors import managed
     from tools.connectors.gateway import bridge, config
 
@@ -48,13 +50,13 @@ def test_connector_scope_controls_schema_discovery_and_execution(monkeypatch, en
     monkeypatch.setattr(bridge, "_default_client_factory", lambda call=None: Client())
     monkeypatch.setattr(managed, "managed_client", lambda **_: Client())
     scope = {"enabled_toolsets": enabled, "disabled_toolsets": disabled}
-    defs = model_tools.get_tool_definitions(**scope, quiet_mode=True, skip_tool_search_assembly=True)
+    defs = tool_schemas.get_tool_definitions(**scope, quiet_mode=True, skip_tool_search_assembly=True)
     assert ("manage_connections" in {td["function"]["name"] for td in defs}) is allowed
     if enabled == []:
-        assert model_tools.get_tool_definitions(**scope, quiet_mode=True) == []
+        assert tool_schemas.get_tool_definitions(**scope, quiet_mode=True) == []
 
     def call(tool, args):
-        return json.loads(model_tools.handle_function_call(tool, args, **scope))
+        return json.loads(call_path.handle_function_call(tool, args, **scope))
 
     assert (name in call("tool_search", {"queries": ["send mail"]})["tools"]) is allowed
     assert (name in call("tool_describe", {"names": [name]})["tools"]) is allowed
@@ -73,21 +75,50 @@ def test_connector_scope_controls_schema_discovery_and_execution(monkeypatch, en
         assert remote == []
 
 
+def test_inline_connector_status_requires_the_session_toolset(monkeypatch):
+    from agent.inline_tool_executors import INLINE_TOOL_EXECUTORS, InlineToolContext
+    from tools import connectors
+    from tools.connectors.gateway import config
+    from tools.registry import invalidate_check_fn_cache
+
+    monkeypatch.setattr(config, "connectors_available", lambda: True)
+    invalidate_check_fn_cache()
+    observed = []
+
+    def status(args, **_kwargs):
+        observed.append(args["action"])
+        return '{"targets":[]}'
+
+    monkeypatch.setattr(connectors, "manage_connections", status)
+    execute = INLINE_TOOL_EXECUTORS["manage_connections"]
+    ctx = InlineToolContext(effective_task_id="scope-check")
+    restricted = SimpleNamespace(enabled_toolsets=["file"], disabled_toolsets=None)
+    allowed = SimpleNamespace(enabled_toolsets=["connections"], disabled_toolsets=None)
+    assert "not available in this session" in json.loads(
+        execute(restricted, {"action": "status"}, ctx)
+    )["error"]
+    assert observed == []
+    assert json.loads(execute(allowed, {"action": "status"}, ctx)) == {"targets": []}
+    assert observed == ["status"]
+
+
 def test_nonconnector_management_dispatch_obeys_session_toolset(monkeypatch):
-    import model_tools
+    from tools import calls as call_path
+    from tools import schemas as tool_schemas
+    from tools.registry import registry
 
     calls = []
     monkeypatch.setattr(
-        model_tools.registry, "dispatch",
+        registry, "dispatch",
         lambda name, args, **kwargs: calls.append(name) or '{"success":true}',
     )
     restricted = {"enabled_toolsets": ["file"], "disabled_toolsets": []}
-    advertised = model_tools.get_tool_definitions(
+    advertised = tool_schemas.get_tool_definitions(
         **restricted, quiet_mode=True, skip_tool_search_assembly=True,
     )
     assert "skill_manage" not in {tool["function"]["name"] for tool in advertised}
 
-    denied = json.loads(model_tools.handle_function_call(
+    denied = json.loads(call_path.handle_function_call(
         "skill_manage", {"action": "list"}, **restricted,
         skip_pre_tool_call_hook=True, skip_tool_request_middleware=True,
         skip_tool_execution_middleware=True,
@@ -95,7 +126,7 @@ def test_nonconnector_management_dispatch_obeys_session_toolset(monkeypatch):
     assert calls == [], "restricted model call reached the management handler"
     assert "not available in this session" in denied["error"]
 
-    allowed = json.loads(model_tools.handle_function_call(
+    allowed = json.loads(call_path.handle_function_call(
         "skill_manage", {"action": "list"}, enabled_toolsets=["skills"],
         skip_pre_tool_call_hook=True, skip_tool_request_middleware=True,
         skip_tool_execution_middleware=True,
@@ -105,8 +136,8 @@ def test_nonconnector_management_dispatch_obeys_session_toolset(monkeypatch):
 
 
 def test_ordinary_platform_defaults_grant_connections_without_widening_webhook():
-    from hermes_cli.tools_config import _get_platform_tools
-    from toolsets import resolve_toolset
+    from tools.toolsets import _get_platform_tools
+    from tools.toolsets import resolve_toolset
 
     for platform in ("cli", "telegram"):
         enabled = _get_platform_tools({}, platform)

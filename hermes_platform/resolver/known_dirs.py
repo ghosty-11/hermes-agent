@@ -1,6 +1,6 @@
 """Directories where tools install outside PATH, grouped by the ecosystem that owns them.
 
-Tool-directory tables live here. Native code-health rule HX018 checks new discovery tables
+Tool-directory tables live here. Native code-health rule HX019 checks new discovery tables
 outside the canonical resolver. Each table is empty on an OS where the ecosystem does not
 install there, so callers compose tables without OS branches.
 """

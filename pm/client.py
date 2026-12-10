@@ -99,7 +99,67 @@ def _raise_worker_error(error: dict):
     if error["type"] == "DownloadPaused":
         from pm.downloader import DownloadPaused
         raise DownloadPaused(error["message"])
+    if error["type"] == "SelectionChanged":
+        from pm.publication import SelectionChanged
+        raise SelectionChanged(error["message"])
     raise _WORKER_ERRORS.get(error["type"], RuntimeError)(error["message"])
+
+
+
+
+def _exchange(process, message, *, callbacks, pause_event):
+    """Send *message* to *process* and serve its callbacks until its result: ``(response, callback error)``."""
+    request_id = message["id"]
+    assert process.stdin is not None and process.stdout is not None
+    writer = process.stdin
+    callback_error = None
+    stopped = threading.Event()
+    write_lock = threading.Lock()
+    monitor = None
+
+    def send(data):
+        with write_lock:
+            cancelled = pause_event is not None and pause_event.is_set()
+            writer.write(json.dumps({"id": request_id, "cancel": cancelled, **data}) + "\n")
+            writer.flush()
+
+    def watch_pause():
+        assert pause_event is not None
+        while not stopped.wait(0.05):
+            if pause_event.is_set():
+                try:
+                    send({"type": "cancel"})
+                except (OSError, ValueError):
+                    return  # The final response may already be on its way.
+                return
+
+    try:
+        send(message)
+        if pause_event is not None:
+            monitor = threading.Thread(target=watch_pause, daemon=True)
+            monitor.start()
+        while True:
+            line = process.stdout.readline()
+            if not line:
+                raise InstallError("pm", "worker exited without a result", "check the worker diagnostics on stderr")
+            response = json.loads(line)
+            if response["id"] != request_id:
+                raise InstallError("pm", "worker returned a different request id")
+            if response["type"] == "result":
+                return response, callback_error
+            name = response["callback"]
+            try:
+                callbacks[name](*response.get("args", []))
+                send({"type": "callback_result", "call": response["call"], "result": None})
+            except BaseException as exc:  # health: allow BLE001 -- the worker gets the error as its callback result; the caller re-raises it after the result
+                if callback_error is None:
+                    callback_error = exc
+                send({"type": "callback_result", "call": response["call"],
+                      "error": f"{type(exc).__name__}: {exc}"})
+    finally:
+        stopped.set()
+        if monitor is not None:
+            monitor.join()
 
 
 def _request(operation, arguments, *, callbacks=None, pause_event=None, project_root=None):
@@ -148,10 +208,6 @@ def _request_owned(operation, arguments, *, callbacks=None, pause_event=None, pr
             with pm_writer_claim():
                 _worker_command(spec, arguments, worker, environment, bootstrap=True)
             command = _worker_command(spec, arguments, worker, environment, bootstrap=False)
-    callback_error = None
-    stopped = threading.Event()
-    write_lock = threading.Lock()
-    monitor = None
     from pm.writer_claim import child_spawn
     transfer = child_spawn(environment)
     spawn = transfer.__enter__()
@@ -162,66 +218,22 @@ def _request_owned(operation, arguments, *, callbacks=None, pause_event=None, pr
         transfer.__exit__(None, None, None)
     with process:
         assert process.stdin is not None and process.stdout is not None
-        writer = process.stdin
-
-        def send(data):
-            with write_lock:
-                cancelled = pause_event is not None and pause_event.is_set()
-                writer.write(json.dumps({"id": request_id, "cancel": cancelled, **data}) + "\n")
-                writer.flush()
-
-        def watch_pause():
-            assert pause_event is not None
-            while not stopped.wait(0.05):
-                if pause_event.is_set():
-                    try:
-                        send({"type": "cancel"})
-                    except (OSError, ValueError):
-                        return  # The final response may already be on its way.
-                    return
-
         try:
-            send(message)
-            if pause_event is not None:
-                monitor = threading.Thread(target=watch_pause, daemon=True)
-                monitor.start()
-            while True:
-                line = process.stdout.readline()
-                if not line:
-                    raise InstallError("pm", "worker exited without a result", "check the worker diagnostics on stderr")
-                response = json.loads(line)
-                if response["id"] != request_id:
-                    raise InstallError("pm", "worker returned a different request id")
-                if response["type"] == "result":
-                    break
-                name = response["callback"]
-                try:
-                    callbacks[name](*response.get("args", []))
-                    send({"type": "callback_result", "call": response["call"], "result": None})
-                except BaseException as exc:
-                    if callback_error is None:
-                        callback_error = exc
-                    send({"type": "callback_result", "call": response["call"],
-                          "error": f"{type(exc).__name__}: {exc}"})
-            stopped.set()
-            if monitor is not None:
-                monitor.join()
-            writer.close()
+            response, callback_error = _exchange(process, message, callbacks=callbacks,
+                                                 pause_event=pause_event)
+            process.stdin.close()
             if process.wait(timeout=5):
                 raise InstallError("pm", "worker exited unsuccessfully")
-            receipt.accept_worker_receipt(response.get("receipt"), update_id)
-            if callback_error is not None:
-                raise callback_error
-            if "error" in response:
-                _raise_worker_error(response["error"])
-            return response["result"]
         finally:
-            stopped.set()
-            if monitor is not None:
-                monitor.join()
             if process.poll() is None:
                 process.terminate()
                 process.wait(timeout=5)
+    receipt.accept_worker_receipt(response.get("receipt"), update_id)
+    if callback_error is not None:
+        raise callback_error
+    if "error" in response:
+        _raise_worker_error(response["error"])
+    return response["result"]
 
 
 def ensure(name, *, base_env=None, explicit=False, verify=True, progress=None, pause_event=None,
@@ -258,8 +270,9 @@ def sync_venv(extras=None, *, explicit=False, plugins: PluginInput | None = None
               project_root: Path | None = None, evict_incompatible_plugins: bool = False,
               offline: bool = False, automatic: list[str] | None = None,
               carried: list[str] | None = None) -> None:
-    from pm.environments import running_from_selected_environment
+    from pm.environments import refuse_dependency_change, running_from_selected_environment
 
+    refuse_dependency_change()
     if extras and not explicit and not repair and not running_from_selected_environment(
             paths.repo_root() if project_root is None else Path(project_root)):
         # A lazy extra may only extend the environment this process runs from. From any other
@@ -393,13 +406,17 @@ def ensure_environment(
 
 def ensure_project_environment(
     name: str, project: Path, *, extras: Sequence[str] = (), groups: Sequence[str] = (),
-    root: Path | None = None, explicit: bool = False, timeout: int = 1800,
+    root: Path | None = None, env: Mapping[str, str] | None = None,
+    explicit: bool = False, timeout: int = 1800,
 ) -> Path:
     """Select an isolated environment of the project's locked dependencies."""
-    return Path(_python_operation("ensure_project_environment", {
+    arguments = {
         "name": name, "project": Path(project), "extras": list(extras), "groups": list(groups),
         "root": root, "explicit": explicit, "timeout": timeout,
-    }))
+    }
+    if env is not None:
+        arguments["env"] = dict(env)
+    return Path(_python_operation("ensure_project_environment", arguments))
 
 
 def ensure_python_tool(

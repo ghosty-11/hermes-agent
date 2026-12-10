@@ -483,9 +483,11 @@ def test_restore_from_refuses_a_zeroed_snapshot(tmp_path, caplog):
     assert _safe_restore_db(snapshot, legacy_dst, maintenance_homes=[legacy_dst.parent]) is False
     legacy_logs = _messages(caplog)
     caplog.clear()
+    calls: list[int] = []
     assert SQLiteStoreAdmin(admin_dst, read_only=False).restore_from(
-        snapshot, maintenance_homes=[admin_dst.parent]) is False
+        snapshot, maintenance_homes=[admin_dst.parent], before_publish=lambda: calls.append(1)) is False
     assert _messages(caplog) == legacy_logs and legacy_logs
+    assert calls == []  # the source is validated before the callback could run
     assert _digest(admin_dst) == before
 
 
@@ -512,11 +514,14 @@ def test_restore_from_refuses_while_maintenance_is_reserved(tmp_path, caplog):
         assert _safe_restore_db(legacy_snap, legacy_dst, maintenance_homes=[legacy_dst.parent]) is False
         legacy_logs = [m.replace(str(legacy_dst.parent), "<home>") for m in _messages(caplog)]
         caplog.clear()
+        calls: list[str] = []
         assert SQLiteStoreAdmin(admin_dst, read_only=False).restore_from(
-            admin_snap, maintenance_homes=[admin_dst.parent]) is False
+            admin_snap, maintenance_homes=[admin_dst.parent],
+            before_publish=lambda: calls.append("before_publish")) is False
         assert [m.replace(str(admin_dst.parent), "<home>") for m in _messages(caplog)] == legacy_logs
         assert legacy_logs
         assert _digest(admin_dst) == before
+        assert calls == []  # the hook never runs without the reservation held
     finally:
         release.set()
         worker.join(10)
@@ -529,6 +534,90 @@ def test_restore_from_on_a_read_only_handle_refuses(tmp_path):
     with pytest.raises(PermanentStoreError):
         SQLiteStoreAdmin(admin_dst).restore_from(admin_snap, maintenance_homes=[admin_dst.parent])
     assert _digest(admin_dst) == before
+
+
+def test_restore_from_requires_a_nonempty_maintenance_homes_collection(tmp_path):
+    from hermes_cli import backup_restore
+
+    (legacy_dst, legacy_snap), (admin_dst, admin_snap) = _restore_pair(tmp_path, destination_epochs=0,
+                                                                         snapshot_epochs=0)
+    before = _digest(legacy_dst), _digest(admin_dst)
+    # A database's location establishes no runtime ownership: an empty authority set is a caller
+    # bug, refused before any reservation is taken or any byte is published.
+    with pytest.raises(ValueError, match="nonempty maintenance_homes"):
+        _safe_restore_db(legacy_snap, legacy_dst, maintenance_homes=[])
+    with pytest.raises(ValueError, match="nonempty maintenance_homes"):
+        SQLiteStoreAdmin(admin_dst, read_only=False).restore_from(admin_snap, maintenance_homes=[])
+    with pytest.raises(ValueError, match="nonempty maintenance_homes"):
+        backup_restore._safe_restore_db(admin_snap, admin_dst, maintenance_homes=[])
+    assert (_digest(legacy_dst), _digest(admin_dst)) == before
+    assert not list(tmp_path.glob("*/gateway.lock"))
+
+
+def test_restore_from_runs_before_publish_once_under_the_reservation(tmp_path):
+    from gateway.runtime_ownership import held_by_this_process
+
+    (_, _), (admin_dst, admin_snap) = _restore_pair(tmp_path, destination_epochs=0, snapshot_epochs=0)
+    old, before = _dump(admin_dst), _digest(admin_dst)
+    seen: list[tuple[bool, bool, bool]] = []
+
+    def before_publish() -> None:
+        seen.append((_digest(admin_dst) == before, held_by_this_process(admin_dst.parent),
+                     (admin_dst.parent / "gateway.lock").exists()))
+
+    assert SQLiteStoreAdmin(admin_dst, read_only=False).restore_from(
+        admin_snap, maintenance_homes=[admin_dst.parent], before_publish=before_publish) is True
+    # Once, before the first byte changed, under the caller-identified home's reservation.
+    assert seen == [(True, True, True)]
+    assert _dump(admin_dst) == _dump(admin_snap) != old
+
+
+def test_before_store_publish_runs_in_every_store_file_restore_of_the_block(tmp_path):
+    from gateway.runtime_ownership import held_by_this_process
+    from hermes_cli import backup_restore
+
+    (_, _), (admin_dst, admin_snap) = _restore_pair(tmp_path, destination_epochs=0, snapshot_epochs=0)
+    old, before = _dump(admin_dst), _digest(admin_dst)
+    seen: list[bool] = []
+
+    def hook() -> None:
+        seen.append(_digest(admin_dst) == before and held_by_this_process(admin_dst.parent))
+
+    with backup_restore.before_store_publish(hook):
+        assert backup_restore._safe_restore_db(
+            admin_snap, admin_dst, maintenance_homes=[admin_dst.parent]) is True
+    assert seen == [True] and _dump(admin_dst) == _dump(admin_snap) != old
+    # Scoped to the block: a later restore publishes without the hook.
+    assert backup_restore._before_store_publish.get() is None
+    assert backup_restore._safe_restore_db(
+        admin_snap, admin_dst, maintenance_homes=[admin_dst.parent]) is True
+    assert seen == [True]
+
+
+def test_restore_from_callback_fault_publishes_nothing(tmp_path, caplog):
+    from hermes_cli import backup_restore
+
+    (_, _), (admin_dst, admin_snap) = _restore_pair(tmp_path, destination_epochs=0, snapshot_epochs=0)
+    caplog.set_level(logging.DEBUG)
+    before, old = _digest(admin_dst), _dump(admin_dst)
+
+    def copy_aside_fails() -> None:
+        raise OSError("copy aside failed")
+
+    assert SQLiteStoreAdmin(admin_dst, read_only=False).restore_from(
+        admin_snap, maintenance_homes=[admin_dst.parent], before_publish=copy_aside_fails) is False
+    with backup_restore.before_store_publish(copy_aside_fails):
+        assert backup_restore._safe_restore_db(
+            admin_snap, admin_dst, maintenance_homes=[admin_dst.parent]) is False
+    assert _digest(admin_dst) == before and _dump(admin_dst) == old
+    assert [m for m in _messages(caplog) if "stopped before publication" in m] == [
+        f"Restore of {admin_dst} stopped before publication: copy aside failed"] * 2
+    # No fallback or staging copy ran, and the file is not wedged: the next restore publishes.
+    assert not list(admin_dst.parent.glob(".state.db.snap_restore*"))
+    assert not list(admin_dst.parent.glob(".restore-epoch-*"))
+    assert SQLiteStoreAdmin(admin_dst, read_only=False).restore_from(
+        admin_snap, maintenance_homes=[admin_dst.parent]) is True
+    assert _dump(admin_dst) == _dump(admin_snap)
 
 
 # session_row_counts

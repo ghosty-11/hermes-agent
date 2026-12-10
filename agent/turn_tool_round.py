@@ -114,6 +114,12 @@ def run_tool_round(
     # calls, then normalize ids (agent.tool_call_batches.prepare_tool_call_batch).
     from agent.tool_call_batches import prepare_tool_call_batch
     prepare_tool_call_batch(agent, assistant_message)
+    taken = {
+        coalesce_tool_call_id(tc)
+        for msg in messages if msg.get("role") == "assistant"
+        for tc in msg.get("tool_calls") or ()
+    }
+    agent._uniquify_tool_call_ids(assistant_message.tool_calls, taken=taken)
 
     # Mixed batch: the assistant message keeps EVERY emitted call (each tool_call needs a
     # matching result) while only valid ones dispatch.
