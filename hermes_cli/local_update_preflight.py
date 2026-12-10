@@ -31,6 +31,8 @@ def admitted_extras(source_root: Path, installed_root: Path,
     from hermes_cli.main_install_repair import configured_update_extras
     from pm.environments import runtime_facts_path
     from pm.extras import legacy_selection
+    from pm.features import declared_extras
+    from pm.install import _extra_key
     from pm.lock import Facts
     from pm.paths import store_root
 
@@ -38,10 +40,17 @@ def admitted_extras(source_root: Path, installed_root: Path,
                 or Facts(store_root(installed_root) / "facts.json", strict=True).get("venv") or {})
     if not isinstance(recorded.get("extras", []), list):
         raise ValueError("recorded extras are invalid")
+    # Match pm.install._still_declared: prune previously recorded extras that the
+    # target pyproject.toml removed (e.g. externalized platform adapters like wecom),
+    # while never pruning explicitly requested or configured extras.
+    declared = ({_extra_key(extra) for extra in declared_extras(source_root)}
+                if (source_root / "pyproject.toml").is_file() else None)
+    recorded_extras = [extra for extra in recorded.get("extras", [])
+                       if declared is None or _extra_key(extra) in declared]
     # As ordinary migration decides: only this installation's runtime ledger
     # replaces the legacy selection; a shared store record is unioned with it.
     legacy = [] if runtime_facts_path(installed_root).is_file() else legacy_selection(installed_root)
-    extras = sorted(set(recorded.get("extras", [])) | set(legacy)
+    extras = sorted(set(recorded_extras) | set(legacy)
                     | set(configured_update_extras(
                         source_root, strict=True, environment_root=installed_root))
                     | set(required_extras))
