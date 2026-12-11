@@ -424,7 +424,7 @@ def test_companion_skips_untrusted_context_before_stringification_or_spill(agent
 
     with patch("hermes_cli.config.load_config",
                return_value={"optmem": {"speaker_scoped": True}}), \
-         patch("tools.hook_output_spill.spill_if_oversized") as spill, \
+         patch("agent.hook_output_spill.spill_if_oversized") as spill, \
          _hook_results([{"context": UntrustedContext(),
                          "ephemeral_context": EPHEMERAL}]):
         ctx = _build(agent)

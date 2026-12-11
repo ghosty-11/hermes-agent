@@ -23,7 +23,7 @@ from hermes_cli.plugins_manifest import (
     PluginManifest, _detect_kind_from_source, manifest_key, _resolve_module_source,
     parse_manifest_file, portable_plugin_manifest,
 )
-from hermes_cli.plugin_identity import BUNDLED_OWN_DISCOVERY, is_skipped_plugin_dir, manifest_identity, plugin_listed
+from hermes_cli.plugin_identity import BUNDLED_OWN_DISCOVERY, is_skipped_plugin_dir, keyed_identity, plugin_listed
 from hermes_cli.relay_plugin_cutover import LEGACY_RELAY_PLUGIN_KEYS, RELAY_PLUGINS_CONFIG_ENV
 
 logger = logging.getLogger("hermes_cli.plugins")
@@ -250,7 +250,8 @@ def scan_directory(
             logger.debug("Skipping %s (no plugin.yaml, depth cap reached)", child)
         else:
             sub_prefix = f"{prefix}/{child.name}" if prefix else child.name
-            manifests.extend(scan_directory(child, source, prefix=sub_prefix, depth=depth + 1, strict=strict))
+            manifests.extend(scan_directory(
+                child, source, prefix=sub_prefix, depth=depth + 1, **({"strict": True} if strict else {})))
     return manifests
 
 
@@ -273,7 +274,7 @@ def collect_directory_manifests(
     manifests: list[PluginManifest] = []
 
     def _scan(label: str, directory: Path, source: str, skip_names: Optional[set[str]] = None) -> None:
-        found = scan_directory(directory, source, skip_names=skip_names, strict=strict)
+        found = scan_directory(directory, source, skip_names=skip_names, **({"strict": True} if strict else {}))
         logger.debug("  %s: %d manifest(s)", label, len(found))
         manifests.extend(found)
 
@@ -338,19 +339,21 @@ def plugins_in_both_lists() -> list[str]:
     config read and name matching (path key, bare leaf, manifest name)."""
     winners = resolve_manifest_winners(collect_directory_manifests())
     disabled, enabled = _get_disabled_plugins(), _get_enabled_plugins()
-    return [key for key, manifest in winners.items() if gate_manifest(manifest, disabled, enabled).error == IN_BOTH_LISTS]
+    return [key for key, manifest in winners.items()
+            if gate_manifest(manifest, disabled, enabled, frozenset(winners)).error == IN_BOTH_LISTS]
 
 
 def gate_manifest(
-    manifest: PluginManifest, disabled: set[str], enabled: Optional[set[str]], *,
+    manifest: PluginManifest, disabled: set[str], enabled: Optional[set[str]], keys=frozenset(), *,
     strict: bool = False,
 ) -> ManifestGate:
     """Decide how one winning manifest is handled. Gate order matters: legacy relay refusal, explicit disable,
     category-owned kinds (exclusive / model-provider), bundled auto-loads (backend now, platform deferred),
-    then ``plugins.enabled`` opt-in (path-derived key or legacy bare name)."""
+    then ``plugins.enabled`` opt-in (path-derived key or legacy bare name). *keys* are every winner's registry
+    key: a list entry that is another winner's exact key never names this one by its manifest name."""
     lookup_key = manifest_key(manifest)
     # Key, manifest name and a left-core plugin's bundled keys: the one rule every list reader shares.
-    names = manifest_identity(manifest)
+    names = keyed_identity(lookup_key, manifest.name, keys)
 
     def _placeholder(error: Optional[str], level: int, message: str, *args, enabled: bool = False) -> ManifestGate:
         return ManifestGate("placeholder", enabled=enabled, error=error, log=(level, message, lookup_key, *args))

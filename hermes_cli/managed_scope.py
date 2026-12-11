@@ -24,11 +24,20 @@ from hermes_cli.stale_modules import drop_stale_root_modules
 drop_stale_root_modules()
 
 from utils import fast_safe_load, file_cache_version, file_signature  # file_signature: bound for the bridge above
+from hermes_cli.profile_env import _parse_env_text
+from hermes_platform.host.facts import os_family
 
 logger = logging.getLogger(__name__)
 
-# POSIX default. Other-platform locations belong ONLY inside get_managed_dir().
-_DEFAULT_MANAGED_DIR = Path("/etc/hermes")
+
+def default_managed_dir(platform: str) -> Optional[Path]:
+    """``/etc/hermes`` on POSIX. None on Windows (``platform`` is ``sys.platform``'s value): there
+    that path is ``<drive>:\\etc\\hermes``, a folder any local account may create, so it says nothing
+    about who wrote it; IT sets ``HERMES_MANAGED_DIR`` instead. Other-platform locations belong ONLY here."""
+    return None if platform == "win32" else Path("/etc/hermes")
+
+
+_DEFAULT_MANAGED_DIR = default_managed_dir(os_family())
 
 _CACHE_LOCK = threading.Lock()
 # path_key -> (*file_cache_version, parsed)
@@ -43,11 +52,17 @@ def _under_pytest() -> bool:
 
 
 def get_managed_dir(*, strict: bool = False) -> Optional[Path]:
-    """Resolve the administrator scope; strict reads distinguish absence from bad metadata."""
+    """Resolve the managed-scope directory, or None when no scope is present.
+
+    Priority: ``$HERMES_MANAGED_DIR`` (IT-only bootstrap override; never persisted to any .env;
+    honored only when non-empty AND the directory exists), then ``/etc/hermes`` when it exists
+    (``default_managed_dir``: none on Windows). A missing directory resolves to None — the common
+    case, so it must be cheap + side-effect-free. Strict reads distinguish absence from bad metadata.
+    """
     override = os.environ.get("HERMES_MANAGED_DIR", "").strip()
     if override:
         p = Path(override)
-    elif _under_pytest():
+    elif _under_pytest() or _DEFAULT_MANAGED_DIR is None:
         return None
     else:
         p = _DEFAULT_MANAGED_DIR
@@ -62,10 +77,11 @@ def _raise_if_managed_dir_unreadable() -> None:
     which must not read as "no managed scope". Only a genuinely absent directory is absence: a
     dangling link, a wrong file type or failed metadata is refused."""
     override = os.environ.get("HERMES_MANAGED_DIR", "").strip()
-    if not override and _under_pytest():
+    path = Path(override) if override else _DEFAULT_MANAGED_DIR
+    if path is None or (not override and _under_pytest()):
         return
     from hermes_cli.config_paths import strict_directory_present
-    strict_directory_present(Path(override) if override else _DEFAULT_MANAGED_DIR)
+    strict_directory_present(path)
 
 
 def invalidate_managed_cache() -> None:
@@ -117,7 +133,7 @@ def _cached_read(path: Path, cache: dict[str, tuple], parse, *, strict: bool = F
 
 
 def _load_managed_file(name: str, cache: dict[str, tuple], parse, *, strict: bool = False) -> dict:
-    managed_dir = get_managed_dir()
+    managed_dir = get_managed_dir(strict=strict)
     if managed_dir is None:
         if strict:
             _raise_if_managed_dir_unreadable()
@@ -152,8 +168,7 @@ def load_managed_env(*, strict: bool = False) -> dict[str, str]:
 
 
 def _parse_managed_env(path: Path) -> dict[str, str]:
-    from agent.secret_scope import _parse_env_text
-
+    # Single UTF-8-sig read so an unreadable or invalid-UTF-8 admin file fails LOUD.
     return _parse_env_text(path.read_text(encoding="utf-8-sig"))
 
 

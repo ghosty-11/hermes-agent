@@ -86,6 +86,7 @@ def _platform_inventory(config: dict, *, source_root: Path | None = None,
     manifests.extend(manifest for manifest in discover_entrypoint_manifests(
         strict=True, selected_paths=selected_paths) if manifest_key(manifest) not in directory_keys)
     winners = resolve_manifest_winners(manifests)
+    winner_keys = frozenset(winners)
     known: set[str] = set(_BUILTIN_PLATFORM_VALUES) | declared_ids
     catalog: dict[str, PlatformRequirements] = {}
     reviewed = current_platform_admission() if selected_paths is not None else None
@@ -94,7 +95,7 @@ def _platform_inventory(config: dict, *, source_root: Path | None = None,
     for key, manifest in winners.items():
         if manifest.source == "bundled" and key not in bundled_keys:
             continue
-        verdict = gate_manifest(manifest, disabled, enabled, strict=True)
+        verdict = gate_manifest(manifest, disabled, enabled, winner_keys, strict=True)
         if manifest.source != "bundled":
             if verdict.action in {"load", "defer", "load_now"}:
                 if reviewed is None:

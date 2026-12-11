@@ -70,8 +70,12 @@ can instead verify the connecting UID with `SO_PEERCRED`. This same-user check i
 the trust boundary; platforms without peer-credential support need an equivalent
 client-authentication mechanism.
 
-Third-party applications then use the broker URL and the broker's client credential.
-They never receive or read Hermes's Portal credential.
+Third-party applications (Karakeep, OpenWebUI, etc.) then point at `http://localhost:NNNN/v1`
+using the broker URL and the proxy's own token as their API key (`hermes proxy start` prints
+it and keeps it owner-only in `$HERMES_HOME/proxy_token`: `0600` on POSIX, while on Windows
+the file inherits its directory's permissions). Every start in that profile reuses the file's
+token until the file is deleted, unless `HERMES_PROXY_TOKEN` pins one. They never receive or
+read Hermes's Portal credential.
 
 Where this could live in Hermes:
 
