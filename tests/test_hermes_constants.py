@@ -517,6 +517,7 @@ class TestSecureParentDir:
         target = safe_dir / "auth.json"
         target.touch()
 
+        monkeypatch.delenv("HERMES_HOME_MODE", raising=False)
         called_with = []
         monkeypatch.setattr(os, "chmod", lambda p, m: called_with.append((str(p), m)))
 
@@ -524,8 +525,38 @@ class TestSecureParentDir:
         assert len(called_with) == 1
         assert called_with[0] == (str(safe_dir), 0o700)
 
+    def test_honors_hermes_home_mode(self, tmp_path, monkeypatch):
+        """Explicit HERMES_HOME_MODE must not be clobbered back to 0700 on auth.json writes."""
+        safe_dir = tmp_path / "home" / "user" / ".hermes"
+        safe_dir.mkdir(parents=True)
+        target = safe_dir / "auth.json"
+        target.touch()
+
+        monkeypatch.setenv("HERMES_HOME_MODE", "0750")
+        called_with = []
+        monkeypatch.setattr(os, "chmod", lambda p, m: called_with.append((str(p), m)))
+
+        secure_parent_dir(target)
+        assert called_with == [(str(safe_dir), 0o750)]
+
+    def test_managed_install_skipped(self, tmp_path, monkeypatch):
+        """Managed installs retain package-manager permissions on parent dir."""
+        safe_dir = tmp_path / "home" / "user" / ".hermes"
+        safe_dir.mkdir(parents=True)
+        target = safe_dir / "auth.json"
+        target.touch()
+
+        monkeypatch.setattr(hermes_constants, "get_managed_system", lambda home=None: "nix")
+        monkeypatch.delenv("HERMES_HOME_MODE", raising=False)
+        called_with = []
+        monkeypatch.setattr(os, "chmod", lambda p, m: called_with.append((str(p), m)))
+
+        secure_parent_dir(target)
+        assert called_with == []
+
     def test_root_dir_skipped(self, monkeypatch):
         """Parent resolving to / must NOT be chmod'd."""
+        monkeypatch.delenv("HERMES_HOME_MODE", raising=False)
         called_with = []
         monkeypatch.setattr(os, "chmod", lambda p, m: called_with.append((str(p), m)))
 
@@ -544,6 +575,7 @@ class TestSecureParentDir:
 
         # Directly under the install root (e.g. /opt/hermes/auth.json)
         target = install_root / "auth.json"
+        monkeypatch.delenv("HERMES_HOME_MODE", raising=False)
         called_with = []
         monkeypatch.setattr(os, "chmod", lambda p, m: called_with.append((str(p), m)))
         secure_parent_dir(target)
@@ -570,6 +602,7 @@ class TestSecureParentDir:
 
         # Prefix-named sibling of the install root (/opt/hermes-data/...).
         prefix_sibling = Path(str(install_root) + "-data")
+        monkeypatch.delenv("HERMES_HOME_MODE", raising=False)
         called_with = []
         monkeypatch.setattr(os, "chmod", lambda p, m: called_with.append((str(p), m)))
         secure_parent_dir(prefix_sibling / "auth.json")
@@ -602,6 +635,7 @@ class TestSecureParentDir:
         link.symlink_to(real_dir)
         link_target = link / "file.json"
 
+        monkeypatch.delenv("HERMES_HOME_MODE", raising=False)
         called_with = []
         monkeypatch.setattr(os, "chmod", lambda p, m: called_with.append((str(p), m)))
 

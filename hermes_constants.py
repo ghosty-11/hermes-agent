@@ -922,7 +922,8 @@ def profile_cli_selector() -> str:
 
 
 def secure_parent_dir(path: Path) -> None:
-    """Chmod ``0o700`` on *path*'s parent, refusing ``/`` and top-level dirs (misresolved HERMES_HOME)."""
+    """Apply :func:`apply_secure_dir_policy` to *path*'s parent (``0o700`` by default, honoring
+    ``HERMES_HOME_MODE`` and managed/container rules), refusing ``/`` and top-level dirs."""
     parent = path.parent.resolve()
     if parent == Path("/") or len(parent.parts) < 3:
         return
@@ -938,8 +939,7 @@ def secure_parent_dir(path: Path) -> None:
             "normally stored under the hermes home directory instead.", parent, _INSTALL_ROOT,
         )
         return
-    with contextlib.suppress(OSError):
-        os.chmod(parent, 0o700)
+    apply_secure_dir_policy(parent)
 
 
 def _norm_home_path(path: str | None) -> str:
