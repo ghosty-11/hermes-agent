@@ -1340,7 +1340,10 @@ def _restore_record(record: dict, capsule: Path, homes: list[Path], install: Pat
         for name in generated:
             (root / name).unlink()
         for name in sorted(extra_dirs, key=lambda s: s.count("/"), reverse=True):
-            (root / name).rmdir()
+            target = root / name
+            if not retained_parent(target, set(homes), kind=record["kind"],
+                                   testenv_namespaces=_filters(record)["testenv_namespaces"]):
+                target.rmdir()
         post = {name: item for name, item in post.items()
                 if name not in sealed_generated}
     for name in sorted(post.keys() - pre.keys(), key=lambda s: s.count("/"), reverse=True):

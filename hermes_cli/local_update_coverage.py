@@ -94,6 +94,20 @@ class CoverageOwner:
         return True
 
 
+def _is_operational_backup_entry(path: Path, rel_parts: tuple[str, ...]) -> bool:
+    if not rel_parts:
+        return False
+    if rel_parts[0].startswith(".hermes-backup-stage-"):
+        return True
+    return (
+        len(rel_parts) == 1
+        and ((rel_parts[0].startswith("pre-update-") and rel_parts[0].lower().endswith(".zip"))
+             or rel_parts[0].lower().endswith(".incomplete.zip"))
+        and not path.is_symlink()
+        and (not path.exists() or path.is_file())
+    )
+
+
 def excluded_member(path: Path, *, kind: str, root: Path, homes: tuple[Path, ...] | set[Path],
                     excluded: tuple[Path, ...], testenv_namespaces: tuple[Path, ...] = ()) -> bool:
     """Apply the same byte exclusions to traversal and dependency ownership."""
@@ -112,7 +126,12 @@ def excluded_member(path: Path, *, kind: str, root: Path, homes: tuple[Path, ...
         if (path.parent == home and path.name.endswith(".lock")
                 and not path.is_symlink() and (not path.exists() or path.is_file())):
             return True
-        # Backups are protected data, including producer-shaped preimages.
+        # Backups are protected data, including producer-shaped preimages; only Hermes's
+        # own pre-update zip archives, incomplete salvages, and staging dirs are operational.
+        backups = home / "backups"
+        if path != backups and path.is_relative_to(backups):
+            if _is_operational_backup_entry(path, path.relative_to(backups).parts):
+                return True
         cache = home / "cache"
         if path == cache:
             return True  # Traversed for kept children, but its metadata is operational.
@@ -223,6 +242,9 @@ def retained_parent(path: Path, homes: tuple[Path, ...] | set[Path], *,
                        for child in path.iterdir())
         if path.parent == home / "environments" and path.is_dir() and not path.is_symlink():
             return any(child.name in {"active.json", ".install.lock"} or _generation(child.name)
+                       for child in path.iterdir())
+        if path == home / "backups" and path.is_dir() and not path.is_symlink():
+            return any(_is_operational_backup_entry(child, (child.name,))
                        for child in path.iterdir())
     if not testenv_namespaces or not path.is_dir() or path.is_symlink():
         return False

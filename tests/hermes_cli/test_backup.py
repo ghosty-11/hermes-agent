@@ -324,6 +324,27 @@ class TestIterBackupFiles:
 
         assert "gateway.sock" not in selected
 
+    def test_excludes_local_update_capsules(self, tmp_path):
+        """local-update-capsules/ holds rollback preimages and must never enter a backup."""
+        from hermes_cli.backup import _import_skipped, _iter_backup_files
+
+        root = tmp_path / ".hermes"
+        root.mkdir()
+        _make_hermes_tree(root)
+        capsule = root / "local-update-capsules" / "cap-1"
+        (capsule / "0").mkdir(parents=True)
+        (capsule / "manifest.json").write_text('{"id": "cap-1"}\n')
+        (capsule / "0" / "state.db").write_bytes(b"capsule-db")
+
+        skipped: set = set()
+        selected = {rel.as_posix() for _, rel in _iter_backup_files(root, tmp_path / "out.zip", skipped)}
+
+        assert "config.yaml" in selected
+        assert not any(rel.startswith("local-update-capsules") for rel in selected)
+        assert "local-update-capsules" in skipped
+        assert _import_skipped("local-update-capsules/cap-1/manifest.json")
+        assert _import_skipped("profiles/coder/local-update-capsules/cap-1/manifest.json")
+
 
 # ---------------------------------------------------------------------------
 # Backup tests
@@ -1972,6 +1993,22 @@ class TestPreUpdateBackup:
             names = zf.namelist()
         assert "state.db" in names
         assert not any(n.startswith(_QUICK_SNAPSHOTS_DIR + "/") for n in names), names
+
+    def test_pre_update_zip_excludes_local_update_capsules(self, hermes_home):
+        """Pre-update backups must not recursively zip rollback capsules."""
+        from hermes_cli.backup import create_pre_update_backup
+
+        capsule = hermes_home / "local-update-capsules" / "cap-1"
+        (capsule / "0").mkdir(parents=True)
+        (capsule / "manifest.json").write_text('{"id": "cap-1"}\n')
+        (capsule / "0" / "blob").write_bytes(b"capsule payload")
+
+        out = create_pre_update_backup(hermes_home=hermes_home)
+        assert out is not None
+        with zipfile.ZipFile(out) as zf:
+            names = set(zf.namelist())
+        assert "config.yaml" in names
+        assert not any(n.startswith("local-update-capsules/") for n in names), names
 
 
     def test_rotation_keeps_only_n(self, hermes_home):

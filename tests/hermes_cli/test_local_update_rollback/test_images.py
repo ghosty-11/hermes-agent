@@ -289,6 +289,111 @@ def test_manually_named_good_backup_is_protected_from_later_history(transaction)
     assert copy.read_bytes() == b"operator later\n"
 
 
+@pytest.mark.parametrize("in_sibling", [False, True])
+def test_hermes_backup_artifacts_excluded_while_user_backup_files_captured(transaction, in_sibling):
+    """Generated pre-update zips, incomplete salvages, and backup staging trees under
+    <home>/backups/ stay out of rollback capsules, while user files in backups/ remain protected."""
+    install, source, home, sibling, before, target = transaction
+    owner = sibling if in_sibling else home
+    rel_prefix = "profiles/work/backups/" if in_sibling else "backups/"
+    backups = owner / "backups"
+    stage = backups / ".hermes-backup-stage-abc"
+    stage.mkdir(parents=True)
+    pre_zip = backups / "pre-update-2026-01-01-000000.zip"
+    incomplete_zip = backups / "foo.incomplete.zip"
+    stage_partial = stage / "archive.partial"
+    user_file = backups / "user-data.bin"
+    pre_zip.write_bytes(b"pre-update zip\n")
+    incomplete_zip.write_bytes(b"incomplete zip\n")
+    stage_partial.write_bytes(b"partial stage\n")
+    user_file.write_bytes(b"protected user data\n")
+
+    manifest = capture_local_update_capsule(install, home, source, target)
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    home_record = next(r for r in data["roots"] if r["kind"] == "home")
+    pre_paths = {item["path"] for item in home_record["pre"]}
+    assert f"{rel_prefix}user-data.bin" in pre_paths
+    assert f"{rel_prefix}pre-update-2026-01-01-000000.zip" not in pre_paths
+    assert f"{rel_prefix}foo.incomplete.zip" not in pre_paths
+    assert f"{rel_prefix}.hermes-backup-stage-abc" not in pre_paths
+    assert f"{rel_prefix}.hermes-backup-stage-abc/archive.partial" not in pre_paths
+    stored_bytes = [
+        p.read_bytes() for p in manifest.parent.rglob("*") if p.is_file() and p != manifest
+    ]
+    for excluded_bytes in (b"pre-update zip\n", b"incomplete zip\n", b"partial stage\n"):
+        assert all(excluded_bytes not in blob for blob in stored_bytes)
+
+    advance(install, source, target)
+    user_file.write_bytes(b"updated user data\n")
+    seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
+
+    pre_zip.write_bytes(b"rotated pre-update zip\n")
+    later_zip = backups / "pre-update-2026-02-02-000000.zip"
+    later_zip.write_bytes(b"later pre-update zip\n")
+    incomplete_zip.unlink()
+    stage_partial.write_bytes(b"later stage\n")
+
+    restore_local_update_capsule(
+        manifest, expected_install_root=install, expected_hermes_home=home,
+        acknowledge_data_rollback=True)
+    assert git(install, "rev-parse", "HEAD") == before
+    assert user_file.read_bytes() == b"protected user data\n"
+    assert pre_zip.read_bytes() == b"rotated pre-update zip\n"
+    assert later_zip.read_bytes() == b"later pre-update zip\n"
+    assert stage_partial.read_bytes() == b"later stage\n"
+    assert not incomplete_zip.exists()
+
+
+@pytest.mark.parametrize("when", ["before_seal", "after_seal"])
+def test_new_backups_dir_with_pre_update_zip_survives_rollback(transaction, when):
+    """When backups/ does not exist at capture time, creating backups/pre-update-*.zip
+    before or after seal (even alongside regenerated config copies) must not break rollback."""
+    install, source, home, _sibling, before, target = transaction
+    backups = home / "backups"
+    assert not backups.exists()
+    manifest = capture_local_update_capsule(install, home, source, target)
+    advance(install, source, target)
+    pre_zip = backups / "pre-update-2026-01-01-000000.zip"
+    if when == "before_seal":
+        backups.mkdir()
+        pre_zip.write_bytes(b"pre-update zip\n")
+    seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
+    if when == "after_seal":
+        backups.mkdir()
+        pre_zip.write_bytes(b"pre-update zip\n")
+    copies = backups / "config"
+    copies.mkdir()
+    (copies / "config.yaml.good.20261021-170707").write_bytes(b"regenerated\n")
+    restore_local_update_capsule(
+        manifest, expected_install_root=install, expected_hermes_home=home,
+        acknowledge_data_rollback=True)
+    assert git(install, "rev-parse", "HEAD") == before
+    assert pre_zip.read_bytes() == b"pre-update zip\n"
+    assert not copies.exists()
+
+
+def test_symlink_named_like_pre_update_zip_remains_protected(transaction):
+    """Only non-symlink regular pre-update/incomplete zip paths are excluded."""
+    install, source, home, _sibling, before, target = transaction
+    backups = home / "backups"
+    backups.mkdir()
+    link = backups / "pre-update-2026-01-01-000000.zip"
+    link.symlink_to("../config.yaml")
+    manifest = capture_local_update_capsule(install, home, source, target)
+    advance(install, source, target)
+    seal_local_update_capsule(manifest, expected_install_root=install, expected_hermes_home=home)
+    link.unlink()
+    link.symlink_to("../other.yaml")
+    with pytest.raises(ValueError, match="postimage drift"):
+        restore_local_update_capsule(
+            manifest, expected_install_root=install, expected_hermes_home=home,
+            acknowledge_data_rollback=True)
+    assert git(install, "rev-parse", "HEAD") == target
+    assert os.readlink(link) == "../other.yaml"
+    assert (home / "config.yaml").read_bytes() == b"old config\n"
+    assert before != target
+
+
 def test_planted_generated_good_backup_is_removed_and_pre_copy_restored(transaction):
     install, source, home, sibling, before, target = transaction
     copies = sibling / "backups" / "config"

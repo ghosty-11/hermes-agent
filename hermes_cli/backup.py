@@ -92,6 +92,7 @@ _EXCLUDED_DIRS = {
     "node_modules",     # js deps — reinstalled on demand
     "backups",          # prior auto-backups — don't nest backups exponentially
     _QUICK_SNAPSHOTS_DIR,  # each holds a full state.db copy — same reason as ``backups``
+    "local-update-capsules",  # local-update rollback preimages — don't recursively zip capsules
     "checkpoints",      # session-hash-keyed trajectory caches — regenerated, don't port
     # Live CDP browser profiles: Chromium holds their SQLite DBs exclusively locked while running
     # and sqlite3.backup() retries SQLITE_BUSY forever, hanging the backup. Regenerable anyway.
@@ -623,7 +624,7 @@ def _find_corrupt_members(zf: zipfile.ZipFile, members: list[str]) -> list[str]:
 def _import_skipped(rel: str) -> bool:
     """True for a HERMES_HOME-relative member the import deliberately does not restore: runtime
     state (``_IMPORT_SKIP_NAMES``, the proxy token and its staging file), the host's own root trees (``HOST_MANAGED_ROOT_DIRS``), PM-local
-    interpreter/dependency roots, or an archived SQLite WAL/SHM/journal. A ``.db`` member is
+    interpreter/dependency roots, local-update rollback capsules, or an archived SQLite WAL/SHM/journal. A ``.db`` member is
     page-restored into the live file, and a sidecar from a different image would replay a foreign
     WAL on next open (older archives may ship these)."""
     try:
@@ -631,7 +632,8 @@ def _import_skipped(rel: str) -> bool:
     except ValueError:
         return False  # A rejected traversal is still reported by the import itself.
     return (parts[-1] in _IMPORT_SKIP_NAMES or parts[0] in HOST_MANAGED_ROOT_DIRS or
-            profile_root_entry(parts) in PM_RUNTIME_ROOT_DIRS or is_proxy_token_path(parts) or
+            profile_root_entry(parts) in PM_RUNTIME_ROOT_DIRS or
+            profile_root_entry(parts) == "local-update-capsules" or is_proxy_token_path(parts) or
             rel.endswith(_SQLITE_SIDECAR_SUFFIXES) or is_profile_staging(parts))
 
 
