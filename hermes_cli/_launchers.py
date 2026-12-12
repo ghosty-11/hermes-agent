@@ -677,6 +677,14 @@ def _mint_shell_launcher(name: str, out_dir: Path, python_exe: Path, script: str
 
 def _owns_launcher(target: Path, root: Path) -> bool:
     """Recognize our old source/venv launchers, never a mere mention in a comment."""
+    try:
+        info = target.lstat()
+    except OSError:
+        return False
+    # A non-root service user never owns a foreign-owned (e.g. root-managed
+    # /usr/local/bin/hermes) system wrapper, even if it dispatches to this root.
+    if hasattr(os, "geteuid") and os.geteuid() != 0 and info.st_uid != os.geteuid():
+        return False
     if target.is_symlink():
         return target.resolve().is_relative_to(root)
     try:

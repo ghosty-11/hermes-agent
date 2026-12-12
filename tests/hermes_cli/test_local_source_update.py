@@ -223,3 +223,16 @@ def test_workspace_link_closure_covers_shared_and_hermes_ink_node_modules(tmp_pa
     (ws_dir / "node_modules" / ".bin" / "vitest").write_text("#!/bin/sh\n", encoding="utf-8")
     dependency_closure([], tuple(install / name for name in PRODUCTS), install,
                        [home], tmp_path / "store", tmp_path / "store", state)
+
+
+def test_owns_launcher_ignores_foreign_owned_system_wrapper(tmp_path, monkeypatch):
+    """A root-owned system wrapper (e.g. /usr/local/bin/hermes) that dispatches to
+    the install must not be claimed as owned by a non-root service user."""
+    from hermes_cli._launchers import _owns_launcher
+
+    root = tmp_path / "hermes-agent"
+    wrapper = tmp_path / "hermes"
+    wrapper.write_text(f'#!/bin/sh\nexec {root / ".hermes/bin/hermes"} "$@"\n', encoding="utf-8")
+    assert _owns_launcher(wrapper, root) is True
+    monkeypatch.setattr(os, "geteuid", lambda: wrapper.lstat().st_uid + 1)
+    assert _owns_launcher(wrapper, root) is False
