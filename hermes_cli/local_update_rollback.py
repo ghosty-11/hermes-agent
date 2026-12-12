@@ -30,7 +30,7 @@ from hermes_cli.local_update_coverage import (
 )
 from hermes_cli.update_host_obligation import host_obligation_path
 from hermes_cli.local_update_runtime import (
-    PRODUCTS, dependency_closure, inventory, mutation_roots, owned_conveniences,
+    NODE_MODULES_PRODUCTS, active_products, dependency_closure, inventory, mutation_roots, owned_conveniences,
 )
 from hermes_cli.update_local import local_git
 from pm.testenv import NAME as _TESTENV_NAME
@@ -521,7 +521,10 @@ def _admit_records(data: dict, install: Path, invoking: Path, *,
         raise ValueError("rollback home ownership changed")
     runtime = inventory(install, homes, include_testenv=data["version"] >= 6)
     home_roots = _roots(homes)
-    products = tuple(install / name for name in PRODUCTS)
+    skipped = data.get("lean_skipped_products")
+    if skipped is not None and skipped != list(NODE_MODULES_PRODUCTS):
+        raise ValueError("rollback lean product list is not admitted")
+    products = tuple(install / name for name in active_products(lean=skipped is not None))
     state = runtime["state"]
     state_owner = dependency_home_root()
     default_owner = get_default_hermes_root()
@@ -966,9 +969,23 @@ def _preflight_hardlink_group(canonical: Path, parent: Path) -> None:
 def _preflight_record(record: dict, capsule: Path) -> None:
     root = Path(record["path"])
     artifacts = capsule / record["id"]
-    _preflight_metadata(root, record["pre_metadata"], artifacts / "x-root")
+    # One probe per (directory, metadata shape) proves the same filesystem capability;
+    # identity admission still runs for every entry.
+    seen_probes: set[tuple] = set()
+
+    def preflight(path: Path, item: dict, artifact: Path) -> None:
+        _restorable_identity(path, item)
+        key = ((str(path.parent), "link", item["uid"], item["gid"], item["xattrs_sha256"])
+               if item["kind"] == "link" else
+               (str(path.parent), item["kind"], item["uid"], item["gid"], item["mode"],
+                item["xattrs_sha256"]))
+        if key not in seen_probes:
+            _preflight_metadata(path, item, artifact)
+            seen_probes.add(key)
+
+    preflight(root, record["pre_metadata"], artifacts / "x-root")
     for item in record["pre"]:
-        _preflight_metadata(root / item["path"], item, artifacts / item["xattrs_object"])
+        preflight(root / item["path"], item, artifacts / item["xattrs_object"])
     groups: dict[str, list[str]] = {}
     for item in record["pre"]:
         if item["kind"] == "file" and item.get("hardlink_group") is not None:
@@ -1084,11 +1101,14 @@ def capture_local_update_capsule(install_root, hermes_home, source_repo, target)
             _record_path(runtime["state"], "state", records, private, homes, install,
                          excluded=_state_exclusions(runtime, install),
                          testenv_namespaces=(runtime["state"] / _TESTENV_NAME,))
-            products = tuple(install / name for name in PRODUCTS)
+            lean = os.environ.get("HERMES_LOCAL_UPDATE_LEAN_CAPSULE") == "1"
+            # The closure prunes every product subtree, imaged or not, from workspace source.
+            products = tuple(install / name for name in active_products(lean=False))
+            imaged = tuple(install / name for name in active_products(lean=lean))
             resources, external = dependency_closure(
                 runtime["resources"], products, install, homes, runtime["store"],
                 runtime["writable"], runtime["state"])
-            _record_path(install, "product", records, private, homes, install, selected=products)
+            _record_path(install, "product", records, private, homes, install, selected=imaged)
             for container in (runtime["state"] / "environments",
                               runtime["state"] / "pm-runtime" / "generations"):
                 if container.is_dir() and not container.is_symlink():
@@ -1128,6 +1148,8 @@ def capture_local_update_capsule(install_root, hermes_home, source_repo, target)
                     "homes": [str(home) for home in homes], "roots": records,
                     "new_selections": [], "external_interpreters": external_interpreters,
                     "bundle_sha256": _digest(bundle), "bundle_size": bundle.stat().st_size}
+            if lean:
+                data["lean_skipped_products"] = list(NODE_MODULES_PRODUCTS)
             _admit_records(data, install, Path(hermes_home), expected_resources=set(resources))
             for record in records:
                 _preflight_record(record, private)
@@ -1258,6 +1280,9 @@ def _scope(data: dict, install_root, hermes_home, *, sealing: bool = False) -> t
     else:
         if data["state"] in {"sealed", "restored"}:
             verify_attestation(install, manifest, data, "seal")
+    skipped = data.get("lean_skipped_products")
+    if skipped is not None and skipped != list(NODE_MODULES_PRODUCTS):
+        raise ValueError("rollback lean product list is not admitted")
     _check_members(data)
     return install, homes
 
@@ -1462,6 +1487,31 @@ def _preflight_archive_parents(record: dict, root: Path) -> None:
             raise ValueError(f"rollback archive path crosses a symlink: {dest}")
 
 
+def _regenerate_node_modules(install: Path, *, before_commit: str | None = None) -> None:
+    """Rebuild the node_modules a lean capsule skipped, offline from the local pnpm store."""
+    from hermes_cli.source_build import (prepare_source_dependencies, source_build_env,
+                                         source_frontends)
+
+    has_pkg = (install / "package.json").is_file()
+    has_lock = (install / "pnpm-lock.yaml").is_file()
+    if not has_pkg and not has_lock:
+        if before_commit:
+            tracked = _git(install, "ls-tree", "--name-only", before_commit, "--",
+                           "package.json", "pnpm-lock.yaml")
+            if tracked:
+                raise RuntimeError(
+                    "offline node_modules regeneration prerequisites missing after rollback "
+                    f"(expected {tracked.splitlines()})"
+                )
+        return
+    try:
+        env = source_build_env(explicit=True, verify=False, offline=True)
+        prepare_source_dependencies(install, source_frontends(install), env=env,
+                                    explicit=True, offline=True)
+    except Exception as exc:
+        raise RuntimeError(f"offline node_modules regeneration failed after rollback: {exc}") from exc
+
+
 def _restore_verified(authority: local_update_capsule.CapsuleAuthority, data: dict, install: Path, homes: list[Path],
                       private: Path) -> dict:
     path = authority.path
@@ -1554,6 +1604,8 @@ def _restore_verified(authority: local_update_capsule.CapsuleAuthority, data: di
             or ("refs/heads/" + restored_branch if restored_branch else None) != branch
             or _git(install, "status", "--porcelain", "--untracked-files=no")):
         raise RuntimeError("restored code verification failed")
+    if data.get("lean_skipped_products"):
+        _regenerate_node_modules(install, before_commit=data["before"])
     sync_restored_git(install, branch)
     data["state"] = "restored"
     _write_manifest(authority, data)

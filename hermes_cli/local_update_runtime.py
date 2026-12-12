@@ -13,13 +13,23 @@ from hermes_cli.local_update_coverage import (
 )
 
 
-PRODUCTS = (
+NODE_MODULES_PRODUCTS = (
     "node_modules", "ui-tui/node_modules", "web/node_modules",
     "apps/shared/node_modules", "ui-tui/packages/hermes-ink/node_modules",
+)
+PRODUCTS = (
+    *NODE_MODULES_PRODUCTS,
     "ui-tui/dist", "ui-tui/packages/hermes-ink/dist",
     "hermes_cli/web_dist", "apps/desktop/dist-webapp", ".hermes/bin", "install-stamp.json",
     ".hermes-bootstrap-complete",
 )
+
+
+def active_products(*, lean: bool | None = None) -> tuple[str, ...]:
+    """Products a rollback capsule images; lean mode leaves regenerable node_modules out."""
+    if lean is None:
+        lean = os.environ.get("HERMES_LOCAL_UPDATE_LEAN_CAPSULE") == "1"
+    return tuple(p for p in PRODUCTS if p not in NODE_MODULES_PRODUCTS) if lean else PRODUCTS
 
 
 def _record(path: Path) -> dict:
