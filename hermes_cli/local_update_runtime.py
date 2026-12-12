@@ -15,6 +15,7 @@ from hermes_cli.local_update_coverage import (
 
 PRODUCTS = (
     "node_modules", "ui-tui/node_modules", "web/node_modules",
+    "apps/shared/node_modules", "ui-tui/packages/hermes-ink/node_modules",
     "ui-tui/dist", "ui-tui/packages/hermes-ink/dist",
     "hermes_cli/web_dist", "apps/desktop/dist-webapp", ".hermes/bin", "install-stamp.json",
     ".hermes-bootstrap-complete",

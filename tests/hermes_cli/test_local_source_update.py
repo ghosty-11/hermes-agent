@@ -199,3 +199,27 @@ def test_dependency_closure_skips_bytecode_the_image_excludes(tmp_path):
     retained, _ = dependency_closure([], tuple(install / name for name in PRODUCTS), install,
                                      [home], tmp_path / "store", tmp_path / "store", state)
     assert state / "pm-runtime" / "generations" / "g1" in retained
+
+
+@pytest.mark.parametrize("workspace", ["apps/shared", "ui-tui/packages/hermes-ink"])
+def test_workspace_link_closure_covers_shared_and_hermes_ink_node_modules(tmp_path, workspace):
+    """Linked pnpm workspaces apps/shared and ui-tui/packages/hermes-ink carry
+    their own node_modules product subtrees, which must be owned by PRODUCTS."""
+    from hermes_cli.local_update_runtime import PRODUCTS, dependency_closure
+
+    install, home, state = tmp_path / "install", tmp_path / "home", tmp_path / "state"
+    for path in (install, home, state, tmp_path / "store"):
+        path.mkdir()
+    git(install, "init", "-q")
+    ws_dir = install / workspace
+    ws_dir.mkdir(parents=True)
+    (ws_dir / "package.json").write_text("{}", encoding="utf-8")
+    git(install, "add", ".")
+    git(install, "-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-qm", "ws")
+    (install / "node_modules" / "@hermes").mkdir(parents=True)
+    rel = os.path.relpath(ws_dir, install / "node_modules" / "@hermes")
+    (install / "node_modules" / "@hermes" / ws_dir.name).symlink_to(rel)
+    (ws_dir / "node_modules" / ".bin").mkdir(parents=True)
+    (ws_dir / "node_modules" / ".bin" / "vitest").write_text("#!/bin/sh\n", encoding="utf-8")
+    dependency_closure([], tuple(install / name for name in PRODUCTS), install,
+                       [home], tmp_path / "store", tmp_path / "store", state)
