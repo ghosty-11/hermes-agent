@@ -421,6 +421,7 @@ class ClaimedObligation:
     original_content: Optional[str] = None
     turn_receipt: Optional[str] = None
     uncertain: bool = False
+    routing_metadata: Optional[str] = None
 
 @dataclass(frozen=True, slots=True)
 class FailedObligationRow:
@@ -593,8 +594,8 @@ class CoordinationRepository(SubagentLedger, Protocol):
 
     # ── delivery obligations (gateway/delivery_ledger.py) ──
 
-    def record_delivery_obligation(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str, thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None, original_content: Optional[str] = None, turn_receipt: Optional[str] = None, owner: OwnerStamp) -> None:
-        """Insert or replace a ``pending`` row with 0 attempts, stamped to ``owner`` (``adapter_profile`` stripped, ``'default'`` when unset), then the retention prune in the same write. ``original_content`` (the reply's immutable identity, defaulting to ``content``) and ``turn_receipt`` (the turn's opaque JSON receipt record) are stored with the row."""
+    def record_delivery_obligation(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str, thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None, original_content: Optional[str] = None, turn_receipt: Optional[str] = None, owner: OwnerStamp, routing_metadata: Optional[str] = None) -> None:
+        """Insert or replace a ``pending`` row with 0 attempts, stamped to ``owner`` (``adapter_profile`` stripped, ``'default'`` when unset), then the retention prune in the same write. ``original_content`` (the reply's immutable identity, defaulting to ``content``), ``turn_receipt`` (the turn's opaque JSON receipt record), and ``routing_metadata`` (the optional JSON routing snapshot) are stored with the row."""
         ...
 
     def record_crash_left_reply(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str, thread_id: Optional[str], content: str, since: float, adapter_profile: Optional[str] = None) -> None:
@@ -705,4 +706,8 @@ class CoordinationRepository(SubagentLedger, Protocol):
 
     def list_runtime_retry_candidates(self, platform: str, *, profile: Optional[str] = None, owner: OwnerStamp) -> tuple[RetryCandidate, ...]:
         """One read: the ``failed`` rows on ``platform`` stamped exactly to ``owner`` with the expected profile (``'default'`` for None); ``owner.started_at`` None returns () without a read."""
+        ...
+
+    def list_pending_obligation_sessions(self) -> frozenset[str]:
+        """One non-creating read: distinct ``session_key`` values with obligations in ``pending``, ``attempting`` or ``failed``, or an empty set when the obligations table does not exist yet."""
         ...

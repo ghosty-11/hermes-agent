@@ -34,8 +34,8 @@ T = TypeVar("T")
 LEDGER_PATIENCE_S = 10.0
 
 
-# Creates the obligations table and adds ``adapter_profile``, ``turn_receipt`` and ``original_content``
-# to a table that predates them.
+# Creates the obligations table and adds ``adapter_profile``, ``turn_receipt``, ``original_content``
+# and ``routing_metadata`` to a table that predates them.
 def _ensure_obligations_table(conn) -> None:
     conn.execute(
         """CREATE TABLE IF NOT EXISTS delivery_obligations (
@@ -54,7 +54,8 @@ def _ensure_obligations_table(conn) -> None:
             owner_started_at INTEGER,
             last_error TEXT,
             adapter_profile TEXT,
-            turn_receipt TEXT
+            turn_receipt TEXT,
+            routing_metadata TEXT
         )"""
     )
     columns = {row[1] for row in conn.execute("PRAGMA table_info(delivery_obligations)")}
@@ -62,6 +63,8 @@ def _ensure_obligations_table(conn) -> None:
         add_column_if_missing(conn, "delivery_obligations", "adapter_profile", "adapter_profile TEXT")
     if "turn_receipt" not in columns:
         add_column_if_missing(conn, "delivery_obligations", "turn_receipt", "turn_receipt TEXT")
+    if "routing_metadata" not in columns:
+        add_column_if_missing(conn, "delivery_obligations", "routing_metadata", "routing_metadata TEXT")
     # A legacy row must capture its identity before mark_failed narrows mutable content.
     # Only the migrator backfills: repeated opens must not rewrite the original reply.
     if "original_content" not in columns:
@@ -141,7 +144,7 @@ def _declined_since(conn: sqlite3.Connection, session_key: str, since: float) ->
 def _claimed_row(oid, session_key, platform, chat_id, thread_id, content, attempts, profile, *,
                  needs_marker: bool, runtime: bool = False, flood: bool = False,
                  last_error: Optional[str] = None, original_content: Optional[str] = None,
-                 turn_receipt: Optional[str] = None) -> ClaimedObligation:
+                 turn_receipt: Optional[str] = None, routing_metadata: Optional[str] = None) -> ClaimedObligation:
     """A claimed row for redelivery. A marked row names its own cause: ``flood`` gets the flood marker at boot or at
     runtime, a ``runtime`` reconnect replay the reconnect marker, and a boot-recovered crash the caller's restart
     marker default (``marker`` None). ``last_error`` is the row's pre-claim error. ``original_content`` and
@@ -151,7 +154,8 @@ def _claimed_row(oid, session_key, platform, chat_id, thread_id, content, attemp
         obligation_id=oid, session_key=session_key, platform=platform, chat_id=chat_id, thread_id=thread_id,
         content=content, needs_marker=needs_marker, marker=marker if needs_marker and marker else None,
         profile=profile, runtime_recovery=runtime, last_error=last_error or None, attempts=attempts + 1,
-        original_content=original_content, turn_receipt=turn_receipt)
+        original_content=original_content, turn_receipt=turn_receipt,
+        routing_metadata=routing_metadata)
 
 
 def _expected_profile(profile: Optional[str]) -> str:
@@ -159,10 +163,11 @@ def _expected_profile(profile: Optional[str]) -> str:
 
 
 class DeliveryObligationVerbs:
-    """The obligation verbs; the host class provides ``_ledger_write``, ``_ledger_read`` and ``_ledger_setup``."""
+    """The obligation verbs; the host class provides ``_ledger_write``, ``_ledger_read``, ``_ledger_probe_read`` and ``_ledger_setup``."""
 
     _ledger_write: Callable[..., Any]
     _ledger_read: Callable[..., Any]
+    _ledger_probe_read: Callable[..., Any]
     _ledger_setup: Callable[..., Any]
 
     def _obligation_write(self, fn: Callable[[sqlite3.Connection], T]) -> T:
@@ -179,18 +184,19 @@ class DeliveryObligationVerbs:
     def record_delivery_obligation(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str,
                                    thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None,
                                    original_content: Optional[str] = None, turn_receipt: Optional[str] = None,
-                                   owner: OwnerStamp) -> None:
+                                   owner: OwnerStamp, routing_metadata: Optional[str] = None) -> None:
         now, (pid, started) = time.time(), (owner.pid, owner.started_at)
         def _do(conn):
             conn.execute(
                 """INSERT OR REPLACE INTO delivery_obligations
                    (obligation_id, session_key, platform, chat_id, thread_id,
                     content, original_content, state, attempts, created_at, updated_at,
-                    owner_pid, owner_started_at, adapter_profile, turn_receipt)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?)""",
+                    owner_pid, owner_started_at, adapter_profile, turn_receipt, routing_metadata)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?, ?)""",
                 (obligation_id, session_key, platform, str(chat_id), str(thread_id) if thread_id else None,
                  content, original_content if original_content is not None else content, now, now,
-                 pid, started, str(adapter_profile).strip() if adapter_profile else "default", turn_receipt))
+                 pid, started, str(adapter_profile).strip() if adapter_profile else "default",
+                 turn_receipt, routing_metadata))
             _prune_unlocked(conn, now)
         with translated():
             self._obligation_write(_do)
@@ -351,12 +357,13 @@ class DeliveryObligationVerbs:
                 """SELECT obligation_id, session_key, platform, chat_id, thread_id,
                           content, COALESCE(original_content, content), state, attempts, created_at,
                           owner_pid, owner_started_at, adapter_profile, last_error, updated_at,
-                          turn_receipt
+                          turn_receipt, routing_metadata
                    FROM delivery_obligations
                    WHERE state IN ('pending', 'attempting', 'failed')"""
             ).fetchall()
             for (oid, session_key, platform, chat_id, thread_id, content, original_content, state, attempts,
-                 created_at, owner_pid, owner_started_at, adapter_profile, last_error, updated_at, receipt) in rows:
+                 created_at, owner_pid, owner_started_at, adapter_profile, last_error, updated_at, receipt,
+                 routing_metadata) in rows:
                 if RecordedOwner(pid=owner_pid, started_at=owner_started_at) not in dead_owners:
                     continue  # a live gateway still owns this row
                 if _receipt_declined(receipt):
@@ -429,7 +436,9 @@ class DeliveryObligationVerbs:
                     claimed.append(_claimed_row(oid, session_key, platform, chat_id, thread_id, content, attempts,
                                                 adapter_profile or "default",
                                                 needs_marker=state != "pending" or attempts > 0, flood=flood_row,
-                                                original_content=original_content, turn_receipt=receipt))
+                                                last_error=last_error,
+                                                original_content=original_content, turn_receipt=receipt,
+                                                routing_metadata=routing_metadata))
             return tuple(claimed)
         with translated():
             return self._obligation_write(_do)
@@ -453,12 +462,13 @@ class DeliveryObligationVerbs:
             rows = conn.execute(
                 """SELECT obligation_id, session_key, platform, chat_id, thread_id,
                           content, COALESCE(original_content, content), attempts, created_at, owner_pid,
-                          owner_started_at, last_error, adapter_profile, updated_at, turn_receipt
+                          owner_started_at, last_error, adapter_profile, updated_at, turn_receipt,
+                          routing_metadata
                    FROM delivery_obligations
                    WHERE state='failed' AND platform=?""", (platform,)).fetchall()
             for (oid, _session_key, _platform, _chat_id, _thread_id, _content, _original, _attempts,
                  _created_at, owner_pid, owner_started_at, _last_error, adapter_profile, _updated_at,
-                 receipt) in rows:
+                 receipt, _routing_metadata) in rows:
                 # A failed row whose stored receipt's destination verdict is declined is terminal for
                 # this owner and profile too, not a retry candidate: settle it here, CAS-guarded.
                 if (adapter_profile == expected_profile and owner_pid == pid and owner_started_at == started
@@ -475,13 +485,16 @@ class DeliveryObligationVerbs:
                 if row is None:
                     continue
                 (oid, session_key, row_platform, chat_id, thread_id, content, original_content, attempts,
-                 created_at, owner_pid, owner_started_at, last_error, adapter_profile, updated_at, receipt) = row
+                 created_at, owner_pid, owner_started_at, last_error, adapter_profile, updated_at, receipt,
+                 routing_metadata) = row
                 # Exact process-start matching prevents PID reuse from stealing work.
                 if adapter_profile != expected_profile or owner_pid != pid or owner_started_at != started:
                     continue
                 if (updated_at, last_error, attempts) != (item.updated_at, item.last_error, item.attempts):
                     continue  # changed since the candidate read
-                if _receipt_uncertain(receipt, "failed", last_error):
+                if _receipt_uncertain(receipt, "failed", last_error) and not (
+                    receipt is None and routing_metadata is not None
+                ):
                     continue  # an acknowledgement-uncertain row is never replayed by a reconnect
                 owner_guard = (now, oid, owner_pid, owner_started_at)
                 if attempts >= OBLIGATION_MAX_ATTEMPTS or (now - created_at) > OBLIGATION_STALE_AFTER_SECONDS:
@@ -503,7 +516,8 @@ class DeliveryObligationVerbs:
                     claimed.append(_claimed_row(oid, session_key, row_platform, chat_id, thread_id, content,
                                                 attempts, adapter_profile, needs_marker=True, runtime=True,
                                                 flood=is_flood_error(last_error), last_error=last_error,
-                                                original_content=original_content, turn_receipt=receipt))
+                                                original_content=original_content, turn_receipt=receipt,
+                                                routing_metadata=routing_metadata))
             return tuple(claimed)
         with translated():
             return self._obligation_write(_do)
@@ -557,3 +571,17 @@ class DeliveryObligationVerbs:
                      for (oid, _session_key, _platform, _chat_id, _thread_id, _content, attempts, _created_at,
                           owner_pid, owner_started_at, last_error, adapter_profile, updated_at, turn_receipt) in rows
                      if adapter_profile == expected_profile and owner_pid == pid and owner_started_at == started)
+
+    # Non-creating probe read: sessions with an undelivered obligation, keeping the handle's own lock wait.
+    def list_pending_obligation_sessions(self) -> frozenset[str]:
+        def _read(conn):
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery_obligations'"
+            ).fetchone():
+                return ()
+            return conn.execute(
+                """SELECT DISTINCT session_key FROM delivery_obligations
+                   WHERE state IN ('pending', 'attempting', 'failed')""").fetchall()
+        with translated():
+            rows = self._ledger_probe_read(_read)
+        return frozenset(key for (key,) in rows)
