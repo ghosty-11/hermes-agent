@@ -73,7 +73,7 @@ def _lift_pause(job_id, pause):
             pass
 
 
-def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id=None):
+def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id=None, prerun_script=None):
     from gateway.session_cron import owner_for_home, operation
     from hermes_cli.gateway_client import connect_gateway
     from hermes_constants import get_hermes_home
@@ -85,11 +85,18 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
         request_id = job['execution_id'] = uuid.uuid4().hex
     params = {'job_id': job['id'], 'request_id': request_id,
               'extra_prompt': extra_prompt}
+    if prerun_script is not None:
+        params['prerun_script'] = [bool(prerun_script[0]), str(prerun_script[1])]
     root = get_hermes_home() / 'cron' / 'admissions'
     journal = journal_path(params['job_id'], params['request_id'])
     record: dict[str, Any] = {'params': params, 'receipt': None}
     if journal.exists():
         record = json.loads(journal.read_text(encoding='utf-8-sig'))
+        if 'prerun_script' in record['params']:
+            # The admitted fire keeps its first wake-gate result (its output may differ run to
+            # run, and a retry that skipped the gate carries none), so the identity check below
+            # compares the rest.
+            params['prerun_script'] = record['params']['prerun_script']
         if record['params'] != params:
             raise CronExecutionUnknown('cron admission identity conflict')
     attempted = journal.exists()

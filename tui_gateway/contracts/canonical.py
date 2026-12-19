@@ -472,6 +472,9 @@ class CronRunParams(Params):
     job_id: str
     request_id: str
     extra_prompt: str | None
+    # The firer's wake-gate result ``[ran_ok, output]``, omitted for a scriptless job; the owner
+    # (``gateway/session_cron.py``) refuses any other shape.
+    prerun_script: list[bool | str] | None = None
 
 
 class CronSubmitResult(Result):

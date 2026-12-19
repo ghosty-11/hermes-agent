@@ -148,12 +148,14 @@ async def _fire(owner, authority, db, job, *, script=None, agent=False, suppress
     deliveries = effects['_deliver_result']
     counter = owner.home / 'scripts' / f'{script}.count' if script else None
     count = int(counter.read_text()) if counter and counter.exists() else 0
+    # no_agent bypasses admission; a script job's quiet tick (``wakeAgent=false``) stops before it.
+    unadmitted = job.get('no_agent') or script == 'gate'
     _make_due(job['id'])
     assert await asyncio.to_thread(scheduler.tick, verbose=False) == 1
     await _settled(authority)
     after = _counts(owner.home, db)
     delta = {key: after[key] - before[key] for key in after}
-    assert delta == (_NOTHING if job.get('no_agent') else _ENDED), delta
+    assert delta == (_NOTHING if unadmitted else _ENDED), delta
     assert jobs.get_job(job['id'])['last_status'] == 'ok'
     for name in ('save_job_output', 'mark_job_run'):
         assert owner.effects[name].call_count == effects[name] + 1
@@ -166,7 +168,7 @@ async def _fire(owner, authority, db, job, *, script=None, agent=False, suppress
     if suppressed:
         assert owner.effects['_deliver_result'].call_count == deliveries
     new = [r for r in _admissions(db) if r['admission_id'] not in prior]
-    assert len(new) == (0 if job.get('no_agent') else 1)
+    assert len(new) == (0 if unadmitted else 1)
     if not new:
         return None
     row = new[0]
@@ -264,20 +266,23 @@ def test_stalled_suppressed_end_releases_dispatch_guard(owner, monkeypatch):
             finally:
                 finished.set()
 
-        monkeypatch.setattr(db.sessions, 'end', stalled)
-        monkeypatch.setattr(scheduler, '_cron_cleanup_timeout_seconds', lambda: 0.02)
         try:
-            _make_due(jobs['gate']['id'])
+            # The first monitor read wakes the agent; the second is suppressed and admitted.
+            await _fire(owner, authority, db, jobs['monitor'], script='monitor', agent=True)
+            calls.clear()
+            monkeypatch.setattr(db.sessions, 'end', stalled)
+            monkeypatch.setattr(scheduler, '_cron_cleanup_timeout_seconds', lambda: 0.02)
+            _make_due(jobs['monitor']['id'])
             start = time.monotonic()
             assert await asyncio.to_thread(scheduler.tick, verbose=False) == 1
             assert time.monotonic() - start < 2
             await _settled(authority)
             assert entered.is_set() and len(calls) == 1
-            assert jobs['gate']['id'] not in scheduler.get_running_job_ids()
+            assert jobs['monitor']['id'] not in scheduler.get_running_job_ids()
             release.set()
             assert await asyncio.to_thread(finished.wait, 2)
             assert _counts(owner.home, db)['open_sessions'] == 0
-            await _fire(owner, authority, db, jobs['gate'], script='gate', suppressed=True)
+            await _fire(owner, authority, db, jobs['monitor'], script='monitor', suppressed=True)
             assert len(calls) == 2
         finally:
             release.set()
@@ -295,13 +300,15 @@ def test_settled_suppressed_fire_can_be_pruned_with_exact_retry_tombstone(owner)
     async def probe():
         _, authority, db = await _serve(owner.home)
         try:
-            row = await _fire(owner, authority, db, jobs['gate'], script='gate', suppressed=True)
+            await _fire(owner, authority, db, jobs['monitor'], script='monitor', agent=True)
+            requests = len(owner.server.requests)
+            row = await _fire(owner, authority, db, jobs['monitor'], script='monitor', suppressed=True)
             row = admission_row(db.admissions.get(admission_id=row['admission_id']))
             sid = row['target_session_id']
             result = admission_result(db, row['admission_id'])
             assert raw_holder(db)._execute_write(lambda conn: conn.execute('PRAGMA foreign_keys').fetchone()[0]) == 1
             assert (await asyncio.to_thread(db.maintenance.prune_sessions, older_than_days=None,
-                                           media_root=str(owner.home / 'media'))).count == 1
+                                           media_root=str(owner.home / 'media'))).count == 2
             assert db.sessions.get(sid) is None
             assert _counts(owner.home, db) == _NOTHING
             with raw_holder(db)._read_ctx() as conn:
@@ -313,8 +320,8 @@ def test_settled_suppressed_fire_can_be_pruned_with_exact_retry_tombstone(owner)
             assert retained['result']['cron_result'] == result['result']['cron_result']
             assert retained['result']['messages'] == []
             assert retained['usage'] == result['usage']
-            assert (owner.home / 'scripts' / 'gate.count').read_text() == '1'
-            assert owner.server.requests == []
+            assert (owner.home / 'scripts' / 'monitor.count').read_text() == '2'
+            assert len(owner.server.requests) == requests
         finally:
             _stop(authority, db)
 

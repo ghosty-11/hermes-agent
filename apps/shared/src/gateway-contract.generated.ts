@@ -5333,6 +5333,7 @@ export interface CronRunParams {
   job_id: string
   request_id: string
   extra_prompt: string | null
+  prerun_script?: (boolean | string)[] | null
 }
 export interface CronSubmitResult {
   session_id: string

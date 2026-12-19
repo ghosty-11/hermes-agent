@@ -2106,6 +2106,7 @@ _RunResult = tuple[bool, str, str, Optional[str]]
 
 def _prepare_job_prompt(
     job: dict, job_id: str, job_name: str, extra_prompt: Optional[str], cancel_event,
+    prerun_script: Optional[tuple] = None,
 ) -> tuple[Optional[_RunResult], Optional[str]]:
     """Run every pre-agent gate and build the prompt. Returns ``(early_result, prompt)``: an early
     result short-circuits ``run_job`` (no_agent job, empty payload, monitor gate, wake gate,
@@ -2142,15 +2143,17 @@ def _prepare_job_prompt(
     # returned without reaching the finally that closes it, relying on GC to release the handle. Init now
     # happens inside the main try, right before the agent is constructed — after every early-return path
     # (#96290).
-    prerun_script = None
+    # ``prerun_script`` supplied by the caller (``run_job``'s pre-admission wake gate) is the one
+    # script result of this fire: it is reused, never re-run.
     script_path = job.get("script")
     if script_path:
-        prerun_script = _run_job_script_with_claim_heartbeat(
-            job,
-            script_path,
-            workdir=_resolve_job_workdir(job, job_id),
-            cancel_event=cancel_event,
-        )
+        if prerun_script is None:
+            prerun_script = _run_job_script_with_claim_heartbeat(
+                job,
+                script_path,
+                workdir=_resolve_job_workdir(job, job_id),
+                cancel_event=cancel_event,
+            )
         _ran_ok, _script_output = prerun_script
         if _ran_ok and not _parse_wake_gate(_script_output):
             logger.info("Job '%s' (ID: %s): wakeAgent=false, skipping agent run", job_name, job_id)
@@ -2421,7 +2424,7 @@ class _FireAudit:
 def run_job(
     job: dict, *, defer_agent_teardown: Optional[list] = None,
     extra_prompt: Optional[str] = None, cancel_event: Optional[_CancelEventLike] = None,
-    execution_id: Optional[str] = None, live_adapters=None,
+    execution_id: Optional[str] = None, live_adapters=None, prerun_script: Optional[tuple] = None,
 ) -> tuple[bool, str, str, Optional[str]]:
     """Execute a single cron job. Returns (success, full_output_doc, final_response, error).
     ``defer_agent_teardown``: if a list, the live agent is appended instead of torn down; the caller
@@ -2444,8 +2447,48 @@ def run_job(
         owner_execution = None
     from cron.scheduler_authority import job_executes_in_gateway, run_canonical_job
     if job_executes_in_gateway(job) and owner_execution is None:
+        from cron.scheduler_authority import journal_path
+        from gateway.session_cron import MAX_PRERUN_SCRIPT_OUTPUT_CHARS
+        job_id = job["id"]
+        job_name = str(job.get("name") or job.get("prompt") or job_id or "cron job")
+        request_id = execution_id or job.get("execution_id")
+        # A retry of an admitted fire (its journal exists) observes that admission: the journaled
+        # script result stands and the script never runs a second time.
+        admitted = bool(request_id) and journal_path(job_id, request_id).exists()
+        if job.get("script") and prerun_script is None and not admitted:
+            # Wake gate before canonical admission: a quiet tick (``wakeAgent=false``) must not
+            # commit a session row. The script result rides the admission so the owner reuses it.
+            if not job.get("no_agent"):
+                from hermes_cli.config import InvalidUserConfigError, require_parseable_user_config
+
+                try:
+                    require_parseable_user_config()
+                except InvalidUserConfigError as exc:
+                    logger.error("Job '%s': refusing to run — %s", job_id, exc)
+                    return False, f"# Cron Job: {job_name}\n\nError: {exc}\n", "", str(exc)
+            prerun_script = _run_job_script_with_claim_heartbeat(
+                job, job["script"], workdir=_resolve_job_workdir(job, job_id), cancel_event=cancel_event,
+            )
+            if cancel_event is not None and cancel_event.is_set() and not prerun_script[0]:
+                return (False, f"# Cron Job: {job_name} (CANCELLED)\n\n{prerun_script[1]}\n", "",
+                        prerun_script[1])
+            if prerun_script[0] and not _parse_wake_gate(prerun_script[1]):
+                logger.info("Job '%s' (ID: %s): wakeAgent=false, skipping agent run", job_name, job_id)
+                note_cron_skipped(job)
+                silent_doc = (
+                    f"# Cron Job: {job_name}\n\n"
+                    f"**Job ID:** {job_id}\n"
+                    f"**Run Time:** {_hermes_now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+                    "Script gate returned `wakeAgent=false` — agent skipped.\n"
+                )
+                return True, silent_doc, SILENT_MARKER, None
+        if prerun_script is not None and len(prerun_script[1]) > MAX_PRERUN_SCRIPT_OUTPUT_CHARS:
+            marker = "\n...[truncated]\n"
+            prerun_script = (prerun_script[0],
+                             prerun_script[1][:MAX_PRERUN_SCRIPT_OUTPUT_CHARS - len(marker)] + marker)
+        gate = {} if prerun_script is None else {"prerun_script": prerun_script}
         return run_canonical_job(job, extra_prompt=extra_prompt, cancel_event=cancel_event,
-                                 execution_id=execution_id)
+                                 execution_id=execution_id, **gate)
     job_id = job["id"]
     job_name = str(job.get("name") or job.get("prompt") or job_id or "cron job")
 
@@ -2458,7 +2501,10 @@ def run_job(
     result, _worker_state = {}, {}  # result outlives the try: a turn failed after it returned keeps its usage
     scope = None
     try:
-        early, prompt = _prepare_job_prompt(job, job_id, job_name, extra_prompt, cancel_event)
+        early, prompt = (_prepare_job_prompt(job, job_id, job_name, extra_prompt, cancel_event)
+                         if prerun_script is None else
+                         _prepare_job_prompt(job, job_id, job_name, extra_prompt, cancel_event,
+                                             prerun_script=prerun_script))
         if early is not None:
             return early
         prompt_text = prompt or ""

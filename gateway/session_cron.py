@@ -103,6 +103,21 @@ def _actor(authority, actor):
     return SessionActor(CRON_PRINCIPAL_ID, authority.profile_id, actor.capabilities, actor.transport_id)
 
 
+_BASE_PARAMS = {'job_id', 'request_id', 'extra_prompt'}
+# A script's stdout rides the admission journal, the RPC frame and the frozen request: bound it.
+MAX_PRERUN_SCRIPT_OUTPUT_CHARS = 256 * 1024
+
+
+def _valid_prerun_script(params):
+    """Whether *params* carries a well-formed optional ``prerun_script`` ``[ran_ok, output]`` pair
+    (the wake-gate result the firer already computed, reused so the script never runs twice)."""
+    if 'prerun_script' not in params:
+        return True
+    ps = params['prerun_script']
+    return (isinstance(ps, (list, tuple)) and len(ps) == 2 and isinstance(ps[0], bool)
+            and isinstance(ps[1], str) and len(ps[1]) <= MAX_PRERUN_SCRIPT_OUTPUT_CHARS)
+
+
 def _create(authority, actor, params):
     from cron.jobs import get_job
     from persistence.authority.bindings import local_session_id
@@ -114,7 +129,7 @@ def _create(authority, actor, params):
     from gateway.session import SessionSource, SessionEntry
     from gateway.session_lifecycle import _now
 
-    if set(params) != {'job_id', 'request_id', 'extra_prompt'}:
+    if set(params) not in (_BASE_PARAMS, _BASE_PARAMS | {'prerun_script'}) or not _valid_prerun_script(params):
         raise AuthorityRefusal('invalid_params')
     jid, request_id, extra = params['job_id'], params['request_id'], params['extra_prompt']
     if (not isinstance(jid, str) or not jid or not isinstance(request_id, str)
@@ -139,7 +154,9 @@ def _create(authority, actor, params):
         launch['cwd'] = job['workdir']
     policy = build_policy(launch, config, private_secrets=private)
     policy = replace(policy, source='cron', platform='cron', model=_load_cron_job_config(job, jid, job.get('name') or jid).model,
-                     request_json=json.dumps({'cron_job': job, 'extra_prompt': extra, 'request_id': request_id}))
+                     request_json=json.dumps({'cron_job': job, 'extra_prompt': extra, 'request_id': request_id,
+                                              **({'prerun_script': list(params['prerun_script'])}
+                                                 if 'prerun_script' in params else {})}))
     policy = bind_launch_key(authority, sid, policy, None, config_secrets=private)
     from gateway.session_local_recovery import local_source
     source = local_source(authority, sid, actor.subject)
@@ -171,7 +188,8 @@ async def operation(authority, name, params, actor=None):
     # (CronExecutionUnknown pauses the job) on every restart that overlaps a cron run.
     if name == 'recover':
         from persistence.authority.bindings import local_session_id
-        if (set(params) != {'job_id', 'request_id', 'extra_prompt'}
+        if (set(params) not in (_BASE_PARAMS, _BASE_PARAMS | {'prerun_script'})
+                or not _valid_prerun_script(params)
                 or any(not isinstance(params[k], str) or not params[k] for k in ('job_id', 'request_id'))
                 or (params['extra_prompt'] is not None and not isinstance(params['extra_prompt'], str))):
             raise AuthorityRefusal('invalid_params')
@@ -189,7 +207,9 @@ async def operation(authority, name, params, actor=None):
         from gateway.session_local_recovery import local_adapter_map
         policy = local_adapter_map(authority)[Platform.LOCAL].policies[sid]
         frozen = json.loads(policy.request_json)
-        if frozen['extra_prompt'] != params['extra_prompt']:
+        if (frozen['extra_prompt'] != params['extra_prompt']
+                # A 3-key recover (the legacy shape) matches whatever script result was admitted.
+                or ('prerun_script' in params and frozen.get('prerun_script') != list(params['prerun_script']))):
             raise AuthorityRefusal('admission_conflict')
         state['job'] = frozen['cron_job']
         # The receipt a firer whose submit answer was lost polls, exactly as if it had arrived.
@@ -357,8 +377,10 @@ async def execute(authority, ref, row, policy):
             # The forwarded ``cron.cancel`` carries no reason, so the operator's marker is read here
             # first: a stopped agent run reports "cancelled on request", not a lost fire claim.
             stop = _CombinedCancelEvent(CancelRequest(execution_id), cancel)
+            prerun = tuple(data['prerun_script']) if data.get('prerun_script') is not None else None
             result = await asyncio.to_thread(_run_identified, run_job, job, execution_id,
-                                             extra_prompt=data['extra_prompt'], cancel_event=stop)
+                                             extra_prompt=data['extra_prompt'], cancel_event=stop,
+                                             prerun_script=prerun)
         # run_job stamps run-side verdicts on ITS job copy (quota hold, unreachable model); the
         # firing scheduler's bookkeeping reads them off its own dict, so they ride the result.
         flags = {key: job[key] for key in RUN_JOB_FLAGS if key in job}
