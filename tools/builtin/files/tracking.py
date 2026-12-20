@@ -77,6 +77,7 @@ _READ_COVERAGE_CAP = 1000
 _NOT_FOUND_CAP = 500
 _NOT_FOUND_TTL_SECONDS = 60.0
 _READ_COVERAGE_RANGES_CAP = 256
+_READ_BINGE_WARN_CHARS = 32_768
 
 
 def _task_data(task_id: str) -> dict:
@@ -85,7 +86,7 @@ def _task_data(task_id: str) -> dict:
         task_id,
         {"last_key": None, "consecutive": 0, "read_history": set()},
     )
-    for key in ("dedup", "dedup_hits", "read_coverage"):
+    for key in ("dedup", "dedup_hits", "read_coverage", "gen_coverage", "gen_total_lines"):
         task_data.setdefault(key, {})
     task_data.setdefault("dedup_generation_reads", set())
     return task_data
@@ -120,6 +121,8 @@ def _cap_read_tracker_data(task_data: dict) -> None:
         ("dedup_hits", _DEDUP_CAP),
         ("dedup_generation_reads", _DEDUP_CAP),
         ("read_coverage", _READ_COVERAGE_CAP),
+        ("gen_coverage", _READ_COVERAGE_CAP),
+        ("gen_total_lines", _READ_COVERAGE_CAP),
         ("not_found", _NOT_FOUND_CAP),
     ):
         container = task_data.get(key)
@@ -241,6 +244,10 @@ def reset_file_dedup(task_id: str | None = None):
         for task_data in targets:
             if "dedup_hits" in task_data:
                 task_data["dedup_hits"].clear()
+            if "gen_coverage" in task_data:
+                task_data["gen_coverage"].clear()
+            if "gen_total_lines" in task_data:
+                task_data["gen_total_lines"].clear()
             task_data.setdefault("dedup_generation_reads", set()).clear()
 
     file_state.get_ledger().drop_views_matching(_view_metadata_drifted, task_id=task_id)
@@ -253,9 +260,8 @@ def notify_other_tool_call(task_id: str = "default"):
         if task_data:
             task_data["last_key"] = None
             task_data["consecutive"] = 0
-            for key in ("dedup_hits", "not_found"):
-                if task_data.get(key):
-                    task_data[key].clear()
+            if task_data.get("not_found"):
+                task_data["not_found"].clear()
 
 
 def _invalidate_dedup_for_path(filepath: str, task_id: str) -> None:
@@ -271,6 +277,16 @@ def _invalidate_dedup_for_path(filepath: str, task_id: str) -> None:
         if dedup:
             for k in [k for k in dedup if k[0] == resolved]:
                 del dedup[k]
+        dedup_hits = task_data.get("dedup_hits")
+        if dedup_hits:
+            for k in [k for k in dedup_hits if k and k[0] == resolved]:
+                del dedup_hits[k]
+        gen_cov = task_data.get("gen_coverage")
+        if gen_cov:
+            gen_cov.pop(resolved, None)
+        gen_total = task_data.get("gen_total_lines")
+        if gen_total:
+            gen_total.pop(resolved, None)
         _pop_not_found("read", resolved, task_id)
         _pop_not_found("search", resolved, task_id)
 
@@ -347,6 +363,99 @@ def _note_read_coverage(
         and merged[0][1] >= total_lines
     )
     return complete, bool(entry["redacted"])
+
+
+def _note_gen_coverage(
+    task_data: dict,
+    resolved: str,
+    version: tuple,
+    start: int,
+    end: int,
+    inline_chars: int,
+    total_lines: int | None = None,
+) -> int:
+    """Merge served range ``[start, end]`` and accumulate inline chars in the current
+    compaction generation for *resolved* at *version*.
+
+    Stores ``resolved -> (version, merged_ranges, cumulative_inline_chars)`` in
+    ``task_data["gen_coverage"]``. Returns updated ``cumulative_inline_chars``.
+    Lock must be held.
+    """
+    gen_cov = task_data.setdefault("gen_coverage", {})
+    existing = gen_cov.get(resolved)
+    if existing is None or existing[0] != version or len(existing[1]) > _READ_COVERAGE_RANGES_CAP:
+        if existing is not None and existing[0] != version:
+            dedup_hits = task_data.get("dedup_hits")
+            if dedup_hits:
+                for k in [k for k in dedup_hits if k and k[0] == resolved]:
+                    del dedup_hits[k]
+            gen_total = task_data.get("gen_total_lines")
+            if gen_total:
+                gen_total.pop(resolved, None)
+        prev_ranges: list[tuple[int, int]] = []
+        prev_chars = 0
+    else:
+        _, prev_ranges, prev_chars = existing
+    merged: list[tuple[int, int]] = []
+    for s, e in sorted(list(prev_ranges) + [(start, end)]):
+        if merged and s <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    new_chars = prev_chars + max(0, inline_chars)
+    gen_cov[resolved] = (version, merged, new_chars)
+    if isinstance(total_lines, int) and total_lines >= 0:
+        task_data.setdefault("gen_total_lines", {})[resolved] = total_lines
+    return new_chars
+
+
+def _find_gen_coverage(
+    task_data: dict,
+    resolved: str,
+    version: tuple | None,
+    start: int,
+    end: int,
+    *,
+    total_lines: int | None = None,
+) -> tuple[tuple[int, int], int | None] | None:
+    """Return ``((cov_start, cov_end), known_total_lines)`` when ``[start, end]`` lies
+    entirely inside an already-served interval in ``gen_coverage`` at *version*."""
+    if version is None:
+        return None
+    with _read_tracker_lock:
+        entry = (task_data.get("gen_coverage") or {}).get(resolved)
+        if entry is None or entry[0] != version:
+            return None
+        known_total = total_lines if isinstance(total_lines, int) else (
+            (task_data.get("gen_total_lines") or {}).get(resolved)
+        )
+        eff_end = min(end, known_total) if (isinstance(known_total, int) and known_total > 0) else end
+        if eff_end < start:
+            return None
+        for s, e in entry[1]:
+            if s <= start and eff_end <= e:
+                return (s, e), known_total
+    return None
+
+
+def _covering_range_for_line(
+    task_data: dict,
+    resolved: str,
+    version: tuple | None,
+    line: int,
+) -> tuple[tuple[int, int], int | None] | None:
+    """Return ``((cov_start, cov_end), known_total_lines)`` containing *line* if present."""
+    if version is None:
+        return None
+    with _read_tracker_lock:
+        entry = (task_data.get("gen_coverage") or {}).get(resolved)
+        if entry is None or entry[0] != version:
+            return None
+        known_total = (task_data.get("gen_total_lines") or {}).get(resolved)
+        for s, e in entry[1]:
+            if s <= line <= e:
+                return (s, e), known_total
+    return None
 
 
 def _mark_verification_stale(

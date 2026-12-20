@@ -301,7 +301,7 @@ def _has_bom(text: Optional[str]) -> bool:
 # ---------------------------------------------------------------------------
 
 DEFAULT_READ_OFFSET = 1
-DEFAULT_READ_LIMIT = 2000
+DEFAULT_READ_LIMIT = 200
 DEFAULT_SEARCH_OFFSET = 0
 DEFAULT_SEARCH_LIMIT = 50
 

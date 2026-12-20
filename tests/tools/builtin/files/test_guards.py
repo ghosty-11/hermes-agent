@@ -63,6 +63,7 @@ class LiveWriteGuardMachine(RuleBasedStateMachine):
     @rule(task=tasks)
     def read_full(self, task: str) -> None:
         file_tools_read_tracking.notify_other_tool_call(task)
+        file_tools_read_tracking.reset_file_dedup(task)
         r = _j(read_file_tool(str(self.target), task_id=task))
         assert not r.get("error"), r
         self.baseline[task] = self.version
@@ -70,6 +71,7 @@ class LiveWriteGuardMachine(RuleBasedStateMachine):
     @rule(task=tasks)
     def read_partial(self, task: str) -> None:
         file_tools_read_tracking.notify_other_tool_call(task)
+        file_tools_read_tracking.reset_file_dedup(task)
         r = _j(read_file_tool(str(self.target), offset=1, limit=1, task_id=task))
         assert not r.get("error"), r
         # A partial reread of the version a complete read saw keeps that baseline; otherwise none.
@@ -380,7 +382,13 @@ def test_atomic_write_surrogates_eol_bom_verification_and_input_validation(tmp_p
     big = tmp_path / "large.py"
     big_lines = [f"x_{i} = '{'a' * 40}'\n" for i in range(800)]
     big.write_text("".join(big_lines), encoding="utf-8")
-    assert not _j(read_file_tool(str(big), task_id="thint")).get("error")
+    next_off = 1
+    while next_off <= len(big_lines):
+        page = _j(read_file_tool(str(big), offset=next_off, limit=200, task_id="thint"))
+        assert not page.get("error"), page
+        if not page.get("truncated"):
+            break
+        next_off = page["next_offset"]
     big_lines[400] = "x_400 = 'edited'\n"
     r_hint = _j(write_file_tool(str(big), "".join(big_lines), task_id="thint"))
     assert not r_hint.get("error") and r_hint.get("hint")
