@@ -77,7 +77,8 @@ _READ_COVERAGE_CAP = 1000
 _NOT_FOUND_CAP = 500
 _NOT_FOUND_TTL_SECONDS = 60.0
 _READ_COVERAGE_RANGES_CAP = 256
-_READ_BINGE_WARN_CHARS = 32_768
+_READ_BINGE_WARN_BYTES = 32_768
+_READ_BINGE_WARN_CHARS = _READ_BINGE_WARN_BYTES
 
 
 def _task_data(task_id: str) -> dict:
@@ -86,7 +87,7 @@ def _task_data(task_id: str) -> dict:
         task_id,
         {"last_key": None, "consecutive": 0, "read_history": set()},
     )
-    for key in ("dedup", "dedup_hits", "read_coverage", "gen_coverage", "gen_total_lines"):
+    for key in ("dedup", "dedup_hits", "read_coverage", "gen_coverage", "gen_total_lines", "offload_anchors"):
         task_data.setdefault(key, {})
     task_data.setdefault("dedup_generation_reads", set())
     return task_data
@@ -123,6 +124,7 @@ def _cap_read_tracker_data(task_data: dict) -> None:
         ("read_coverage", _READ_COVERAGE_CAP),
         ("gen_coverage", _READ_COVERAGE_CAP),
         ("gen_total_lines", _READ_COVERAGE_CAP),
+        ("offload_anchors", _READ_COVERAGE_CAP),
         ("not_found", _NOT_FOUND_CAP),
     ):
         container = task_data.get(key)
@@ -248,6 +250,8 @@ def reset_file_dedup(task_id: str | None = None):
                 task_data["gen_coverage"].clear()
             if "gen_total_lines" in task_data:
                 task_data["gen_total_lines"].clear()
+            if "offload_anchors" in task_data:
+                task_data["offload_anchors"].clear()
             task_data.setdefault("dedup_generation_reads", set()).clear()
 
     file_state.get_ledger().drop_views_matching(_view_metadata_drifted, task_id=task_id)
@@ -287,6 +291,10 @@ def _invalidate_dedup_for_path(filepath: str, task_id: str) -> None:
         gen_total = task_data.get("gen_total_lines")
         if gen_total:
             gen_total.pop(resolved, None)
+        offload_anchors = task_data.get("offload_anchors")
+        if offload_anchors:
+            for k in [k for k in offload_anchors if k and k[0] == resolved]:
+                del offload_anchors[k]
         _pop_not_found("read", resolved, task_id)
         _pop_not_found("search", resolved, task_id)
 
@@ -392,6 +400,10 @@ def _note_gen_coverage(
             gen_total = task_data.get("gen_total_lines")
             if gen_total:
                 gen_total.pop(resolved, None)
+            offload_anchors = task_data.get("offload_anchors")
+            if offload_anchors:
+                for k in [k for k in offload_anchors if k and k[0] == resolved]:
+                    del offload_anchors[k]
         prev_ranges: list[tuple[int, int]] = []
         prev_chars = 0
     else:

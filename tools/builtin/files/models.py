@@ -5,6 +5,7 @@ behavior — key names, order and omission rules are pinned by tests and read by
 the model.
 """
 
+import json
 import os
 import re
 import stat
@@ -301,7 +302,7 @@ def _has_bom(text: Optional[str]) -> bool:
 # ---------------------------------------------------------------------------
 
 DEFAULT_READ_OFFSET = 1
-DEFAULT_READ_LIMIT = 200
+DEFAULT_READ_LIMIT = 600
 DEFAULT_SEARCH_OFFSET = 0
 DEFAULT_SEARCH_LIMIT = 50
 
@@ -387,29 +388,61 @@ def _dir_row(item: dict) -> str:
 
 def directory_listing(path: str, *, structured: bool, max_chars: int | None = None) -> dict:
     """``ls -la`` for one directory: dirs first, then by name, capped at ``DIR_LISTING_MAX_ENTRIES``
-    and, when given, at ``max_chars`` in whole rows (the model's read budget).
+    and, when given (and not programmatic), at ``max_chars`` UTF-8 JSON wire bytes in whole rows.
     ``structured`` (a cell's read) adds the same shown entries as a list of dicts."""
+    from tools.builtin.files.tracking import is_programmatic_read
+    wire_budget = None if is_programmatic_read() else max_chars
     with os.scandir(path) as it:
         items = [e for e in map(_dir_entry, it) if e is not None]
     items.sort(key=lambda e: (e["type"] != "dir", e["name"]))
     shown = items[:DIR_LISTING_MAX_ENTRIES]
     dirs = sum(1 for e in items if e["type"] == "dir")
     header = f"{path}: {len(items)} entries ({dirs} dirs, {len(items) - dirs} other). size  mtime  name"
-    rows, used = [header], len(header)
+    rows = [header]
+    if wire_budget is not None:
+        probe = {
+            "path": path,
+            "is_directory": True,
+            "total_entries": len(items),
+            "content": header,
+            "truncated": True,
+            "hint": (f"Showing {len(shown)} of {len(items)} entries. Use search_files with "
+                     "target='files' and a glob to narrow it."),
+        }
+        used = len(json.dumps(probe, ensure_ascii=False).encode("utf-8", errors="replace"))
+    else:
+        used = 0
     for item in shown:
         row = _dir_row(item)
-        used += 1 + len(row)
-        if max_chars is not None and used > max_chars:
-            shown = shown[:len(rows) - 1]
-            break
+        if wire_budget is not None:
+            row_wire = len(json.dumps("\n" + row, ensure_ascii=False).encode("utf-8", errors="replace")) - 2
+            if used + row_wire > wire_budget:
+                shown = shown[:len(rows) - 1]
+                break
+            used += row_wire
         rows.append(row)
-    result = {"path": path, "is_directory": True, "total_entries": len(items), "content": "\n".join(rows)}
-    if len(items) > len(shown):
-        result["truncated"] = True
-        result["hint"] = (f"Showing {len(shown)} of {len(items)} entries. Use search_files with "
-                          "target='files' and a glob to narrow it.")
-    if structured:
-        result["entries"] = shown
+
+    def _assemble() -> dict:
+        res: dict[str, Any] = {
+            "path": path,
+            "is_directory": True,
+            "total_entries": len(items),
+            "content": "\n".join(rows),
+        }
+        if len(items) > len(shown):
+            res["truncated"] = True
+            res["hint"] = (f"Showing {len(shown)} of {len(items)} entries. Use search_files with "
+                           "target='files' and a glob to narrow it.")
+        if structured:
+            res["entries"] = shown
+        return res
+
+    result = _assemble()
+    while (wire_budget is not None and len(rows) > 1
+           and len(json.dumps(result, ensure_ascii=False).encode("utf-8", errors="replace")) > wire_budget):
+        rows.pop()
+        shown = shown[:len(rows) - 1]
+        result = _assemble()
     return result
 
 

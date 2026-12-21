@@ -1018,10 +1018,10 @@ context_file_read_timeout: 5.0
 
 ## File Read Safety
 
-Controls how much content a single `read_file` call can return. Reads that exceed the limit return a compact preview with `offload_path` and a `next_offset` continuation hint. This prevents a single read of a minified JS bundle or large data file from flooding the context window.
+Controls the maximum UTF-8 JSON wire payload (in bytes) a single `read_file` call can return (alongside the 600-line default pagination window). Reads whose serialized JSON exceeds the ceiling return a compact preview with `offload_path` and a `next_offset` continuation hint. This prevents a single read of a minified JS bundle, multi-byte UTF-8 payload, or large data file from flooding the context window.
 
 ```yaml
-file_read_max_chars: 16384  # default — ~4-5K tokens
+file_read_max_chars: 16384  # default UTF-8 JSON wire-byte ceiling — ~4-5K tokens
 ```
 
 Raise it if you're on a model with a large context window and frequently read big files. Lower it for small-context models to keep reads efficient:

@@ -510,8 +510,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Seconds to wait for a single context file read before skipping it with a warning. Guards startup
     # against network-backed filesystems (iCloud Drive, OneDrive, NFS) that can block a cold read.
     "context_file_read_timeout": 5.0,
-    # Max chars per read_file call before preview-plus-path offload with next_offset guidance.
-    # 16,384 chars ≈ 4–5K tokens.
+    # Max UTF-8 JSON wire bytes per read_file call (serialized JSON result ceiling) before
+    # preview-plus-path offload with next_offset guidance. 16,384 UTF-8 bytes ≈ 4–5K tokens.
     "file_read_max_chars": 16384,
     # Seconds the first agent build waits for background MCP discovery before snapshotting its tool
     # list. Returns the instant discovery completes (no MCP servers → ~0s); the bound only bites
