@@ -294,10 +294,33 @@ def _parse_tags(tags_value) -> list[str]:
     return [t.strip().strip("\"'") for t in tags_value.split(",") if t.strip()]
 
 
+def _normalize_disabled_names(values: Any) -> set[str]:
+    """Normalize disabled-skill config values (list, JSON-array string, or scalar) to lowercase names."""
+    from agent.skill_utils import parse_config_string_list
+    return {item.strip().lower() for item in parse_config_string_list(values) if item.strip()}
+
+
+def _is_catalog_entry_disabled(entry: dict[str, Any], disabled_lower: set[str]) -> bool:
+    """Match disabled entries case-insensitively against declared name, load_name, and directory name.
+
+    Provides exact-case three-surface parity with ``agent.prompt_builder.build_skills_system_prompt``
+    (which checks both directory name ``skill_name`` and ``is_disabled_entry``) and additionally
+    normalizes case within ``tools.skills_tool``.
+    """
+    if not disabled_lower:
+        return False
+    candidates = {
+        str(entry["name"]),
+        str(entry.get("load_name") or ""),
+        Path(entry["path"]).parent.name,
+    }
+    return any(c.strip().lower() in disabled_lower for c in candidates if c and c.strip())
+
+
 def _is_skill_disabled(*names: str, platform: str | None = None) -> bool:
-    """Any of *names* disabled in config (one config load)? Platform precedence: explicit arg,
-    ``HERMES_PLATFORM``, session ``HERMES_SESSION_PLATFORM``. A globally-disabled skill stays disabled on every platform
-    (keep in sync with agent.skill_utils.get_disabled_skill_names)."""
+    """Any of *names* disabled in config (one config load, case-insensitive)? Platform precedence:
+    explicit arg, ``HERMES_PLATFORM``, session ``HERMES_SESSION_PLATFORM``. A globally-disabled skill
+    stays disabled on every platform (keep in sync with agent.skill_utils.get_disabled_skill_names)."""
     try:
         from hermes_cli.config import load_config
         skills_cfg = load_config().get("skills", {})
@@ -306,11 +329,12 @@ def _is_skill_disabled(*names: str, platform: str | None = None) -> bool:
             with suppress(Exception):
                 from gateway.session_context import get_session_env
                 resolved_platform = get_session_env("HERMES_SESSION_PLATFORM") or ""
-        platform_disabled = None
+        disabled = _normalize_disabled_names(skills_cfg.get("disabled", []))
         if resolved_platform:
             platform_disabled = cfg_get(skills_cfg, "platform_disabled", resolved_platform)
-        disabled = skills_cfg.get("disabled", [])
-        return any((platform_disabled is not None and n in platform_disabled) or n in disabled for n in names)
+            if platform_disabled is not None:
+                disabled |= _normalize_disabled_names(platform_disabled)
+        return any(str(n).strip().lower() in disabled for n in names if n is not None and str(n).strip())
     except Exception:
         return False
 
@@ -331,9 +355,10 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
     Resolution runs over ALL files first — skill_view ignores platform/disabled gates when
     collecting candidates, so it asks for hidden rows too."""
     from agent.skill_utils import (
-        TIER_PROJECT, is_disabled_entry, iter_project_skill_files, iter_skill_index_files, resolve_skill_catalog)
+        TIER_PROJECT, iter_project_skill_files, iter_skill_index_files, resolve_skill_catalog)
     cache_key = ("with_disabled" if skip_disabled else "filtered", include_hidden)
     disabled = set() if skip_disabled else _get_disabled_skill_names()
+    disabled_lower = {d.strip().lower() for d in disabled if d and str(d).strip()}
     roots, _ = skill_search_dirs()
     signature = _skills_scan_signature([d for _t, d in roots], disabled)
     now = time.monotonic()
@@ -391,7 +416,7 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
                                                   and skill_matches_environment(frontmatter)
                                                   and skill_matches_apps(frontmatter))})
     skills = [s for s in resolve_skill_catalog(scanned)
-              if (s.pop("visible") or include_hidden) and not is_disabled_entry(s, disabled)]
+              if (s.pop("visible") or include_hidden) and not _is_catalog_entry_disabled(s, disabled_lower)]
     # Keyed by the signature computed BEFORE the scan: a write racing the scan changes the
     # signature, so the next call re-scans instead of serving a torn result.
     _SKILLS_CACHE[cache_key] = (signature, now, skills)
@@ -792,12 +817,16 @@ def skill_view(
         frontmatter = _safe_frontmatter(content=content)
         if not skill_matches_platform(frontmatter):
             return _fail(f"Skill '{name}' is not supported on this platform.", readiness_status=SkillReadinessStatus.UNSUPPORTED.value)
-        resolved_name = frontmatter.get("name", skill_md.parent.name)
-        # Disabled by declared name, or by the exact path that IS this copy's load name (a same-tier
-        # duplicate's row) — whatever alias reached it; an unrelated copy at that path elsewhere is not.
+        dir_name = skill_dir.name if skill_dir is not None else skill_md.stem
+        resolved_name = str(frontmatter.get("name") or "").strip() or dir_name
+        # Disabled by declared name, directory name (or flat .md stem), or the exact path that IS
+        # this copy's load name (a same-tier duplicate's row) — whatever alias reached it; an
+        # unrelated copy at that path elsewhere is not.
         rel = _owned_relative(skill_dir, skill_md, all_dirs)
-        if _is_skill_disabled(resolved_name, rel) and (_is_skill_disabled(resolved_name) or any(
-                e["path"] == skill_md and e["load_name"] == rel for e in _skill_catalog(skip_disabled=True, include_hidden=True))):
+        if _is_skill_disabled(resolved_name, dir_name, rel) and (
+                _is_skill_disabled(resolved_name, dir_name) or any(
+                    e["path"] == skill_md and e["load_name"] == rel
+                    for e in _skill_catalog(skip_disabled=True, include_hidden=True))):
             return _fail(f"Skill '{resolved_name}' is disabled. Enable it with `hermes skills` or inspect the files directly on disk.")
         if file_path and skill_dir:
             return _serve_skill_file(
