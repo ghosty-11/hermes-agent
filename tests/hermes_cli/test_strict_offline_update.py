@@ -366,6 +366,30 @@ def test_configured_dependency_refusal_reports_native_step(homes, tmp_path, step
     assert not marker.exists()
 
 
+def test_standalone_update_requires_authority_for_skipped_source(homes, tmp_path, monkeypatch):
+    from hermes_cli import _early_recovery, env_loader
+    from hermes_cli.main_install_repair import (
+        ConfiguredDependencyInspectionError, _configured_features_missing_deps,
+    )
+
+    monkeypatch.setattr("sys.argv", ["hermes", "update"])
+    assert _early_recovery._should_skip_external_secret_sources()
+    root, _ = homes
+    marker = tmp_path / "source-must-not-run"
+    _config(root, secrets={"command": {
+        "enabled": True, "command": f"printf invoked > '{marker}'",
+    }})
+    env_loader.load_hermes_dotenv(hermes_home=root)
+    project = _dependency_project(tmp_path)
+    with pytest.raises(ConfiguredDependencyInspectionError) as caught:
+        _configured_features_missing_deps(offline=True, project_root=project)
+    assert caught.value.diagnostic() == {"step": "profile-scope", "profile_index": 0}
+    cause = caught.value.__cause__
+    assert isinstance(cause, RuntimeError)
+    assert str(cause) == f"secret source snapshot is not authoritative for {root}"
+    assert not marker.exists()
+
+
 def test_configured_dependency_diagnostics_leave_online_inspection_best_effort(homes, tmp_path):
     from hermes_cli.main_install_repair import configured_update_extras
 
