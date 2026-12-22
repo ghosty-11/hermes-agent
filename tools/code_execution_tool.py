@@ -65,9 +65,34 @@ def _truncate_stdout_text(stdout_text: str, env: Any = None) -> tuple[str, dict[
     if total <= MAX_STDOUT_BYTES:
         return stdout_bytes.decode("utf-8", errors="replace"), metadata
     head_bytes, tail_bytes = head_tail_split(MAX_STDOUT_BYTES)
-    text = (stdout_bytes[:head_bytes].decode("utf-8", errors="replace")
+    head_slice = stdout_bytes[:head_bytes]
+    # Trim any incomplete trailing UTF-8 sequence from the head cut (max 3 continuation bytes).
+    head_end = len(head_slice)
+    cont = 0
+    while head_end > 0 and cont < 3 and 0x80 <= head_slice[head_end - 1] <= 0xBF:
+        head_end -= 1
+        cont += 1
+    if head_end > 0:
+        lead = head_slice[head_end - 1]
+        need = (2 if 0xC2 <= lead <= 0xDF
+                else 3 if 0xE0 <= lead <= 0xEF
+                else 4 if 0xF0 <= lead <= 0xF4
+                else 0)
+        if need and (len(head_slice) - (head_end - 1)) < need:
+            head_slice = head_slice[:head_end - 1]
+    # Advance the tail cut past any leading UTF-8 continuation bytes (max 3).
+    tail_start = total - tail_bytes
+    tail_skip = 0
+    while tail_start < total and tail_skip < 3 and 0x80 <= stdout_bytes[tail_start] <= 0xBF:
+        tail_start += 1
+        tail_skip += 1
+    tail_slice = stdout_bytes[tail_start:]
+    captured = len(head_slice) + len(tail_slice)
+    metadata["stdout_bytes_captured"] = captured
+    metadata["stdout_bytes_omitted"] = total - captured
+    text = (head_slice.decode("utf-8", errors="replace")
             + truncation_notice(total - captured, total, unit="bytes")
-            + stdout_bytes[-tail_bytes:].decode("utf-8", errors="replace"))
+            + tail_slice.decode("utf-8", errors="replace"))
     metadata["warning"] = ("execute_code stdout was truncated; the script did run, but only "
                            "the captured head/tail output is included. Re-run only with "
                            "narrower output if the omitted data is required.")

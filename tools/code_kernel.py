@@ -418,16 +418,43 @@ class _BoundedBuffer:
         self.lock = threading.Lock()
         self.head, self.omitted = bytearray(), 0
 
+    @staticmethod
+    def _trim_incomplete_utf8(data: bytes) -> bytes:
+        end = len(data)
+        cont = 0
+        while end > 0 and cont < 3 and 0x80 <= data[end - 1] <= 0xBF:
+            end -= 1
+            cont += 1
+        if end > 0:
+            lead = data[end - 1]
+            need = (2 if 0xC2 <= lead <= 0xDF
+                    else 3 if 0xE0 <= lead <= 0xEF
+                    else 4 if 0xF0 <= lead <= 0xF4
+                    else 0)
+            if need and (len(data) - (end - 1)) < need:
+                return data[:end - 1]
+        return data
+
     def append(self, data: bytes, cap: int) -> None:
         with self.lock:
+            if self.omitted:
+                # Already cut: the bytes a trim freed must not re-open the head to a stray fragment.
+                self.omitted += len(data)
+                return
             kept = data[:max(0, cap - len(self.head))]
+            if len(kept) < len(data):
+                # The cap cut inside this chunk: never keep a partial codepoint.
+                kept = self._trim_incomplete_utf8(kept)
             self.head += kept
             self.omitted += len(data) - len(kept)
 
     def drain(self) -> str:
         with self.lock:
-            head, omitted = self.head, self.omitted
+            head, omitted = bytes(self.head), self.omitted
             self.head, self.omitted = bytearray(), 0
+        if omitted:
+            # A cut can also split a codepoint across two chunks: drop the partial tail.
+            head = self._trim_incomplete_utf8(head)
         notice = truncation_notice(omitted, omitted + len(head), unit="bytes") if omitted else ""
         return head.decode("utf-8", errors="replace") + notice
 
