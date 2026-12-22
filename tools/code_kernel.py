@@ -347,16 +347,49 @@ class _BoundedBuffer:
     def __init__(self):
         self.chunks: list[bytes] = []
         self.total = 0
+        self._truncated = False
+
+    @staticmethod
+    def _trim_incomplete_utf8(data: bytes) -> bytes:
+        end = len(data)
+        cont = 0
+        while end > 0 and cont < 3 and 0x80 <= data[end - 1] <= 0xBF:
+            end -= 1
+            cont += 1
+        if end > 0:
+            lead = data[end - 1]
+            need = (2 if 0xC2 <= lead <= 0xDF
+                    else 3 if 0xE0 <= lead <= 0xEF
+                    else 4 if 0xF0 <= lead <= 0xF4
+                    else 0)
+            if need and (len(data) - (end - 1)) < need:
+                return data[:end - 1]
+        return data
 
     def append(self, data: bytes, cap: int) -> None:
-        keep = data[: max(0, cap - self.total)]
+        if self._truncated:
+            return
+        remaining = cap - self.total
+        if remaining <= 0:
+            if data:
+                self._truncated = True
+            return
+        if len(data) > remaining:
+            keep = self._trim_incomplete_utf8(data[:remaining])
+            self._truncated = True
+        else:
+            keep = data
         if keep:
             self.chunks.append(keep)
             self.total += len(keep)
 
     def drain(self) -> str:
-        chunks, self.chunks, self.total = self.chunks, [], 0
-        return b"".join(chunks).decode("utf-8", errors="replace")
+        chunks, truncated = self.chunks, self._truncated
+        self.chunks, self.total, self._truncated = [], 0, False
+        raw = b"".join(chunks)
+        if truncated:
+            raw = self._trim_incomplete_utf8(raw)
+        return raw.decode("utf-8", errors="replace")
 
 
 def _kill_process_group(proc) -> None:
