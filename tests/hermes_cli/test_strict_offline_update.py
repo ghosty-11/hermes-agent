@@ -73,8 +73,20 @@ def _selected_site(project):
     return site
 
 
+# The bundled connector the fixtures configure through its credentials alone. Feishu held this
+# role until it left core in v1.0.8 (``hermes_cli/left_core_migration/rows.py::LEFT_CORE``): Teams
+# has the same shape, one SDK extra named after the platform that a credential group needing
+# every one of its values selects, with no ``platforms.<name>`` block required.
+_CONNECTOR = "teams"
+_CONNECTOR_ENV = (
+    "TEAMS_CLIENT_ID=fixture-id\n"
+    "TEAMS_CLIENT_SECRET=fixture-secret\n"
+    "TEAMS_TENANT_ID=fixture-tenant\n"
+)
+
+
 def _dependency_project(tmp_path, extras=(
-    "discord", "feishu", "google", "google-chat", "mcp",
+    "discord", _CONNECTOR, "google", "google-chat", "mcp",
 )):
     project = tmp_path / "checkout"
     project.mkdir(exist_ok=True)
@@ -267,12 +279,12 @@ def test_configured_extras_use_each_home_secret_scope(homes, tmp_path):
     _config(root)
     _config(sibling)
     sibling_env = sibling / ".env"
-    sibling_env.write_text("FEISHU_APP_ID=cli_x\nFEISHU_APP_SECRET=y\n", encoding="utf-8")
-    project = _dependency_project(tmp_path, ("feishu",))
+    sibling_env.write_text(_CONNECTOR_ENV, encoding="utf-8")
+    project = _dependency_project(tmp_path, (_CONNECTOR,))
 
-    assert "feishu" in configured_update_extras(project, strict=True)
+    assert _CONNECTOR in configured_update_extras(project, strict=True)
     sibling_env.write_text("", encoding="utf-8")
-    assert "feishu" not in configured_update_extras(project, strict=True)
+    assert _CONNECTOR not in configured_update_extras(project, strict=True)
 
 
 @pytest.mark.parametrize("inspection_fails", [False, True])
@@ -291,17 +303,19 @@ def test_dependency_inspection_preserves_invoking_authorization_and_secret_scope
     root, sibling = homes
     _config(root, gateway={"allow_all_users": False})
     _config(sibling, gateway={"allow_all_users": True},
-            platforms={"feishu": {"enabled": True}})
-    (root / ".env").write_text("FEISHU_APP_SECRET=invoking-secret\n", encoding="utf-8")
+            platforms={_CONNECTOR: {"enabled": True}})
+    secret = "TEAMS_CLIENT_SECRET"
+    (root / ".env").write_text(f"{secret}=invoking-secret\n", encoding="utf-8")
     (sibling / ".env").write_text(
-        "FEISHU_APP_ID=cli_sibling\nFEISHU_APP_SECRET=sibling-secret\n", encoding="utf-8",
+        f"TEAMS_CLIENT_ID=cli_sibling\n{secret}=sibling-secret\nTEAMS_TENANT_ID=cli_tenant\n",
+        encoding="utf-8",
     )
-    project = _dependency_project(tmp_path, ("feishu",))
+    project = _dependency_project(tmp_path, (_CONNECTOR,))
     monkeypatch.delenv("GATEWAY_ALLOW_ALL_USERS", raising=False)
-    monkeypatch.setenv("FEISHU_APP_SECRET", "invoking-process-secret")
+    monkeypatch.setenv(secret, "invoking-process-secret")
     monkeypatch.setattr(config_loader, "_BRIDGED_ALLOW_ALL_USERS", False)
     before = {key: os.environ.get(key) for key in
-              ("GATEWAY_ALLOW_ALL_USERS", "FEISHU_APP_SECRET", "HERMES_HOME")}
+              ("GATEWAY_ALLOW_ALL_USERS", secret, "HERMES_HOME")}
     token = set_secret_scope(build_profile_secret_scope(root), profile_home=str(root))
     invoking_scope = current_secret_scope()
     try:
@@ -317,12 +331,12 @@ def test_dependency_inspection_preserves_invoking_authorization_and_secret_scope
             with pytest.raises(RuntimeError):
                 configured_update_extras(project, strict=True)
         else:
-            assert "feishu" in configured_update_extras(project, strict=True)
+            assert _CONNECTOR in configured_update_extras(project, strict=True)
         assert {key: os.environ.get(key) for key in before} == before
         assert get_hermes_home() == root
         assert current_secret_scope() is invoking_scope
         assert current_secret_scope_home() == str(root)
-        assert invoking_scope["FEISHU_APP_SECRET"] == "invoking-secret"
+        assert invoking_scope[secret] == "invoking-secret"
     finally:
         reset_secret_scope(token)
         if before["GATEWAY_ALLOW_ALL_USERS"] is None:
@@ -351,12 +365,9 @@ def test_configured_dependency_refusal_reports_native_step(homes, tmp_path, step
     elif step == "configuration":
         (affected / "gateway.json").write_text('["private-fixture-input"]', encoding="utf-8")
     elif step == "platform-requirements":
-        _config(affected, platforms={"feishu": {"enabled": "private-fixture-input"}})
+        _config(affected, platforms={_CONNECTOR: {"enabled": "private-fixture-input"}})
     else:
-        (affected / ".env").write_text(
-            "FEISHU_APP_ID=fixture-app\nFEISHU_APP_SECRET=private-fixture-input\n",
-            encoding="utf-8",
-        )
+        (affected / ".env").write_text(_CONNECTOR_ENV, encoding="utf-8")
 
     with pytest.raises(RuntimeError, match="Cannot inspect configured dependencies for") as caught:
         configured_update_extras(project, strict=True)
@@ -364,6 +375,28 @@ def test_configured_dependency_refusal_reports_native_step(homes, tmp_path, step
     diagnostic = getattr(caught.value, "diagnostic", lambda: None)()
     assert diagnostic == {"step": step, "profile_index": profile_index}
     assert not marker.exists()
+
+
+def test_left_core_connector_selects_no_core_extra_and_is_refused_while_still_enabled(homes, tmp_path):
+    """Feishu left core in v1.0.8 (``hermes_cli/left_core_migration/rows.py``): the feishu plugin owns
+    its SDK, so the offline reader selects no core extra for a home's FEISHU_* credentials, and a home
+    still enabled for the platform is refused where the catalog is resolved instead of skipped."""
+    from hermes_cli.main_install_repair import ConfiguredDependencyInspectionError, configured_update_extras
+
+    root, sibling = homes
+    _config(root)
+    _config(sibling)
+    (sibling / ".env").write_text(
+        "FEISHU_APP_ID=fixture-app\nFEISHU_APP_SECRET=fixture-secret\n", encoding="utf-8",
+    )
+    project = _dependency_project(tmp_path)
+    assert "feishu" not in configured_update_extras(project, strict=True)
+
+    _config(sibling, platforms={"feishu": {"enabled": True}})
+    with pytest.raises(ConfiguredDependencyInspectionError) as caught:
+        configured_update_extras(project, strict=True)
+    assert caught.value.diagnostic() == {"step": "platform-requirements", "profile_index": 1}
+    assert isinstance(caught.value.__cause__, ValueError)
 
 
 def test_standalone_update_requires_authority_for_skipped_source(homes, tmp_path, monkeypatch):
@@ -395,7 +428,7 @@ def test_configured_dependency_diagnostics_leave_online_inspection_best_effort(h
 
     root, sibling = homes
     _config(root)
-    _config(sibling, platforms={"feishu": {"enabled": "not-a-boolean"}})
+    _config(sibling, platforms={_CONNECTOR: {"enabled": "not-a-boolean"}})
     project = _dependency_project(tmp_path, ("mcp",))
     assert configured_update_extras(project) == []
 
@@ -437,8 +470,8 @@ def test_offline_plugin_grandfathering_distinguishes_empty_inventory_from_failed
 
 
 def test_offline_migration_refuses_failed_profile_soul_inspection(homes, monkeypatch):
+    from bots.roster_probe import _PROTOCOL_HEADING
     from hermes_cli import update_cmd
-    from tools.bot_mode_probe import _PROTOCOL_HEADING
 
     root, sibling = homes
     config_path = _config(root, _config_version=40)
@@ -767,13 +800,10 @@ def test_cold_strict_inspection_preserves_all_homes_and_process_state(homes, tmp
         "enabled": True, "command": f"printf invoked > {tmp_path / 'secret-source-ran'}",
     }})
     _config(sibling, mcp_servers={"private": {"command": "never-run"}})
-    (sibling / ".env").write_text(
-        "FEISHU_APP_ID=cli_private\nFEISHU_APP_SECRET=private-test-value\n",
-        encoding="utf-8",
-    )
+    (sibling / ".env").write_text(_CONNECTOR_ENV, encoding="utf-8")
     soul = sibling / "SOUL.md"
     soul.write_text("private, owned soul\n", encoding="utf-8")
-    project = _dependency_project(tmp_path, ("feishu", "mcp"))
+    project = _dependency_project(tmp_path, (_CONNECTOR, "mcp"))
     before_tree = _private_tree_state(root)
     before_env = dict(os.environ)
 
@@ -795,8 +825,8 @@ def test_cold_strict_inspection_preserves_all_homes_and_process_state(homes, tmp
     [
         ("google_chat", {"http_events_url": "https://chat.example.invalid/events"},
          {"google", "google-chat"}),
-        ("wecom_callback", {"corp_id": "corp-test", "corp_secret": "private-test"},
-         {"wecom"}),
+        (_CONNECTOR, {"client_id": "fixture-id", "client_secret": "private-test",
+                      "tenant_id": "fixture-tenant"}, {_CONNECTOR}),
     ],
 )
 def test_sibling_connector_requires_complete_declared_extras(
@@ -807,7 +837,7 @@ def test_sibling_connector_requires_complete_declared_extras(
     root, sibling = homes
     _config(root)
     _config(sibling, platforms={platform: {"enabled": True, "extra": extra_config}})
-    project = _dependency_project(tmp_path, ("google", "google-chat", "wecom"))
+    project = _dependency_project(tmp_path, ("google", "google-chat", _CONNECTOR))
     assert expected <= set(configured_update_extras(project, strict=True))
 
 
@@ -849,10 +879,9 @@ def test_strict_inspection_refuses_unavailable_sibling_env(
     _config(root)
     _config(sibling)
     env = sibling / ".env"
-    env.write_text("FEISHU_APP_ID=cli_private\nFEISHU_APP_SECRET=private-test\n",
-                   encoding="utf-8")
-    project = _dependency_project(tmp_path, ("feishu",))
-    assert "feishu" in configured_update_extras(project, strict=True)
+    env.write_text(_CONNECTOR_ENV, encoding="utf-8")
+    project = _dependency_project(tmp_path, (_CONNECTOR,))
+    assert _CONNECTOR in configured_update_extras(project, strict=True)
     original = env.read_bytes()
     if failure == "dangling":
         env.unlink()
@@ -888,8 +917,8 @@ def test_strict_inspection_accepts_genuinely_absent_sibling_env(homes, tmp_path)
     root, sibling = homes
     _config(root)
     _config(sibling)
-    project = _dependency_project(tmp_path, ("feishu",))
-    assert "feishu" not in configured_update_extras(project, strict=True)
+    project = _dependency_project(tmp_path, (_CONNECTOR,))
+    assert _CONNECTOR not in configured_update_extras(project, strict=True)
     assert not (sibling / ".env").exists()
 
 
@@ -1217,20 +1246,27 @@ def test_google_chat_requires_inbound_credential_groups(homes, tmp_path, credent
         assert not found
 
 
-@pytest.mark.parametrize("credentials", [
-    "FEISHU_APP_ID=fixture-app\n",
-    "FEISHU_APP_SECRET=fixture-secret\n",
-    "FEISHU_APP_ID=fixture-app\nFEISHU_APP_SECRET=fixture-secret\n",
+@pytest.mark.parametrize(("credentials", "complete"), [
+    ("", False),
+    ("TEAMS_CLIENT_ID=fixture-id\n", False),
+    ("TEAMS_CLIENT_SECRET=fixture-secret\n", False),
+    ("TEAMS_TENANT_ID=fixture-tenant\n", False),
+    ("TEAMS_CLIENT_ID=fixture-id\nTEAMS_CLIENT_SECRET=fixture-secret\n", False),
+    ("TEAMS_CLIENT_ID=fixture-id\nTEAMS_TENANT_ID=fixture-tenant\n", False),
+    ("TEAMS_CLIENT_SECRET=fixture-secret\nTEAMS_TENANT_ID=fixture-tenant\n", False),
+    (_CONNECTOR_ENV, True),
 ])
-def test_feishu_credential_group_needs_both_values(homes, tmp_path, credentials):
+def test_connector_credential_group_needs_every_value(homes, tmp_path, credentials, complete):
     from hermes_cli.main_install_repair import configured_update_extras
 
     root, sibling = homes
     _config(root)
     _config(sibling)
     (sibling / ".env").write_text(credentials, encoding="utf-8")
-    assert ("feishu" in configured_update_extras(_dependency_project(tmp_path), strict=True)) is (
-        "FEISHU_APP_ID=" in credentials and "FEISHU_APP_SECRET=" in credentials)
+    found = configured_update_extras(_dependency_project(tmp_path), strict=True)
+    assert (_CONNECTOR in found) is complete
+    if not complete:
+        assert found == []
 
 
 @pytest.mark.parametrize(
@@ -1239,7 +1275,7 @@ def test_feishu_credential_group_needs_both_values(homes, tmp_path, credentials)
         ("cold", "refuse"),
         ("failed", "refuse"),
         ("empty", "empty"),
-        ("feishu", "feishu"),
+        ("connector", _CONNECTOR),
         ("changed", "refuse"),
     ],
 )
@@ -1252,10 +1288,7 @@ def test_external_secret_snapshot_authority_is_per_declaration(
     root, sibling = homes
     _config(root)
     marker = tmp_path / "source-executions"
-    supplied = (
-        "FEISHU_APP_ID=fixture-app\\nFEISHU_APP_SECRET=fixture-secret\\n"
-        if publication in {"feishu", "changed"} else ""
-    )
+    supplied = _CONNECTOR_ENV.replace("\n", "\\n") if publication in {"connector", "changed"} else ""
     result = f"printf '{supplied}'" if publication != "failed" else "exit 9"
     command = f"printf run >> '{marker}'; {result}"
     _config(sibling, secrets={"command": {"enabled": True, "command": command}})
@@ -1267,14 +1300,14 @@ def test_external_secret_snapshot_authority_is_per_declaration(
             assert marker.read_text(encoding="utf-8-sig") == "run"
         if publication == "changed":
             _config(sibling, secrets={"command": {
-                "enabled": True, "command": "printf 'FEISHU_APP_ID=rotated\\n'",
+                "enabled": True, "command": "printf 'TEAMS_CLIENT_ID=rotated\\n'",
             }})
         if expected == "refuse":
             with pytest.raises((OSError, RuntimeError, ValueError)):
                 configured_update_extras(project, strict=True)
         else:
             found = configured_update_extras(project, strict=True)
-            assert ("feishu" in found) is (expected == "feishu")
+            assert (_CONNECTOR in found) is (expected == _CONNECTOR)
             if expected == "empty":
                 assert found == []
         assert (marker.read_text(encoding="utf-8-sig") if marker.exists() else "") == (
@@ -1374,12 +1407,9 @@ def test_env_only_connector_cannot_vanish_from_incomplete_bundled_inventory(
     root, sibling = homes
     _config(root)
     _config(sibling)
-    (sibling / ".env").write_text(
-        "FEISHU_APP_ID=fixture-app\nFEISHU_APP_SECRET=fixture-secret\n",
-        encoding="utf-8",
-    )
+    (sibling / ".env").write_text(_CONNECTOR_ENV, encoding="utf-8")
     project = _dependency_project(tmp_path)
-    plugin = project / "plugins" / "platforms" / "feishu"
+    plugin = project / "plugins" / "platforms" / _CONNECTOR
     manifest = plugin / "plugin.yaml"
     if failure == "missing-kind":
         replacement = manifest.read_text(encoding="utf-8-sig").replace("kind: platform\n", "")
@@ -1547,9 +1577,9 @@ def test_passive_sdk_resolver_combines_genuine_namespace_portions(tmp_path):
 
 
 @pytest.mark.parametrize("policy", [
-    {"preserve_existing": ["FEISHU_APP_ID"]},
+    {"preserve_existing": ["TEAMS_CLIENT_ID"]},
     {"profile_alias": False},
-    {"preserve_existing": ["FEISHU_APP_ID"], "profile_alias": False},
+    {"preserve_existing": ["TEAMS_CLIENT_ID"], "profile_alias": False},
 ])
 @pytest.mark.parametrize("published", [False, True])
 def test_secret_source_policy_is_not_mistaken_for_a_source(
@@ -1564,14 +1594,14 @@ def test_secret_source_policy_is_not_mistaken_for_a_source(
     if published:
         config["command"] = {
             "enabled": True,
-            "command": "printf 'FEISHU_APP_ID=fixture-app\\nFEISHU_APP_SECRET=fixture-secret\\n'",
+            "command": "printf '" + _CONNECTOR_ENV.replace("\n", "\\n") + "'",
         }
     _config(sibling, secrets=config)
     project = _dependency_project(tmp_path)
     try:
         if published:
             env_loader.hydrate_profile_secret_sources(sibling)
-            assert "feishu" in configured_update_extras(project, strict=True)
+            assert _CONNECTOR in configured_update_extras(project, strict=True)
             _config(sibling, secrets={**config, "profile_alias": not policy.get("profile_alias", True)})
             with pytest.raises((OSError, RuntimeError, ValueError)):
                 configured_update_extras(project, strict=True)
@@ -1598,18 +1628,16 @@ def test_runtime_bundled_override_owns_strict_platform_declarations(homes, tmp_p
     root, sibling = homes
     _config(root)
     _config(sibling)
-    (sibling / ".env").write_text(
-        "FEISHU_APP_ID=fixture-app\nFEISHU_APP_SECRET=fixture-secret\n", encoding="utf-8",
-    )
+    (sibling / ".env").write_text(_CONNECTOR_ENV, encoding="utf-8")
     project = _dependency_project(tmp_path)
     bundled = _relocated_platform_manifests(tmp_path)
-    manifest = bundled / "platforms" / "feishu" / "plugin.yaml"
+    manifest = bundled / "platforms" / _CONNECTOR / "plugin.yaml"
     data = yaml.safe_load(manifest.read_text(encoding="utf-8-sig"))
-    data["platform_dependencies"]["feishu"]["extras"] = ["mcp"]
+    data["platform_dependencies"][_CONNECTOR]["extras"] = ["mcp"]
     manifest.write_text(yaml.safe_dump(data), encoding="utf-8")
     monkeypatch.setenv("HERMES_BUNDLED_PLUGINS", str(bundled))
     assert "mcp" in configured_update_extras(project, strict=True)
-    assert "feishu" not in configured_update_extras(project, strict=True)
+    assert _CONNECTOR not in configured_update_extras(project, strict=True)
 
 
 def test_frozen_target_owns_extra_platform_gates(homes, tmp_path, monkeypatch):
@@ -1618,9 +1646,7 @@ def test_frozen_target_owns_extra_platform_gates(homes, tmp_path, monkeypatch):
     root, sibling = homes
     _config(root)
     _config(sibling)
-    (sibling / ".env").write_text(
-        "FEISHU_APP_ID=fixture-app\nFEISHU_APP_SECRET=fixture-secret\n", encoding="utf-8",
-    )
+    (sibling / ".env").write_text(_CONNECTOR_ENV, encoding="utf-8")
     project = _dependency_project(tmp_path)
     with (project / "pyproject.toml").open("a", encoding="utf-8") as stream:
         stream.write(
@@ -1628,9 +1654,9 @@ def test_frozen_target_owns_extra_platform_gates(homes, tmp_path, monkeypatch):
             'fixture_gate = "sys_platform == \'never-a-host\'"\n'
         )
     bundled = _relocated_platform_manifests(tmp_path)
-    manifest = bundled / "platforms" / "feishu" / "plugin.yaml"
+    manifest = bundled / "platforms" / _CONNECTOR / "plugin.yaml"
     data = yaml.safe_load(manifest.read_text(encoding="utf-8-sig"))
-    data["platform_dependencies"]["feishu"]["extras"] = ["fixture_gate"]
+    data["platform_dependencies"][_CONNECTOR]["extras"] = ["fixture_gate"]
     manifest.write_text(yaml.safe_dump(data), encoding="utf-8")
     monkeypatch.setenv("HERMES_BUNDLED_PLUGINS", str(bundled))
     with pytest.raises(RuntimeError):
@@ -1643,23 +1669,25 @@ def test_frozen_source_uses_installed_selection_for_gated_sdk(homes, tmp_path):
     root, sibling = homes
     _config(root)
     _config(sibling)
-    (sibling / ".env").write_text(
-        "FEISHU_APP_ID=fixture-app\nFEISHU_APP_SECRET=fixture-secret\n", encoding="utf-8",
-    )
-    source = _dependency_project(tmp_path, ("feishu",))
+    (sibling / ".env").write_text(_CONNECTOR_ENV, encoding="utf-8")
+    source = _dependency_project(tmp_path, (_CONNECTOR,))
     with (source / "pyproject.toml").open("a", encoding="utf-8") as stream:
-        stream.write('[tool.hermes.extras-platforms]\nfeishu = "sys_platform == \'never-a-host\'"\n')
+        stream.write(
+            f'[tool.hermes.extras-platforms]\n{_CONNECTOR} = "sys_platform == \'never-a-host\'"\n')
     installed = tmp_path / "installed"
     installed.mkdir()
     site = _selected_site(installed)
-    (site / "lark_oapi.py").write_text("SDK_ANCHOR = True\n", encoding="utf-8")
+    sdk = site / "microsoft_teams"
+    sdk.mkdir()
+    (sdk / "__init__.py").write_text("", encoding="utf-8")
+    (sdk / "apps.py").write_text("SDK_ANCHOR = True\n", encoding="utf-8")
 
     with pytest.raises(RuntimeError):
         configured_update_extras(source, strict=True)
     assert configured_update_extras(
         source, strict=True, environment_root=installed,
-    ) == ["feishu"]
-    (site / "lark_oapi.py").unlink()
+    ) == [_CONNECTOR]
+    (sdk / "apps.py").unlink()
     with pytest.raises(RuntimeError):
         configured_update_extras(source, strict=True, environment_root=installed)
 
@@ -1821,7 +1849,7 @@ def test_matrix_installer_contains_requested_declaration_failure(
     )
     runtime_manifest = Path(__file__).resolve().parents[2] / "plugins" / "platforms" / "matrix" / "plugin.yaml"
     project = _dependency_project(
-        tmp_path, ("discord", "feishu", "google", "google-chat", "mcp", "matrix"),
+        tmp_path, ("discord", _CONNECTOR, "google", "google-chat", "mcp", "matrix"),
     )
     manifest = project / "plugins" / "platforms" / "matrix" / "plugin.yaml"
     assert "matrix" in required_platform_extras("matrix", manifest)
@@ -1861,8 +1889,8 @@ def test_overlapping_source_fetches_never_certify_a_later_failed_publication(
     root, sibling = homes
     _config(root)
     _config(sibling, secrets={"passive_race": {"enabled": True}})
-    monkeypatch.setenv("FEISHU_APP_ID", "")
-    monkeypatch.setenv("FEISHU_APP_SECRET", "")
+    for name in ("TEAMS_CLIENT_ID", "TEAMS_CLIENT_SECRET", "TEAMS_TENANT_ID"):
+        monkeypatch.setenv(name, "")
     first_entered, second_entered = threading.Event(), threading.Event()
     finish_first, finish_second = threading.Event(), threading.Event()
     counter_lock = threading.Lock()
@@ -1882,9 +1910,8 @@ def test_overlapping_source_fetches_never_certify_a_later_failed_publication(
                 first_entered.set()
                 if not finish_first.wait(3):
                     return FetchResult().fail("first release missing", ErrorKind.TIMEOUT)
-                return FetchResult(secrets={
-                    "FEISHU_APP_ID": "fixture-app", "FEISHU_APP_SECRET": "fixture-secret",
-                })
+                return FetchResult(secrets=dict(
+                    line.split("=", 1) for line in _CONNECTOR_ENV.splitlines()))
             second_entered.set()
             if not finish_second.wait(3):
                 return FetchResult().fail("second release missing", ErrorKind.TIMEOUT)
@@ -1913,7 +1940,7 @@ def test_overlapping_source_fetches_never_certify_a_later_failed_publication(
         first.join(4)
         assert not first.is_alive()
         assert not failures
-        assert "feishu" in configured_update_extras(project, strict=True)
+        assert _CONNECTOR in configured_update_extras(project, strict=True)
         finish_second.set()
         second.join(4)
         assert not second.is_alive()
@@ -1923,7 +1950,7 @@ def test_overlapping_source_fetches_never_certify_a_later_failed_publication(
                 configured_update_extras(project, strict=True)
         else:
             # A serialized second caller can skip a home already successfully applied.
-            assert "feishu" in configured_update_extras(project, strict=True)
+            assert _CONNECTOR in configured_update_extras(project, strict=True)
     finally:
         finish_first.set()
         finish_second.set()
@@ -2354,8 +2381,10 @@ def test_later_prepublication_failure_invalidates_completed_source_publication(
     class ControlledSource(SecretSource):
         name = "passive_config_race"
         shape = "bulk"
+        fetches = 0
 
         def fetch(self, cfg, home_path):
+            self.fetches += 1
             first_fetching.set()
             if not finish_first.wait(3):
                 return FetchResult().fail("first attempt not released", ErrorKind.TIMEOUT)
@@ -2365,12 +2394,22 @@ def test_later_prepublication_failure_invalidates_completed_source_publication(
     prior = snapshot_registration(source.name, scope=str(home))
     assert register_source(source, scope=str(home))
     real_read = env_loader._load_secrets_config
+    injected_failures: list[str] = []
 
     def blocked_read(path):
         if threading.current_thread().name == "passive-second-reader":
             second_reading.set()
             if not finish_second.wait(3):
                 raise OSError("second reader not released")
+            try:
+                cfg = real_read(path)
+            except (OSError, RuntimeError, ValueError):
+                if failure == "config":
+                    injected_failures.append("config")
+                raise
+            if failure == "config" and not cfg:
+                injected_failures.append("config")
+            return cfg
         return real_read(path)
 
     monkeypatch.setattr(env_loader, "_load_secrets_config", blocked_read)
@@ -2379,8 +2418,10 @@ def test_later_prepublication_failure_invalidates_completed_source_publication(
     def second_apply(*args, **kwargs):
         if threading.current_thread().name == "passive-second-reader":
             if failure == "apply":
+                injected_failures.append("apply")
                 raise OSError("source orchestration failed")
             if failure == "empty-report":
+                injected_failures.append("empty-report")
                 return registry.ApplyReport()
         return real_apply(*args, **kwargs)
 
@@ -2401,22 +2442,40 @@ def test_later_prepublication_failure_invalidates_completed_source_publication(
     try:
         first.start()
         assert first_fetching.wait(3)
-        second.start()
-        assert second_reading.wait(3)
+        if not routed:
+            second.start()
+            assert second_reading.wait(3)
         finish_first.set()
         first.join(4)
         assert not first.is_alive() and not failures
         assert env_loader.get_authoritative_secret_source_values(home)["FEISHU_APP_ID"] == (
             "fixture-app"
         )
+        if routed:
+            # v1.0.8 serializes a home's hydrations behind a per-home lock and loads a certified
+            # home once (#152902), so no reader overlaps this publication to fail after it. The
+            # later failing attempt is the re-pull a reset asks for.
+            assert fetch(home)["FEISHU_APP_ID"] == "fixture-app"
+            assert source.fetches == 1
+            env_loader.reset_secret_source_cache(home)
+            second.start()
+            assert second_reading.wait(3)
         if failure == "config":
             config_path.write_text("secrets: [unclosed\n", encoding="utf-8")
         finish_second.set()
         second.join(4)
         assert not second.is_alive() and not failures
+        assert injected_failures == [failure]
         config_path.write_bytes(original)
         with pytest.raises((OSError, RuntimeError, ValueError)):
             env_loader.get_authoritative_secret_source_values(home)
+        if routed:
+            recovered = fetch(home)
+            assert recovered["FEISHU_APP_ID"] == "fixture-app"
+            assert env_loader.get_authoritative_secret_source_values(home)["FEISHU_APP_ID"] == (
+                "fixture-app"
+            )
+            assert source.fetches == 2
     finally:
         finish_first.set()
         finish_second.set()
@@ -2425,6 +2484,95 @@ def test_later_prepublication_failure_invalidates_completed_source_publication(
         if second.ident is not None:
             second.join(4)
         config_path.write_bytes(original)
+        env_loader.reset_secret_source_cache(home)
+        assert restore_registration(source.name, source, prior, scope=str(home))
+
+
+def test_routed_hydrate_queued_behind_an_in_flight_pull_reuses_its_publication(homes, monkeypatch):
+    import threading
+    from agent.secret_sources.base import ErrorKind, FetchResult, SecretSource
+    from agent.secret_sources.registry import register_source, restore_registration, snapshot_registration
+    from hermes_cli import env_loader
+
+    home = homes[1]
+    home_key = env_loader.hermes_home_key(home)
+    _config(home, secrets={"passive_queued": {"enabled": True}})
+    entered, release, second_waiting = threading.Event(), threading.Event(), threading.Event()
+
+    class TrackingLock:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            if threading.current_thread().name == "passive-second-reader":
+                second_waiting.set()
+            return self._inner.__enter__()
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._inner.__exit__(exc_type, exc, tb)
+
+    class ControlledSource(SecretSource):
+        name = "passive_queued"
+        shape = "bulk"
+        fetches = 0
+
+        def fetch(self, cfg, home_path):
+            self.fetches += 1
+            entered.set()
+            if not release.wait(3):
+                return FetchResult().fail("pull not released", ErrorKind.TIMEOUT)
+            return FetchResult(secrets={"FEISHU_APP_ID": "fixture-app"})
+
+    source = ControlledSource()
+    prior = snapshot_registration(source.name, scope=str(home))
+    assert register_source(source, scope=str(home))
+    reads = []
+    real_read = env_loader._load_secrets_config
+
+    def counting_read(path):
+        reads.append(threading.current_thread().name)
+        return real_read(path)
+
+    monkeypatch.setattr(env_loader, "_load_secrets_config", counting_read)
+    failures = []
+    results: dict[str, dict[str, str]] = {}
+
+    def invoke():
+        try:
+            results[threading.current_thread().name] = env_loader.hydrate_profile_secret_sources(home)
+        except BaseException as exc:
+            failures.append(exc)
+
+    with env_loader._SECRET_SOURCE_RECORD_LOCK:
+        env_loader._HYDRATE_HOME_LOCKS[home_key] = TrackingLock(threading.RLock())  # type: ignore[assignment]
+
+    first = threading.Thread(target=invoke, name="passive-first-reader")
+    second = threading.Thread(target=invoke, name="passive-second-reader")
+    try:
+        first.start()
+        assert entered.wait(3)
+        second.start()
+        assert second_waiting.wait(3)
+        second.join(0.05)
+        assert second.is_alive()
+        release.set()
+        first.join(4)
+        second.join(4)
+        assert not first.is_alive() and not second.is_alive() and not failures
+        assert results == {
+            "passive-first-reader": {"FEISHU_APP_ID": "fixture-app"},
+            "passive-second-reader": {"FEISHU_APP_ID": "fixture-app"},
+        }
+        assert reads == ["passive-first-reader"]
+        assert source.fetches == 1
+        assert env_loader.get_authoritative_secret_source_values(home) == {"FEISHU_APP_ID": "fixture-app"}
+    finally:
+        release.set()
+        for reader in (first, second):
+            if reader.ident is not None:
+                reader.join(4)
+        with env_loader._SECRET_SOURCE_RECORD_LOCK:
+            env_loader._HYDRATE_HOME_LOCKS.pop(home_key, None)
         env_loader.reset_secret_source_cache(home)
         assert restore_registration(source.name, source, prior, scope=str(home))
 
@@ -2480,17 +2628,36 @@ def test_failed_replacement_preserves_route_specific_retry_policy(homes, monkeyp
     try:
         first.start()
         assert entered[0].wait(3)
-        second.start()
-        assert entered[1].wait(3)
-        release[0].set()
-        first.join(4)
-        assert not first.is_alive() and not failures
-        assert env_loader.get_authoritative_secret_source_values(home)["FEISHU_APP_ID"] == (
-            "fixture-0"
-        )
-        release[1].set()
-        second.join(4)
-        assert not second.is_alive() and not failures
+        if routed:
+            # v1.0.8 serializes a home's hydrations behind a per-home lock and loads a certified
+            # home once (#152902): the failed replacement is the re-pull a reset asks for, never
+            # an overlapping pull.
+            release[0].set()
+            first.join(4)
+            assert not first.is_alive() and not failures
+            assert env_loader.get_authoritative_secret_source_values(home)["FEISHU_APP_ID"] == (
+                "fixture-0"
+            )
+            assert fetch(home)["FEISHU_APP_ID"] == "fixture-0"
+            assert source.calls == 1
+            env_loader.reset_secret_source_cache(home)
+            second.start()
+            assert entered[1].wait(3)
+            release[1].set()
+            second.join(4)
+            assert not second.is_alive() and not failures
+        else:
+            second.start()
+            assert entered[1].wait(3)
+            release[0].set()
+            first.join(4)
+            assert not first.is_alive() and not failures
+            assert env_loader.get_authoritative_secret_source_values(home)["FEISHU_APP_ID"] == (
+                "fixture-0"
+            )
+            release[1].set()
+            second.join(4)
+            assert not second.is_alive() and not failures
         with pytest.raises((OSError, RuntimeError, ValueError)):
             env_loader.get_authoritative_secret_source_values(home)
         if routed:
@@ -2575,9 +2742,13 @@ def test_disabled_dotted_entrypoint_discovery_does_not_import_parent(homes, tmp_
 
 @pytest.mark.parametrize("failure", ["config", "apply", "empty-report"])
 @pytest.mark.parametrize("routed", [False, True])
-def test_older_fetch_failure_completing_after_success_replaces_authority(
+def test_authority_follows_the_completion_order_of_source_attempts(
     homes, monkeypatch, failure, routed,
 ):
+    """Completion order, not start order, decides what a strict reader may trust: an older attempt
+    that fails after a newer success drops the home out of authority. The process-global path lets
+    the two overlap; a routed home's hydrations are serialized (v1.0.8), so there the older failure
+    completes first and the newer success is what remains."""
     import threading
     from agent.secret_sources.base import FetchResult, SecretSource
     from agent.secret_sources import registry
@@ -2632,20 +2803,37 @@ def test_older_fetch_failure_completing_after_success_replaces_authority(
             errors.append(exc)
 
     older = threading.Thread(target=run_older, name="older-secret-fetch")
+    newer = threading.Thread(target=run_older, name="newer-secret-fetch")
     try:
         older.start()
         assert reading.wait(3)
-        fetch(home)
-        assert env_loader.get_authoritative_secret_source_values(home)["FEISHU_APP_ID"] == "fixture-new"
-        release.set()
-        older.join(4)
-        assert not older.is_alive() and not errors
-        with pytest.raises((OSError, RuntimeError, ValueError)):
-            env_loader.get_authoritative_secret_source_values(home)
+        if routed:
+            # v1.0.8 serializes a home's hydrations behind a per-home lock (#152902): the newer pull
+            # waits for the older one instead of overlapping it, so the older failure completes
+            # first and the newer success stays the latest completed attempt.
+            newer.start()
+            release.set()
+            older.join(4)
+            newer.join(4)
+            assert not older.is_alive() and not newer.is_alive() and not errors
+            assert env_loader.get_authoritative_secret_source_values(home)["FEISHU_APP_ID"] == (
+                "fixture-new"
+            )
+        else:
+            fetch(home)
+            assert env_loader.get_authoritative_secret_source_values(home)["FEISHU_APP_ID"] == (
+                "fixture-new"
+            )
+            release.set()
+            older.join(4)
+            assert not older.is_alive() and not errors
+            with pytest.raises((OSError, RuntimeError, ValueError)):
+                env_loader.get_authoritative_secret_source_values(home)
     finally:
         release.set()
-        if older.ident is not None:
-            older.join(4)
+        for pull in (older, newer):
+            if pull.ident is not None:
+                pull.join(4)
         env_loader.reset_secret_source_cache(home)
         assert restore_registration(source.name, source, previous, scope=str(home))
 
