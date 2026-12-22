@@ -238,6 +238,9 @@ def wrap_inbound(peer: str, text: str) -> str:
     return PRIVACY_PREFIX.format(peer=peer or "unknown") + filter_inbound((text or "").strip())
 
 
+_REDACTED_EMAIL_MARKER_RE = re.compile(r"\[REDACTED:email:len=\d+\]")
+
+
 def redact_outbound(text: str) -> str:
     """Scrub credentials (the shared egress scrub — every pattern ``agent/redact.py`` knows, fail-closed)
     and e-mail addresses before text ships to a remote peer."""
@@ -245,7 +248,9 @@ def redact_outbound(text: str) -> str:
         return text
     from agent.redact import redact_for_egress
 
-    return _EMAIL_RE.sub("[redacted-email]", redact_for_egress(text))
+    scrubbed = redact_for_egress(text)
+    scrubbed = _REDACTED_EMAIL_MARKER_RE.sub("[redacted-email]", scrubbed)
+    return _EMAIL_RE.sub("[redacted-email]", scrubbed)
 
 
 def is_loopback_host_header(host_header: Optional[str], public_url: str = "") -> bool:

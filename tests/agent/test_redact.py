@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from agent.redact import mask_secret, redact_sensitive_text, RedactingFormatter
+from agent.redact import mask_secret, redact_credential_shapes, redact_sensitive_text, RedactingFormatter
 
 
 @pytest.fixture(autouse=True)
@@ -866,8 +866,7 @@ class TestStrictUrlCredentialRedaction:
     def test_masks_all_url_reference_forms_only_when_opted_in(
         self, text, secret, expected
     ):
-        assert redact_sensitive_text(text) == text
-
+        assert (redact_credential_shapes(text) if text.startswith("//") else redact_sensitive_text(text)) == text
         result = redact_sensitive_text(text, redact_url_credentials=True)
 
         assert secret not in result
@@ -926,13 +925,12 @@ class TestBareTokenUserinfoRedaction:
             assert redact_sensitive_text(text) == text
 
     def test_email_in_path_not_redacted(self):
-        """An ``@`` in a path/query is not userinfo — the token class stops at
-        ``/``, so emails after the first slash are never treated as a credential."""
+        """An ``@`` in a path/query is not userinfo; URL credential class stops at ``/``."""
         for text in (
             "https://example.com/search?q=user@example.com",
             "https://example.com/users/john@doe.com/profile",
         ):
-            assert redact_sensitive_text(text) == text
+            assert redact_credential_shapes(text) == text
 
     def test_json_string_boundary_is_not_bare_userinfo(self):
         """A quoted URL followed by JSON ``@type`` is not ``scheme://TOKEN@host``.

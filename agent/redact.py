@@ -22,7 +22,9 @@ from agent.redact_connstr import _CONNSTR_GATE, _CONNSTR_SECRET_KEY_RE, _KV_CONN
 from agent.redact_control_split import mask_control_split_tokens, mask_prefix_matches
 from agent.redact_db_url import _DSN_PW_PLACEHOLDER_RE, _is_userinfo_placeholder, redact_db_url_query_passwords
 from agent.redact_discord import _redact_discord_tokens
+from agent.redaction.code_output import build_midline_env_assign_re, redact_code_output_lines
 from agent.redaction.field_dumps import _YAML_CFG_NAMES, redact_labelled_fields
+from agent.redaction.pii import redact_pii
 from agent.redact_credential_stores import (
     _LINE_NUMBER_GUTTER, _SECRET_CFG_NAMES, aws_credential_process_keys, outside_spans,
     redact_credential_store_lines,
@@ -476,7 +478,7 @@ def _should_redact_assignment(key: str, value: str, *, check_keyword: bool) -> b
     # An earlier pass already masked this value (``***`` or the ``«redacted:…»`` sentinel). Masking it
     # again only erases what the sentinel deliberately kept — the vendor label (``Digest ***`` →
     # ``***``, ``«redacted:ghp_…»`` → ``«redacted-secret»``). Same guard _redact_python_repr_fields uses.
-    if value == "***" or value.startswith("«redacted"):
+    if value == "***" or value.startswith("«redacted") or _REDACTED_LEN_MARKER_RE.fullmatch(value):
         return False
     # ``redact_secrets: true`` is configuration state, not a credential: masking a boolean/null
     # literal under a secret-named key corrupts the config view the agent copies back (#142574).
@@ -945,7 +947,10 @@ def _mask_token(token: str) -> str:
 # Output of an earlier pass: masking it again would erase the kind it keeps visible. Only a
 # value that IS a marker is skipped; ``***MyRealPass9`` or ``"«redacted:ghp_…» tail"`` still
 # carries cleartext. An unquoted ``[REDACTED PRIVATE KEY]`` reaches here cut at its space.
-_REDACTION_MARKER_RE = re.compile(r"\*{3}|«redacted(?::[^»\s]*|-secret)»|\[REDACTED(?: PRIVATE KEY\])?")
+_REDACTED_LEN_MARKER_RE = re.compile(r"\[REDACTED:[a-z_]+:len=\d+\]")
+_REDACTION_MARKER_RE = re.compile(
+    r"\*{3}|«redacted(?::[^»\s]*|-secret)»|\[REDACTED(?: PRIVATE KEY\]|:[a-z_]+:len=\d+\])?"
+)
 
 
 def _is_redaction_marker(match: "re.Match[str]", value: str) -> bool:
@@ -1135,7 +1140,7 @@ def _redact_python_repr_fields(text: str) -> str:
         # An upstream pass (MCP probe header scrub, _mask_token) already masked this
         # value; re-masking would erase the scheme word it deliberately kept
         # (``'Authorization': 'Digest ***'`` → ``'***'``).
-        if "***" in value or value.startswith("«redacted:"):
+        if "***" in value or value.startswith("«redacted:") or _REDACTED_LEN_MARKER_RE.fullmatch(value):
             return match.group(0)
         # Do not retain head/tail characters here: escaped repr atoms can cross
         # a slicing boundary and leave an unescaped quote behind. A full mask is
@@ -1529,9 +1534,10 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
     text = redact_secret_source_values(redact_registered_vault_values(text))
     if not (force or _redact_enabled()):
         return text
-    return redact_credential_shapes(text, force=force, code_file=code_file, file_read=file_read,
-                                    secret_file=secret_file, redact_url_credentials=redact_url_credentials,
-                                    keep_phone_numbers=keep_phone_numbers)
+    out = redact_credential_shapes(text, force=force, code_file=code_file, file_read=file_read,
+                                   secret_file=secret_file, redact_url_credentials=redact_url_credentials,
+                                   keep_phone_numbers=keep_phone_numbers)
+    return redact_pii(out, keep_phone_numbers=keep_phone_numbers)
 
 
 def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool = False,
@@ -1825,29 +1831,20 @@ def redact_terminal_output(output: str, command: str | None = None, *, force: bo
 # classifier never sees an env dump there (#95509). A whole line of ``NAME=value`` (optionally
 # ``export``-prefixed, no space around ``=``) is the ``.env`` / ``env`` shape; source assignments
 # (``MAX_TOKENS = 100``, indented or embedded code) do not match and keep the code_file behaviour.
-_ENV_DUMP_LINE_RE = re.compile(r"^((?:export[ \t]+)?)([A-Z][A-Z0-9_]*)=(\S.*)$", re.MULTILINE)
-
-
-def _mask_env_dump_line(m: "re.Match[str]", mask_env) -> str:
-    # The whole line is one assignment, so its value is the rest of the line: ``env`` prints
-    # ``DB_PASSWORD=first second`` raw and a .env quotes it. _ENV_ASSIGN_RE's ``\S+`` would stop at
-    # the first space and leave the remaining words visible.
-    prefix, key, value = m.groups()
-    quote = value[0] if len(value) > 1 and value[0] in "'\"" and value[-1] == value[0] else ""
-    inner = value[1:-1] if quote else value
-    if _should_redact_assignment(key, inner, check_keyword=True):
-        return f"{prefix}{key}={quote}{_mask_token(inner)}{quote}"
-    return _ENV_ASSIGN_RE.sub(mask_env, m.group(0))
+_MIDLINE_ENV_ASSIGN_RE = build_midline_env_assign_re(_SECRET_ENV_NAMES)
 
 
 def redact_code_output(output: str, *, force: bool = False) -> str:
-    """Redaction for execute_code stdout/stderr: code_file=True, plus the ENV-assignment pass on
-    lines shaped like an env dump so opaque prefix-less credentials are masked."""
+    """Redaction for execute_code stdout/stderr: code_file=True, plus env-dump and mid-line
+    unspaced uppercase assignment passes so opaque prefix-less credentials are masked."""
     redacted = redact_sensitive_text(output, force=force, code_file=True)
     if not redacted or "=" not in redacted or not (force or _redact_enabled()):
         return redacted
     mask_env = _assignment_sub(lambda g: f"{g[0]}={g[1]}{_mask_token(g[2])}{g[1]}", check_keyword=True)
-    return _ENV_DUMP_LINE_RE.sub(lambda m: _mask_env_dump_line(m, mask_env), redacted)
+    return redact_code_output_lines(
+        redacted, _ENV_ASSIGN_RE, _MIDLINE_ENV_ASSIGN_RE, mask_env,
+        lambda k, v: _should_redact_assignment(k, v, check_keyword=True), _mask_token,
+    )
 
 # --- Prefix pre-screen: derived from _PREFIX_PATTERNS so a new prefix can't
 # silently break the gate (every match contains its pattern's literal prefix).

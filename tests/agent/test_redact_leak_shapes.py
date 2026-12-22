@@ -165,6 +165,14 @@ class TestUserinfoAndBasicPairs:
         "PROXY_DEST=buildhost:Release2026/artifact.tar",
     ])
     def test_non_credentials_kept(self, text):
+        if text == "user@example.com":
+            # Email PII is scrubbed by redact_sensitive_text; verify it is not a credential shape.
+            from agent.redact import redact_credential_shapes
+            assert [
+                redact_credential_shapes(text, force=True),
+                redact_credential_shapes(text, force=True, file_read=True, secret_file=True),
+            ] == [text, text]
+            return
         _assert_unchanged(text)
 
 
@@ -211,9 +219,18 @@ class TestUserinfoStopsAtQuote:
     @pytest.mark.parametrize("text", ['["https://a.com","u:longpassword1@y"]',
                                       '"https://example.com","x@y.com"'])
     def test_adjacent_json_strings_stay_intact(self, text):
-        _assert_unchanged(text)
-        # Strict mode (memory context) masks every userinfo, and must stop at the quote too.
-        assert redact_sensitive_text(text, redact_url_credentials=True) == text
+        if "x@y.com" in text:
+            # Email PII is scrubbed by redact_sensitive_text; verify URL userinfo passes skip it.
+            from agent.redact import redact_credential_shapes
+            assert [
+                redact_credential_shapes(text, force=True),
+                redact_credential_shapes(text, force=True, file_read=True, secret_file=True),
+            ] == [text, text]
+            assert redact_credential_shapes(text, redact_url_credentials=True) == text
+        else:
+            _assert_unchanged(text)
+            # Strict mode (memory context) masks every userinfo, and must stop at the quote too.
+            assert redact_sensitive_text(text, redact_url_credentials=True) == text
         assert redact_sensitive_text('{"@context":"https://schema.org","@type":"Thing"}',
                                      redact_url_credentials=True) == '{"@context":"https://schema.org","@type":"Thing"}'
 

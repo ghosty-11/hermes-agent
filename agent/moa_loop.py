@@ -46,6 +46,8 @@ logger = logging.getLogger(__name__)
 # hex IDs, and dotted quads never match. International numbers in E.164 form (+14155551234) are already
 # masked by the central redactor.
 _MOA_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_MOA_REDACTED_EMAIL_MARKER_RE = re.compile(r"\[REDACTED:email:len=\d+\]")
+_MOA_REDACTED_PHONE_MARKER_RE = re.compile(r"\[REDACTED:phone:len=\d+\]")
 _MOA_PHONE_RE = re.compile(
     r"(?<![\w.+-])"                    # no leading word char / dot / + / - (kills IPs, IDs, versions)
     r"(?:\+?1[ .-])?"                  # optional NA country code
@@ -65,8 +67,12 @@ def _redact_reference_text(text: Any) -> Any:
     if not isinstance(text, str) or not text:
         return text
     from agent.redact import redact_sensitive_text
+    # Run central redaction first while URL/DSN `@` delimiters are intact, then normalize
+    # email/phone markers to MoA's contractual placeholders.
     text = redact_sensitive_text(text, force=True, code_file=True)
+    text = _MOA_REDACTED_EMAIL_MARKER_RE.sub("[redacted email]", text)
     text = _MOA_EMAIL_RE.sub("[redacted email]", text)
+    text = _MOA_REDACTED_PHONE_MARKER_RE.sub("[redacted phone]", text)
     return _MOA_PHONE_RE.sub("[redacted phone]", text)
 
 

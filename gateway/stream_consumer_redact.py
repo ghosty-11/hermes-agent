@@ -31,7 +31,7 @@ _LOOKBACK = 1024        # most settled text re-redacted with each newly settled 
 # before makes it a key), and the separators that join one into a credential (``id.secret``,
 # ``bot:token``, ``user@host``).
 _PROBE = "Q7mZ2xW9rT4kL8vB3nH6pD1sF5gJ0cYa8Kd2LmP4"
-_CONTINUATIONS = (_PROBE, "." + _PROBE, ":" + _PROBE, "-" + _PROBE, "_" + _PROBE, "@example.com/")
+_CONTINUATIONS = (_PROBE, "." + _PROBE, ":" + _PROBE, "-" + _PROBE, "_" + _PROBE, "@host/")
 # Literal starts of secrets the prefix list does not carry (JWT, base64 PEM, age, Discord mfa).
 # Hold mfa. from its first byte: its 84-char secret body can otherwise be streamed
 # almost in full before the complete-token redactor recognizes it.
@@ -99,8 +99,9 @@ def _token_may_be_secret(context: str, token: str) -> bool:
             if (not i or not view[i - 1].isalnum()) and any(lit.startswith(view[i:]) for lit in _LITERALS):
                 return True
     base = redact_for_egress(context + token)
+    continuations = _CONTINUATIONS + (("aa", "example.com") if "@" in token else ())
     return (base != context + token and not base.endswith(token)) or any(
-        redact_for_egress(context + token + c) != base + c for c in _CONTINUATIONS)
+        redact_for_egress(context + token + c) != base + c for c in continuations)
 
 
 def _open_key_block(text: str, lo: int, end: int) -> int:

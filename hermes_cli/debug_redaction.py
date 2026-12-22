@@ -252,6 +252,9 @@ def _redact_headers_and_argv(text: str) -> str:
     )
 
 
+_REDACTED_EMAIL_MARKER_RE = re.compile(r"\[REDACTED:email:len=\d+\]")
+
+
 def redact_debug_support_text(value: object, *, max_chars: int | None = None) -> str:
     """Strictly scrub one debug/support value, then apply an optional character cap.
 
@@ -267,6 +270,7 @@ def redact_debug_support_text(value: object, *, max_chars: int | None = None) ->
         text = _redact_url_params(text)
         text = _redact_headers_and_argv(text)
         text = _redact_secret_assignments(text)
+        text = _REDACTED_EMAIL_MARKER_RE.sub("[REDACTED_EMAIL]", text)
         text = _EMAIL_ADDRESS_RE.sub("[REDACTED_EMAIL]", text)
     except Exception:
         return REDACTION_UNAVAILABLE

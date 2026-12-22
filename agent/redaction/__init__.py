@@ -4,9 +4,11 @@
 older flat ``agent/redact_*.py`` siblings stay until touched. New redaction topics live here:
 
 - ``cdp_path``: masks the session token a Chrome DevTools URL carries in its path.
+- ``code_output``: masks mid-line unspaced uppercase credential assignments in ``execute_code`` output.
 - ``field_dumps``: masks ``field password = "…"`` style labelled dumps and YAML config fields.
 - ``exact_stream``: masks registered exact secret values (vault, secret sources, the sudo
   password) in output as it streams, before any output cap can cut a value in two.
+- ``pii``: masks structured PII classes (IBAN, RO CUI/RegCom/CNP/address/entity, phone, email).
 - ``url``: decides whether a URL a tool is about to open (web_extract, browser_exec) carries a key.
 
 Import the topic module directly; this package re-exports nothing.
