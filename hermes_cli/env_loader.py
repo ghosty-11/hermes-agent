@@ -511,16 +511,26 @@ def _hydrate_profile_secret_sources(home: Path, home_key: str):
     # first call may import a module, and nothing that can wait on a home lock runs under the shared one.
     backend = get_config_backend()
     with _SECRET_SOURCE_CACHE_LOCK:
-        return _record_hydrated_sources(home, home_key, report, local_env, env_before, backend, generation)
+        return _record_hydrated_sources(
+            home, home_key, attempt, cfg, report, local_env, env_before, backend, generation)
 
 
-def _record_hydrated_sources(home: Path, home_key: str, report, local_env: dict, env_before: dict,
-                             backend, generation: tuple[int, int]):
-    """Record one finished hydration of *home* (see :func:`_hydrate_profile_secret_sources`)."""
+def _record_hydrated_sources(home: Path, home_key: str, attempt: tuple[int, int], cfg: dict, report,
+                             local_env: dict, env_before: dict, backend, generation: tuple[int, int]):
+    """Record one finished hydration of *home* (see :func:`_hydrate_profile_secret_sources`).
+
+    *attempt* is the reservation ``_begin_secret_source_fetch`` made for this pull (the fetch-generation
+    fence) and *cfg* its ``secrets:`` declarations, read for the authority certificate. The caller holds
+    ``_SECRET_SOURCE_CACHE_LOCK``; the loaded marker and the values commit together under the record lock
+    inside it, the one lock order (cache, then record) ``reset_secret_source_cache`` also takes."""
     if not report.sources:  # every source disabled: nothing is applied any more, so stop masking it
+        with _SECRET_SOURCE_CACHE_LOCK:
+            with _SECRET_SOURCE_RECORD_LOCK:
+                if _generation(home_key) != generation or not _fetch_can_publish(home_key, attempt):
+                    return _STALE
+                _finalize_failed_secret_source_fetch(home_key, attempt, routed=True)
         from agent.redact_secret_sources import publish_secret_source_values
 
-        _finalize_failed_secret_source_fetch(home_key, attempt, routed=True)
         publish_secret_source_values(home, {})
         return {}
     # D32, as on the process-global path: a source must never supply the config backend's own

@@ -157,8 +157,8 @@ def test_hydration_locks_per_home_and_still_fetches_once(tmp_path, monkeypatch):
         if Path(home).name == "a":
             entered.set()
             release.wait(timeout=20)
-        ok = SimpleNamespace(name="fake", result=SimpleNamespace(ok=True), skipped_existing=())
-        return SimpleNamespace(sources=[ok], provenance={})
+        ok = SimpleNamespace(name="command", result=SimpleNamespace(ok=True), skipped_existing=())
+        return SimpleNamespace(sources=[ok], provenance={}, activation_decisions={"command": True}, activation_failures=())
 
     monkeypatch.setattr(registry, "apply_all", _apply_all)
     env_loader.hydrate_profile_secret_sources(homes["c"])
@@ -200,8 +200,9 @@ def test_a_reset_during_a_pull_discards_that_pull_and_re_pulls(tmp_path, monkeyp
         if value == "before":  # the operator rotates the value and resets the home mid-pull
             env_loader.reset_secret_source_cache(h)
         environ["W2_KEY"] = value
-        ok = SimpleNamespace(name="fake", result=SimpleNamespace(ok=True), skipped_existing=())
-        return SimpleNamespace(sources=[ok], provenance={"W2_KEY": SimpleNamespace(source="fake", authoritative=True)})
+        ok = SimpleNamespace(name="command", result=SimpleNamespace(ok=True), skipped_existing=())
+        return SimpleNamespace(sources=[ok], provenance={"W2_KEY": SimpleNamespace(source="command", authoritative=True)},
+                               activation_decisions={"command": True}, activation_failures=())
 
     monkeypatch.setattr(registry, "apply_all", _apply_all)
     assert env_loader.hydrate_profile_secret_sources(home) == {"W2_KEY": "after"}
