@@ -108,8 +108,9 @@ _HOME_GENERATIONS: dict[str, int] = {}
 _GLOBAL_GENERATION = [0]
 _STALE = object()
 _STALE_RETRIES = 3
-# Leaf lock (nothing is taken under it): every write, pop or clear of a home's values and restore records holds
-# it, so a reader never sees half a change.
+# Each home's values and restore records change as one pair under it, so a reader never sees half a change.
+# Taken under the cache lock (cache, then record: the one order, so a reader never meets a reset the other
+# way round). Taken alone it is a leaf: nothing is acquired under it.
 _SECRET_SOURCE_RECORD_LOCK = threading.Lock()
 
 # What THIS process has published from dotenv files, per variable: (value before our first publish, or
@@ -388,8 +389,12 @@ def get_secret_source_record(hermes_home: str | Path) -> tuple[dict[str, str], f
     """The home's source values (``get_secret_source_values``) and the names among them a source applied over the
     ``.env`` (``AppliedVar.authoritative``), read as one pair under the record lock. A name holds authority only
     where both records hold the same value, so a values record replaced without its restore record (as tests
-    do) lends no stale value authority."""
-    with _SECRET_SOURCE_RECORD_LOCK:
+    do) lends no stale value authority.
+
+    The cache lock is taken first, as every writer of the pair takes it: this read reaches it again through
+    ``get_secret_source_values``, and under the record lock alone that order met a concurrent
+    ``reset_secret_source_cache`` (cache, then record) in a deadlock."""
+    with _SECRET_SOURCE_CACHE_LOCK, _SECRET_SOURCE_RECORD_LOCK:
         values = get_secret_source_values(hermes_home)
         restore = _SECRET_SOURCE_RESTORE_BY_HOME.get(hermes_home_key(hermes_home), {})
     return values, frozenset(n for n, v in restore.items() if values.get(n) == v)
