@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import suppress
 import logging
+import signal
 import sys
 import uuid
 
@@ -113,6 +114,8 @@ class GatewayChatView:
         self.launch_api_key = None  # `--api-key` of this terminal's launch; never durable (/new reuses it)
         self.finite_admission = None
         self._finite_events = []
+        self._sigterm_requested = False
+        self._sigterm_task: asyncio.Task | None = None
         self.streams = {}
         self.completions = {}
         # ``gateway_replay_gap``: admission -> the reply segment shown when a gap cut it; own unsettled turns.
@@ -623,6 +626,8 @@ class GatewayChatView:
                                 f"{self.session_id} --yes`, or resume this session in an interactive chat "
                                 "and /discard the paused turn there; then send it again.")
         renderer = asyncio.create_task(self.render())
+        loop = asyncio.get_running_loop()
+        sigterm_installed = False
         try:
             receipt = await self.submit(query) if query else None
             if oneshot:
@@ -630,6 +635,26 @@ class GatewayChatView:
                 if admission is None:
                     return 0  # the voice chat ended; no turn was admitted, so none is awaited
                 self.finite_admission = admission
+
+                def _on_sigterm() -> None:
+                    nonlocal sigterm_installed
+                    if sigterm_installed:
+                        with suppress(NotImplementedError, RuntimeError, ValueError):
+                            loop.remove_signal_handler(signal.SIGTERM)
+                        sigterm_installed = False
+                    self._sigterm_requested = True
+                    async def _interrupt_on_sigterm() -> None:
+                        with suppress(GatewayClientError):
+                            await self.client.rpc(
+                                "session.interrupt",
+                                session_id=self.session_id,
+                                execution_generation=self.generation,
+                            )
+                    self._sigterm_task = asyncio.create_task(_interrupt_on_sigterm())
+
+                with suppress(NotImplementedError, RuntimeError, ValueError):
+                    loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
+                    sigterm_installed = True
                 for kind, event_admission, payload in self._finite_events:
                     if event_admission == admission and admission not in self.completions:
                         self._dispatch_event(kind, event_admission, payload)
@@ -644,6 +669,9 @@ class GatewayChatView:
                         return self._detach(blocked)
                     if admission not in self.completions:
                         await self.changed.wait()
+                if self._sigterm_task is not None:
+                    with suppress(asyncio.CancelledError):
+                        await self._sigterm_task
                 terminal = self.completions[admission]
                 outcome = terminal.get("outcome")
                 text = terminal.get("text") or terminal.get("content") or ""
@@ -654,10 +682,14 @@ class GatewayChatView:
                 from hermes_cli.turn_exit import turn_exit_code
                 recovered = terminal.get("_receipt")
                 result = dict(recovered.get("result") or {}) if recovered else await self._settled_result(admission)
-                result.update(failed=bool(result.get("failed")) or outcome not in ("completed", "cancelled"),
-                              interrupted=bool(result.get("interrupted")) or outcome == "cancelled")
+                result.update(
+                    failed=bool(result.get("failed")) or outcome not in ("completed", "cancelled"),
+                    interrupted=bool(result.get("interrupted")) or outcome == "cancelled" or self._sigterm_requested,
+                )
                 exit_code = (_oneshot_exit_code(text, result) if self.unattended
                              else turn_exit_code(result, kanban_worker=False))
+                if self._sigterm_requested:
+                    exit_code = 130
                 if self.usage_file:
                     self._write_usage_file(result, outcome)
                 if self.emitter is not None:
@@ -711,6 +743,13 @@ class GatewayChatView:
                         print(f"Error: {disk_full_notice(lost) if says_disk_full(exc) else exc}", file=sys.stderr)
                 raise self.failure
         finally:
+            if sigterm_installed:
+                with suppress(NotImplementedError, RuntimeError, ValueError):
+                    loop.remove_signal_handler(signal.SIGTERM)
+            if self._sigterm_task is not None and not self._sigterm_task.done():
+                self._sigterm_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self._sigterm_task
             renderer.cancel()
             try:
                 with suppress(asyncio.CancelledError):
