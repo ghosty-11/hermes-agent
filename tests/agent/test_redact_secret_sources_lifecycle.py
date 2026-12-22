@@ -19,6 +19,7 @@ from agent import redact_secret_sources
 from agent.redact import redact_sensitive_text, register_vault_redaction_value
 from agent.secret_sources import registry as reg_module
 from agent.secret_sources.base import FetchResult, SecretSource
+from agent.secret_sources.registry import SourceReport
 from hermes_cli import env_loader
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
