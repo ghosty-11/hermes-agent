@@ -129,21 +129,23 @@ def _install_args(explicit: bool) -> tuple[str, ...]:
 
 
 def prepare_source_dependencies(project_root: Path, workspaces: tuple[str, ...], *, env: dict,
-                                explicit: bool = False, offline: bool = False) -> None:
+                                explicit: bool = False, offline: bool = False,
+                                reinstall: bool = False) -> None:
     """Prepare the checkout's locked Node dependencies with the native producer.
 
     The supplied *env* is normalized again at this public producer boundary, so
     a caller that composed or edited it after ``source_build_env`` still gets
     independent-inode imports and, offline, the effective offline flags. An
     offline preparation may install only when explicit; an automatic one stays
-    reuse-only.
+    reuse-only. ``reinstall`` installs even over a matching receipt
+    (``hermes desktop --force-build``).
     """
     env = _normalized_source_build_env(env, offline=offline)
     install_args = () if offline and explicit else (
         ("--no-install",) if offline else _install_args(explicit))
     run_source_script(
         project_root, "scripts/build/node-deps.mjs", "--source", str(project_root), "--reuse",
-        *install_args,
+        *(("--reinstall",) if reinstall else ()), *install_args,
         *(arg for workspace in workspaces for arg in ("--workspace", workspace)), env=env,
         label="Preparing Node dependencies",
     )

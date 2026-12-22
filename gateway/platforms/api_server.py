@@ -240,7 +240,7 @@ def _coerce_request_bool(value: Any, default: bool = False) -> bool:
 _REQUEST_OPTION_MISSING = object()
 # Full internal ladder + "none" (what /reasoning and config.yaml accept); provider
 # vocabulary clamping happens downstream in agent.reasoning_effort.
-_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
+_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"})
 _RUNTIME_AGENT_OVERRIDE_KEYS = (
     "api_key", "base_url", "provider", "api_mode", "command", "args", "credential_pool",
     "capabilities", "request_overrides")
@@ -401,39 +401,10 @@ _IMAGE_PART_TYPES = frozenset({"image_url", "input_image"})
 _FILE_PART_TYPES = frozenset({"file", "input_file"})
 
 
-def _normalize_image_part(part: dict[str, Any]) -> dict[str, Any]:
-    """Validate one image part (Responses top-level ``image_url`` string or Chat Completions
-    ``{"url", "detail"}`` dict) into the canonical vision shape; raises ValueError."""
-    detail = part.get("detail")
-    image_ref = part.get("image_url")
-    if isinstance(image_ref, dict):
-        url_value = image_ref.get("url")
-        detail = image_ref.get("detail", detail)
-    else:
-        url_value = image_ref
-    if not isinstance(url_value, str) or not url_value.strip():
-        raise ValueError("invalid_image_url:Image parts must include a non-empty image URL.")
-    url_value = url_value.strip()
-    lowered = url_value.lower()
-    if lowered.startswith("data:"):
-        if not lowered.startswith("data:image/") or "," not in url_value:
-            raise ValueError(
-                "unsupported_content_type:Only image data URLs are supported. "
-                "Non-image data payloads are not supported.")
-    elif not (lowered.startswith("http://") or lowered.startswith("https://")):
-        raise ValueError(
-            "invalid_image_url:Image inputs must use http(s) URLs or data:image/... URLs.")
-    image_part: dict[str, Any] = {"type": "image_url", "image_url": {"url": url_value}}
-    if detail is not None:
-        if not isinstance(detail, str) or not detail.strip():
-            raise ValueError("invalid_content_part:Image detail must be a non-empty string when provided.")
-        image_part["image_url"]["detail"] = detail.strip()
-    return image_part
-
-
-def _normalize_multimodal_content(content: Any) -> Any:
+def _normalize_multimodal_content(content: Any, *, allow_audio: bool = False) -> Any:
     """Validate multimodal content: a plain string when text-only, else canonical ``text`` /
     ``image_url`` parts (native OpenAI vision shape; Anthropic conversion happens downstream).
+    ``allow_audio`` also keeps ``input_audio`` parts (core Chat shape; a native-audio model only).
 
     Raises ``ValueError("<code>:<message>")`` with codes ``unsupported_content_type`` (file
     parts, non-image data URLs, unknown types), ``invalid_image_url``, ``invalid_content_part``.
@@ -458,8 +429,9 @@ def _normalize_multimodal_content(content: Any) -> Any:
             text = part.get("text")
             if text is not None and str(text):
                 normalized_parts.append({"type": "text", "text": _cap_text(str(text))})
-        elif part_type in _IMAGE_PART_TYPES:
-            normalized_parts.append(_normalize_image_part(part))
+        elif part_type in _IMAGE_PART_TYPES or (allow_audio and part_type == "input_audio"):
+            from gateway.platforms.api_server_media_parts import normalize_audio_part, normalize_image_part
+            normalized_parts.append((normalize_image_part if part_type in _IMAGE_PART_TYPES else normalize_audio_part)(part))
         elif part_type in _FILE_PART_TYPES:
             raise ValueError(
                 "unsupported_content_type:Inline image inputs are supported, "
@@ -485,7 +457,7 @@ def _content_has_visible_payload(content: Any) -> bool:
         for part in content:
             if isinstance(part, dict):
                 ptype = str(part.get("type") or "").strip().lower()
-                if ptype in _IMAGE_PART_TYPES or (
+                if ptype in _IMAGE_PART_TYPES or ptype == "input_audio" or (
                         ptype in _TEXT_PART_TYPES and str(part.get("text") or "").strip()):
                     return True
     return False
@@ -2184,9 +2156,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         ``route`` / ``session_model`` are mutually exclusive; ``confirmed_runtime_lock`` beats the
         session ``/model`` override, disables the fallback chain and fails closed."""
         from run_agent import AIAgent
-        from gateway.run import (
-            _checkpoint_agent_kwargs, _current_max_iterations, _resolve_runtime_agent_kwargs,
-            _resolve_gateway_model, _load_gateway_config, GatewayRunner)
+        from gateway.run import _checkpoint_agent_kwargs, _current_max_iterations, _load_gateway_config, GatewayRunner
         from tools.toolsets import _get_platform_tools
         strict_run = strict_controls is not None
         # Choose the credential source before resolving auth: an unrelated default may be unavailable.
@@ -2238,7 +2208,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         if request_reasoning_config is None:
             request_reasoning_config = GatewayRunner._load_reasoning_config(model)
         from gateway.platforms.api_server_store import adapter_persistence
-        agent_kwargs = {
+        agent_kwargs: dict[str, Any] = {
             "model": model, **runtime_kwargs, **_checkpoint_agent_kwargs(user_config),
             "max_iterations": max_iterations, "quiet_mode": True, "verbose_logging": False,
             "ephemeral_system_prompt": ephemeral_system_prompt or None,
@@ -2952,7 +2922,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         if store is None:
             return None
         home = store.scope.profile_dir
-        from bots.live_delivery import deliver_to_live_owner, find_canonical_live_owner
+        from bots.live_delivery import bot_chat_target, deliver_to_live_owner, find_canonical_live_owner
 
         def _admit() -> Optional[dict[str, Any]]:
             try:
@@ -2961,7 +2931,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 # No reachable profile authority to hand the chat to: this process runs the turn.
                 return None
             # Only the canonical Bot Chat's own lineage: a peer turn into any other session runs here.
-            if owner is None or store.lineage.tip(session_id) != owner["session_id"]:
+            if owner is None or not bot_chat_target(store, owner["session_id"], member=session_id):
                 return None
             return deliver_to_live_owner(home, owner, message, author=author)
 
@@ -3137,12 +3107,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             if event_type == "reasoning.available":
                 events.enqueue("tool.progress", {"message_id": message_id, "tool_name": tool_name or "_thinking", "delta": preview or ""})
             elif event_type in {"tool.started", "tool.completed", "tool.failed"}:
-                event_name = (
-                    "tool.failed"
-                    if event_type == "tool.completed" and kwargs.get("is_error")
-                    else event_type
-                )
-                events.enqueue(event_name, {"message_id": message_id, "tool_name": tool_name, "preview": preview, "args": args})
+                event_name = "tool.failed" if event_type == "tool.completed" and kwargs.get("is_error") else event_type
+                payload = {"message_id": message_id, "tool_name": tool_name, "preview": preview, "args": args}
+                if call_id := kwargs.get("tool_call_id"):  # parallel same-name calls finish in any order
+                    payload["tool_call_id"] = call_id
+                events.enqueue(event_name, payload)
 
         def _commentary(text: str, *, already_streamed: bool = False) -> None:
             # Mid-turn assistant commentary (Codex ``phase="commentary"``, text beside tool calls)

@@ -7,9 +7,11 @@ import os
 import time
 import uuid
 from datetime import datetime, timedelta, timezone, UTC
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Optional
 
 from gateway.session_persistence import _apply_to_held_row, _held_row_entry
+from gateway.session_routing_state import SessionStoreHost
 from persistence.conversation.sessions import parse_model_config
 from session_rules.session_ids import new_session_id
 
@@ -63,6 +65,25 @@ def is_delegate_child_row(row: dict) -> bool:
     return (bool(config.get("_delegate_from")) or row.get("created_source") == "subagent") and not chat_owned(config)
 
 
+def crash_turn_max_age() -> int:
+    """Oldest crash-left turn marker recovery still re-arms (older ones are cleared, never
+    resumed); the stuck-loop counter uses the same bound so it counts only turns that replay."""
+    try:
+        timeout = float(os.environ.get("HERMES_AGENT_TIMEOUT") or 1800)
+    except ValueError:
+        timeout = 1800.0
+    return max(60 * 60, int(max(1.0, timeout) * 2))
+
+
+def _is_live_turn_marker(entry: SessionEntry, epoch_now: float, max_age_seconds: int) -> bool:
+    """A turn marker the dead process left on a non-suspended session, recent enough to resume."""
+    started_at = entry.active_turn_started_at
+    if not entry.active_turn_token or started_at is None or entry.suspended:
+        return False
+    # Epoch arithmetic: a pre-upgrade naive marker reads as local time, an aware one exactly.
+    return max_age_seconds <= 0 or epoch_now - started_at.timestamp() <= max_age_seconds
+
+
 def chat_owned(config: dict) -> bool:
     """A /new continuation, or a row the user switched a chat onto: the chat's own conversation."""
     return "_reset_from" in config or bool(config.get(CHAT_ADOPTED_MARKER))
@@ -77,23 +98,8 @@ def auto_continue_freshness_window() -> float:
         return float(_AUTO_CONTINUE_FRESHNESS_SECS_DEFAULT)
 
 
-class SessionLifecycleMixin:
+class SessionLifecycleMixin(SessionStoreHost):
     """SessionStore explicit boundaries and crash-recovery markers."""
-
-    if TYPE_CHECKING:
-        _lock: Any
-        _entries: dict[str, SessionEntry]
-        _rows_pending: set[str]
-        def _lazy(self, name: str, factory: Any) -> Any: ...
-        def _ensure_loaded(self) -> None: ...
-        def _save_entry(self, session_key: str, *, entry_data: Optional[dict[str, Any]] = None, lock_held: bool = False, revision: Optional[int] = None) -> bool: ...
-        def _persist_entry_candidate(self, session_key: str, prepare_locked: Any, publish_locked: Any) -> bool: ...
-        def _routing_data_locked(self) -> dict[str, Any]: ...
-        def _next_full_snapshot_generation_locked(self) -> int: ...
-        def _persist_routing_data(self, data: dict[str, Any], generation: int) -> bool: ...
-        def _drop_routes_locked(self, keys: list[str]) -> None: ...
-        def _routing_save_locked(self, *replaced: str) -> tuple[dict[str, Any], int]: ...
-        def _has_active_processes_safe(self, session_key: str, *, context: str) -> bool: ...
 
     def _is_session_ended_in_db(self, session_id: str, session_key: Optional[str] = None) -> bool:
         """True iff state.db says the session is gone: ended (non-null end_reason), hard-deleted
@@ -202,21 +208,13 @@ class SessionLifecycleMixin:
             entry = self._entries.get(session_key)
             if entry is None or mutate(entry) is False:
                 return False
-            needs_reconcile = (
-                not getattr(self, "_routing_db_loaded", False)
-                and getattr(self, "_routing_fallback_baseline", None) is not None
-            )
-            data = None if needs_reconcile else self._routing_data_locked()
-            generation = 0 if needs_reconcile else self._next_full_snapshot_generation_locked()
-        if needs_reconcile:
-            # Reconcile recovered state.db off-lock before a full-index write so DB-only routes
-            # are never erased if state.db recovered after startup fallback.
+            save = None if self._state.awaits_db_reconcile else self._routing_save_locked()
+        if save is None:
+            # Reconcile a recovered state.db off-lock first, so the full write keeps DB-only routes.
             self._ensure_loaded()
             with self._lock:
-                data = self._routing_data_locked()
-                generation = self._next_full_snapshot_generation_locked()
-        assert data is not None
-        self._persist_routing_data(data, generation)
+                save = self._routing_save_locked()
+        self._persist_routing_data(*save)
         return True
 
     def _update_entry_metadata(self, session_key: str, mutate) -> bool:
@@ -239,7 +237,7 @@ class SessionLifecycleMixin:
         self._ensure_loaded()
         with self._lock:
             changed = sum(1 for entry in self._entries.values() if mutate(entry))
-            held = getattr(self, "_unparsed_routes", None) or {}
+            held = self._unparsed_routes
             for key, data in list(held.items()):  # a held row gets the verdict now, on disk too
                 updated = _apply_to_held_row(data, mutate)
                 if updated is not None:
@@ -300,6 +298,60 @@ class SessionLifecycleMixin:
         newer turn owns it."""
         return self._persist_turn_marker(session_key, None, None, expected_token=token)
 
+    def turn_strikes(self, max_age_seconds: int, keys: Optional[Iterable[str]] = None) -> dict[str, tuple]:
+        """``{key: (conversation, turn_token)}`` naming one interrupted turn each for the stuck-loop
+        counter: every crash-left marker :meth:`recover_interrupted_turns` would re-arm (including
+        held plugin-platform rows in ``_unparsed_routes``), or the sessions under *keys* (token None
+        when recovery would not re-arm theirs). The conversation is the route entry's creation stamp:
+        compression rotates ``session_id`` on the same entry, while ``/new``, ``/resume`` and resets
+        publish a fresh entry, so only those restart a count."""
+        self._ensure_loaded()
+        epoch_now = time.time()
+
+        def _conversation(entry: SessionEntry) -> str:
+            return entry.created_at.isoformat() if entry.created_at else entry.session_id
+
+        def _entry_for(key: str) -> Optional[SessionEntry]:
+            entry = self._entries.get(key)
+            if entry is not None:
+                return entry
+            held = self._unparsed_routes.get(key)
+            return _held_row_entry(held) if held is not None else None
+
+        with self._lock:
+            if keys is not None:
+                out: dict[str, tuple] = {}
+                for key in keys:
+                    entry = _entry_for(key)
+                    if entry is not None:
+                        tok = entry.active_turn_token if _is_live_turn_marker(entry, epoch_now, max_age_seconds) else None
+                        out[key] = (_conversation(entry), tok)
+                return out
+            live = {key: (_conversation(entry), entry.active_turn_token) for key, entry in self._entries.items()
+                    if _is_live_turn_marker(entry, epoch_now, max_age_seconds)}
+            for key, data in self._unparsed_routes.items():
+                if key not in live and (entry := _held_row_entry(data)) is not None and _is_live_turn_marker(entry, epoch_now, max_age_seconds):
+                    live[key] = (_conversation(entry), entry.active_turn_token)
+            return live
+
+    def suspend_sessions(self, session_keys: Iterable[str]) -> list[str]:
+        """Suspend every matching session (including held plugin-platform rows) in one save.
+        Returns the keys that transitioned from non-suspended to suspended."""
+        targets = set(session_keys)
+        if not targets:
+            return []
+        suspended: list[str] = []
+
+        def _suspend(entry: SessionEntry) -> bool:
+            if entry.session_key not in targets or entry.suspended:
+                return False
+            entry.suspended = True
+            suspended.append(entry.session_key)
+            return True
+
+        self._update_all_entries_locked(_suspend)
+        return suspended
+
     def recover_interrupted_turns(self, max_age_seconds: int = 60 * 60) -> int:
         """Promote crash-left turn markers into ``resume_pending`` (unclean startup only).
         Old/invalid markers are cleared without resuming; suspended sessions are never re-armed.
@@ -311,12 +363,7 @@ class SessionLifecycleMixin:
             nonlocal promoted
             if not entry.active_turn_token:
                 return False
-            started_at = entry.active_turn_started_at
-            # Epoch arithmetic: a pre-upgrade naive marker reads as local time, an aware one exactly.
-            marker_is_stale = started_at is None or (
-                max_age_seconds > 0 and epoch_now - started_at.timestamp() > max_age_seconds
-            )
-            if not marker_is_stale and not entry.suspended:
+            if _is_live_turn_marker(entry, epoch_now, max_age_seconds):
                 if entry.resume_pending:
                     # A drain-timeout marker is more specific; keep it.
                     if entry.last_resume_marked_at is None:
@@ -390,12 +437,12 @@ class SessionLifecycleMixin:
 
         self._ensure_loaded()
         with self._lock:
-            held = getattr(self, "_unparsed_routes", None) or {}
+            held = self._unparsed_routes
             removed_keys = [key for key, entry in list(self._entries.items()) if _idle(entry.session_key, entry)]
             # A held route (platform not registered yet) expires on the same clock, or it outlives every peer.
             removed_keys += [key for key, data in held.items()
                              if key not in self._entries and _idle(key, _held_row_entry(data))]
-            self._drop_routes_locked(removed_keys)
+            self._state.drop_routes_locked(removed_keys)
             save = self._routing_save_locked() if removed_keys else None
         if save is not None:
             self._persist_routing_data(*save)

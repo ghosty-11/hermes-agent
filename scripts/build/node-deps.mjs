@@ -259,7 +259,7 @@ function dependencyInputs({ source, workspaces, env, nativeToolchain, electron }
 
 /** Install the full requested workspace union in one strict, locked operation.
  *  ``electron: false`` leaves Desktop's Electron binary unprepared, for builds that never run it. */
-export function prepareNodeDependencies({ source, workspaces, env = process.env, reuse = false, install = true, nativeToolchain, preparedSource = source, electron = true }) {
+export function prepareNodeDependencies({ source, workspaces, env = process.env, reuse = false, reinstall = false, install = true, nativeToolchain, preparedSource = source, electron = true }) {
   source = resolve(source)
   preparedSource = resolve(preparedSource)
   if (!Array.isArray(workspaces) || workspaces.length === 0) {
@@ -284,7 +284,9 @@ export function prepareNodeDependencies({ source, workspaces, env = process.env,
     previous.recover()
     // Reuse validates and re-prepares the PREPARED tree, never the original source
     // (the installed preparation is the one admission runs against).
-    if (reuse && reusable(lock, { source: preparedSource, receipt, installedLock, key, nativeKey })) {
+    // `reinstall` (`hermes desktop --force-build`) installs over a matching receipt, which proves
+    // only each package's manifest: a package missing other files is repaired, and re-receipted.
+    if (reuse && !reinstall && reusable(lock, { source: preparedSource, receipt, installedLock, key, nativeKey })) {
       lock.check()
       if (prepareElectron) prepareElectronRuntime({ source: preparedSource, install, env, run: lock.run })
       console.log(`node-deps: reusing completed install (${selected.join(', ')})`)
@@ -351,6 +353,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const { values } = parseArgs({ options: {
     source: { type: 'string' }, workspace: { type: 'string', multiple: true },
     reuse: { type: 'boolean', default: false },
+    reinstall: { type: 'boolean', default: false },
     'no-install': { type: 'boolean', default: false },
     'native-toolchain': { type: 'string' },
     'prepared-source': { type: 'string' }, 'check-prepared': { type: 'boolean', default: false },
@@ -358,7 +361,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   if (!values.source) throw new Error('--source is required')
   try {
     const result = prepareNodeDependencies({ source: values.source, workspaces: values.workspace,
-      reuse: values.reuse || values['check-prepared'], install: !values['no-install'] && !values['check-prepared'],
+      reuse: values.reuse || values['check-prepared'], reinstall: values.reinstall,
+      install: !values['no-install'] && !values['check-prepared'],
       nativeToolchain: values['native-toolchain'], preparedSource: values['prepared-source'] })
     if (values['check-prepared']) console.log(JSON.stringify(result))
   } catch (error) {
