@@ -165,8 +165,8 @@ def _workspace_tree_mirrors_root(
             elif not counterpart.is_file():
                 # Content-hashed dashboard chunks are not Python import
                 # candidates. Their directories and entry types must match
-                # if present; only a missing regular JS leaf is harmless.
-                if target == dashboard_assets and child.suffix == ".js":
+                # if present; only a missing regular JS/CSS leaf is harmless.
+                if target == dashboard_assets and child.suffix in {".js", ".css"}:
                     try:
                         counterpart.lstat()
                     except FileNotFoundError:

@@ -3136,10 +3136,15 @@ def test_selected_site_accepts_divergent_generated_dashboard_chunks(tmp_path, na
 
     project, site, package, mapped, _ = _editable_mirror_layout(
         tmp_path, mapping_key="hermes_cli")
-    for parent, name in ((package, "WebhooksPage-new.js"), (mapped, "WebhooksPage-old.js")):
+    for parent, names in (
+        (package, ("WebhooksPage-new.js", "index-new.css")),
+        (mapped, ("WebhooksPage-old.js", "index-old.css")),
+    ):
         assets = parent / "web_dist" / "assets"
         assets.mkdir(parents=True)
-        (assets / name).write_text("export {};\n", encoding="utf-8")
+        for name in names:
+            body = "export {};\n" if name.endswith(".js") else "body {}\n"
+            (assets / name).write_text(body, encoding="utf-8")
     _standard_editable_pth(site, project, mapping_key="hermes_cli", namespace_key=namespace_key)
 
     assert selected_import_paths(project) == (project.resolve(), site)
@@ -3153,6 +3158,9 @@ def test_selected_site_accepts_divergent_generated_dashboard_chunks(tmp_path, na
     ("web_dist/assets", "chunk.js", "workspace-link"),
     ("web_dist/assets", "chunk.js", "root-link"),
     ("web_dist/other", "chunk.js", "file"),
+    ("web_dist/assets", "chunk.css", "workspace-link"),
+    ("web_dist/assets", "chunk.css", "root-link"),
+    ("web_dist/other", "chunk.css", "file"),
 ])
 def test_selected_site_refuses_non_dashboard_chunk_drift(tmp_path, location, name, kind):
     from pm.extras import selected_import_paths
