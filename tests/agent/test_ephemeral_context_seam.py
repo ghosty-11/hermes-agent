@@ -82,8 +82,9 @@ class _FakeAgent:
         self._session_persist_lock = threading.RLock()
         self._restore_primary_runtime = lambda: None
         self._session_db = None
-        self._turn_origin = "__unset__"
+        self._gateway_turn_origin = "__unset__"
         self._ephemeral_context_withheld = "__unset__"
+        self.valid_tool_names = set()
 
     def _ensure_db_session(self):
         pass
@@ -323,7 +324,19 @@ def test_pre_llm_call_payload_carries_server_created_turn_origin(agent_db):
         _build(agent, turn_origin=origin)
 
     assert captured["payload"]["turn_origin"] == origin
-    assert agent._turn_origin == origin
+    assert agent._gateway_turn_origin == origin
+
+
+def test_fork_turn_origin_string_survives_build_turn_context(agent_db):
+    agent, _db = agent_db
+    origin = {"event_id": "evt-9", "kind": "ambient", "response_policy": "discretionary"}
+    agent._turn_origin = "background_review"
+    with _hook_results([]) as captured:
+        _build(agent, turn_origin=origin)
+
+    assert agent._turn_origin == "background_review"
+    assert agent._gateway_turn_origin == origin
+    assert captured["payload"]["turn_origin"] == origin
 
 
 def test_malformed_turn_origin_is_dropped_fail_closed(agent_db):
@@ -331,7 +344,7 @@ def test_malformed_turn_origin_is_dropped_fail_closed(agent_db):
     with _hook_results([]):
         ctx = _build(agent, turn_origin={"event_id": "evt-8", "kind": "ambient",
                                          "response_policy": "whenever-i-feel-like-it"})
-    assert agent._turn_origin is None, "an unverifiable policy must never reach plugins"
+    assert agent._gateway_turn_origin is None, "an unverifiable policy must never reach plugins"
     assert ctx.ephemeral_user_context == ""
 
 

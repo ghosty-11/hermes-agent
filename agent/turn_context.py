@@ -758,7 +758,7 @@ _PER_TURN_RESET_STATE: tuple[tuple[str, Any], ...] = (
     ("_pre_verify_nudges", 0),
     # Per-turn companion state: cleared at turn start
     # so one turn's origin/withholding reason can't leak into the next turn.
-    ("_turn_origin", None),
+    ("_gateway_turn_origin", None),
     ("_ephemeral_context_withheld", None),
     ("_lsp_turn_end_notes", 0),
     ("_finite_completion_rounds", 0), ("_finite_completion_timed_out", False), ("_finite_completion_deadline", None),
@@ -1107,7 +1107,7 @@ def _collect_pre_llm_call_context(
             platform=platform,
             parent_session_id=getattr(agent, "_parent_session_id", None) or "",
             sender_id=getattr(agent, "_user_id", None) or "",
-            turn_origin=getattr(agent, "_turn_origin", None),
+            turn_origin=getattr(agent, "_gateway_turn_origin", None),
         )
         try:
             # Spill oversized per-hook context to disk so a runaway plugin can't inflate every subsequent
@@ -1569,10 +1569,10 @@ def build_turn_context(
     try:
         from gateway.turn_origin import normalize_turn_origin as _normalize_origin
         _origin = _normalize_origin(turn_origin)
-        agent._turn_origin = _origin.as_dict() if _origin is not None else None
+        agent._gateway_turn_origin = _origin.as_dict() if _origin is not None else None
     except Exception:
         logger.debug("turn origin normalization unavailable; running without origin", exc_info=True)
-        agent._turn_origin = None
+        agent._gateway_turn_origin = None
 
     restrict_replayable = _restricted_companion_posture(agent)
     # Before turn-start compaction: its summary request quotes recent user turns, this one included,

@@ -1262,8 +1262,6 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 # Server-created TurnOrigin (plan S02): trusted admission metadata —
                 # response policy and origin kind for the turn; never derived from text.
                 kwargs["turn_origin"] = ctx.turn_origin
-            if ctx.moa_config is not None:
-                kwargs["moa_config"] = ctx.moa_config
             from gateway.session_onboarding import arm_onboarding_turn
             prelude = arm_onboarding_turn(agent, self._approval_owner, agent_history)
             if prelude is not None and _accepts_keyword(agent.run_conversation, "prelude"):

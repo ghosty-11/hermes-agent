@@ -444,6 +444,7 @@ def test_a_launch_that_ran_the_update_tail_leaves_startup_to_judge_currency_agai
 
     assert venv_sync.prepare_launch(root, []) == store_python
     assert not venv_sync.completion_pending_path(root).exists(), "the tail ran in this process"
+    monkeypatch.delenv("HERMES_INSTALL_ROOT", raising=False)
     monkeypatch.setattr(paths, "repo_root", lambda: root)  # check_runtime judges the executing checkout
     monkeypatch.setattr(importlib.import_module("pm.install"), "venv_is_current", lambda **k: False)
     assert "out of sync" in (venv_sync.check_runtime(root) or "")
@@ -480,6 +481,7 @@ def test_boot_maintenance_after_a_current_launch_leaves_startup_to_judge_currenc
 
     boot_bootstrap.maybe_run_boot_bootstrap(root)
     assert bool(ran) == (case in ("new-revision", "owed-step-retry"))
+    monkeypatch.delenv("HERMES_INSTALL_ROOT", raising=False)
     monkeypatch.setattr(paths, "repo_root", lambda: root)  # check_runtime judges the executing checkout
     monkeypatch.setattr(importlib.import_module("pm.install"), "venv_is_current", lambda **k: False)
     assert "out of sync" in (venv_sync.check_runtime(root) or "")
