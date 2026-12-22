@@ -291,7 +291,8 @@ def test_gateway_origin_applies_switch_without_a_fork_consuming_it(tmp_path, mon
         assert delegation_backends.apply_requested_tool_rebuild(parent) is False
         assert "option" not in _task_props(parent.tools[0]["function"])
 
-        parent._turn_origin = {"event_id": "turn-2", "kind": "direct", "response_policy": "required"}
+        parent._turn_origin = None
+        parent._gateway_turn_origin = {"event_id": "turn-2", "kind": "direct", "response_policy": "required"}
         assert delegation_backends.apply_requested_tool_rebuild(parent) is True
         assert _task_props(parent.tools[0]["function"])["option"]["enum"] == ["fast", "deep", "refused"]
         assert delegation_backends.apply_requested_tool_rebuild(parent) is False

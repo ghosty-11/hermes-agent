@@ -365,9 +365,11 @@ def test_current_launch_answers_without_a_worker_and_startup_reuses_its_verdict(
     monkeypatch.setattr(client, "_request", lambda *a, **k: pytest.fail("a current launch started a PM worker"))
 
     assert venv_sync.prepare_launch(root, []) == store_python
+    monkeypatch.delenv("HERMES_INSTALL_ROOT", raising=False)
     monkeypatch.setattr(paths, "repo_root", lambda: root)  # check_runtime judges the executing checkout
     monkeypatch.setattr(engine, "venv_is_current", lambda **k: pytest.fail("startup recomputed the launch's verdict"))
     assert venv_sync.check_runtime(root) is None
+    assert venv_sync._LAUNCH_CURRENCY == {}
 
 
 @pytest.mark.platforms("posix")

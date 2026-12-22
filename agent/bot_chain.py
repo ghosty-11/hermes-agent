@@ -75,7 +75,7 @@ def on_turn_start(agent: Any, turn_author: Optional[dict], display_kind: Optiona
     message carries the answer, which is one more hop; a person's message ends the chain. A fork
     (background review, side question) shares the session id but is not the conversation: no change."""
     origin = getattr(agent, "_turn_origin", None)
-    # Fork markers are strings; gateway origin mappings still describe conversation turns.
+    # Fork markers are non-empty strings on _turn_origin; gateway origin dicts live on _gateway_turn_origin.
     if isinstance(origin, str) and origin:
         return
     settings = _settings()

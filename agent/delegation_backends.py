@@ -129,6 +129,7 @@ def apply_requested_tool_rebuild(agent: Any) -> bool:
     session row so a later fresh agent restores them. True when the tool list changed. Forks (background review, ``/btw``) and
     subagents share the session's key but never take its request."""
     origin = getattr(agent, "_turn_origin", None)
+    # Fork markers are non-empty strings on _turn_origin; gateway origin dicts live on _gateway_turn_origin.
     if (isinstance(origin, str) and origin) or getattr(agent, "_delegate_depth", 0):
         return False
     key = _current_session_key(agent)

@@ -143,7 +143,7 @@ def test_a_review_fork_neither_resets_nor_advances_the_chain(bot_chain):
 
 def test_gateway_origin_does_not_bypass_bot_hop_limit(bot_chain):
     beta = _agent("beta-chat")
-    beta._turn_origin = {
+    beta._gateway_turn_origin = {
         "event_id": "prior-turn", "kind": "scheduled", "response_policy": "required",
     }
     _turn(bot_chain, beta, {"id": "bot:alpha", "name": "alpha", "is_bot": True, "hops": 4})
@@ -154,7 +154,7 @@ def test_gateway_origin_does_not_bypass_bot_hop_limit(bot_chain):
 def test_human_turn_resets_chain_after_gateway_origin(bot_chain):
     beta = _agent("beta-chat")
     _turn(bot_chain, beta, {"id": "bot:alpha", "name": "alpha", "is_bot": True, "hops": 4})
-    beta._turn_origin = {
+    beta._gateway_turn_origin = {
         "event_id": "prior-turn", "kind": "direct", "response_policy": "required",
     }
     _turn(bot_chain, beta)
