@@ -3518,6 +3518,45 @@ def test_selected_site_refuses_executable_editable_placeholder(tmp_path):
         selected_import_paths(project)
 
 
+def test_canonical_ast_dump_matches_certified_fingerprint_and_rejects_mutations(tmp_path):
+    import ast
+    import hashlib
+    from pm import extras
+
+    project = _dependency_project(tmp_path)
+    site = _selected_site(project)
+    finder = _standard_editable_pth(site, project)
+
+    def _fingerprint(path):
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+        for node in tree.body:
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                names = [target.id for target in targets if isinstance(target, ast.Name)]
+                if set(names) & {"MAPPING", "NAMESPACES", "PATH_PLACEHOLDER"}:
+                    node.value = ast.Constant(None)
+        return hashlib.sha256(extras._canonical_ast_dump(tree).encode("utf-8")).hexdigest()
+
+    canonical_fp = _fingerprint(finder)
+    assert canonical_fp in extras._CERTIFIED_EDITABLE_FINGERPRINTS
+    assert canonical_fp == "afde38c19f3bc9cf1e9eb341498e85213ad60e6d494fc040d87d47fb414c8267"
+
+    # Mutated ASTs (extra statement, added decorator, altered body/name) must never match.
+    for extra in ("    pass\n", "    _x = 1\n"):
+        mutated = _standard_editable_pth(site, project, extra_statement=extra)
+        assert _fingerprint(mutated) not in extras._CERTIFIED_EDITABLE_FINGERPRINTS
+    base_tree = ast.parse("def f():\n    return 1\n")
+    dec_tree = ast.parse("@d\ndef f():\n    return 1\n")
+    ann_tree = ast.parse("def f() -> int:\n    return 1\n")
+    ren_tree = ast.parse("def g():\n    return 1\n")
+    base_dump = extras._canonical_ast_dump(base_tree)
+    assert extras._canonical_ast_dump(dec_tree) != base_dump
+    assert extras._canonical_ast_dump(ann_tree) != base_dump
+    assert extras._canonical_ast_dump(ren_tree) != base_dump
+    with pytest.raises(TypeError, match="expected AST"):
+        extras._canonical_ast_dump("not-an-ast")
+
+
 def test_selected_site_accepts_virtualenv_shim_without_search_path(tmp_path, monkeypatch):
     import hashlib
     from pm import extras

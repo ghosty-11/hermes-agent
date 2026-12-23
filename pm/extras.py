@@ -175,6 +175,40 @@ def _workspace_tree_mirrors_root(
     return True
 
 
+def _canonical_ast_dump(node: ast.AST) -> str:
+    """Version-stable equivalent of Python 3.13+ ``ast.dump(..., include_attributes=False, show_empty=False)``.
+
+    Python 3.11/3.12 emit empty list fields (e.g. ``decorator_list=[]``, ``type_ignores=[]``)
+    and ``None``-default optional fields that Python 3.13+ omits by default, changing the
+    SHA-256 fingerprint of identical editable-finder source across runtimes.
+    """
+    if sys.version_info >= (3, 13):
+        return ast.dump(node, include_attributes=False, show_empty=False)
+
+    def _format(value: object) -> str:
+        if isinstance(value, ast.AST):
+            cls = value.__class__
+            parts: list[str] = []
+            for name in value._fields:
+                try:
+                    field_value = getattr(value, name)
+                except AttributeError:
+                    continue
+                if field_value is None and getattr(cls, name, ...) is None:
+                    continue
+                if isinstance(field_value, list) and not field_value:
+                    continue
+                parts.append(f"{name}={_format(field_value)}")
+            return f"{cls.__name__}({', '.join(parts)})"
+        if isinstance(value, list):
+            return f"[{', '.join(_format(item) for item in value)}]"
+        return repr(value)
+
+    if not isinstance(node, ast.AST):
+        raise TypeError(f"expected AST, got {node.__class__.__name__}")
+    return _format(node)
+
+
 def _certified_executable_pth(pth: Path, site: Path, root: Path,
                               environment: Path, workspace: Path, line: str) -> tuple[Path, ...] | None:
     """The project root, selected site and environment are checked for the
@@ -241,7 +275,7 @@ def _certified_executable_pth(pth: Path, site: Path, root: Path,
             except (ValueError, TypeError, SyntaxError):
                 return None
         node.value = ast.Constant(None)
-    fingerprint = hashlib.sha256(ast.dump(tree, include_attributes=False).encode("utf-8")).hexdigest()
+    fingerprint = hashlib.sha256(_canonical_ast_dump(tree).encode("utf-8")).hexdigest()
     if fingerprint not in _CERTIFIED_EDITABLE_FINGERPRINTS:
         return None
     mapping = values.get("MAPPING")
