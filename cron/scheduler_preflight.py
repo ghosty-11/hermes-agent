@@ -504,12 +504,38 @@ def shared_route_serves(target: dict) -> bool:
     }
 
 
-def _preflight_check_delivery(job: dict) -> Optional[str]:
+def _live_delivery_platform(platform_name: str, live_adapters) -> bool:
+    """True when a live in-process transport can deliver to ``platform_name``.
+
+    Mirrors ``gateway.delivery.resolve_delivery_transport`` eligibility: a native adapter for the
+    platform, or a Relay adapter that advertises fronting it. Used by preflight so a multiplexed
+    secondary-profile job — whose OWN config never carries platform credentials — is not blocked
+    while the gateway that will actually deliver holds a connected adapter (same defect family as
+    #83197 part 2).
+    """
+    if not live_adapters:
+        return False
+    try:
+        from gateway.config import Platform
+
+        platform = Platform(platform_name.lower())
+        if live_adapters.get(platform) is not None:
+            return True
+        relay = live_adapters.get(Platform.RELAY)
+        fronts = getattr(relay, "fronts_platform", None)
+        return relay is not None and callable(fronts) and bool(fronts(platform))
+    except Exception:
+        return False
+
+
+def _preflight_check_delivery(job: dict, live_adapters=None) -> Optional[str]:
     """Check delivery targets resolve to configured platforms. Every destination (``origin`` and
     ``all`` expanded) first goes through delivery's own ``resolve_cron_destination``, so a platform
     that left core is blocked with the install exactly when delivery would name it, and passed when
     a primary route serves the parsed chat. ``origin``/``all`` get no other check (no gateway-config
-    load). Unknown platform always blocks; known platform blocks
+    load). Unknown platform always blocks; a known platform with a LIVE in-process transport (see
+    ``_live_delivery_platform``) is accepted without a config load, because delivery uses that
+    adapter regardless of this profile's credentials; otherwise it blocks
     only if the gateway config loads AND reports it unconnected; config load failures fail OPEN.
     ``failure_deliver`` gets the same platform rules — a typo'd failure platform would otherwise only
     surface when a failure occurs (NS-788) — but a failure-only destination the resolver cannot reach
@@ -557,6 +583,8 @@ def _preflight_check_delivery(job: dict) -> Optional[str]:
                 "delivery target. Fix the job's `deliver` value or configure "
                 "the platform's gateway credentials."
             )
+        if _live_delivery_platform(platform_name, live_adapters):
+            continue
         if connected is None:
             try:
                 from gateway.config import load_gateway_config
@@ -698,7 +726,7 @@ def prepare_no_agent_delivery(job: dict, job_id: str) -> None:
         logger.debug("Job '%s': no_agent delivery dry run failed", job_id, exc_info=True)
 
 
-def _preflight_job_config(job: dict, cfg: dict) -> Optional[str]:
+def _preflight_job_config(job: dict, cfg: dict, live_adapters=None) -> Optional[str]:
     """Pre-dispatch validation: return a reason (missing key, unconfigured delivery, unready skill)
     so the caller refuses BEFORE building agent machinery or burning an LLM call. Every check fails
     open — preflight blocks only on an affirmative misconfiguration verdict.
@@ -709,7 +737,7 @@ def _preflight_job_config(job: dict, cfg: dict) -> Optional[str]:
     for name, check in (
         ("provider_key", lambda: _preflight_check_provider_key(job, cfg)),
         ("skills", lambda: _preflight_check_skills(job)),
-        ("delivery", lambda: _preflight_check_delivery(job))):
+        ("delivery", lambda: _preflight_check_delivery(job, live_adapters))):
         try:
             reason = check()
         except Exception:

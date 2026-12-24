@@ -1622,11 +1622,14 @@ def _load_prefill_messages(cfg: dict, job_id: str) -> Optional[list]:
         return None
 
 
-def _preflight_or_block(job: dict, job_id: str, job_name: str, cfg: dict) -> Optional[tuple]:
+def _preflight_or_block(
+    job: dict, job_id: str, job_name: str, cfg: dict, live_adapters=None,
+) -> Optional[tuple]:
     """Pre-dispatch config validation: refuse unrunnable jobs (missing key, unready skill,
     unconfigured delivery) BEFORE AIAgent is built. run_one_job keys off BLOCKED_CONFIG_MARKER to
     record blocked_config and alert once (`preflight_alerted` bit). Must run after the wake gate so
     silent ticks stay silent. Opt-out: `cron.preflight: false`. Returns failure tuple or None.
+    ``live_adapters``: the live delivery transports (see ``_live_delivery_platform``).
     """
     # --------------------------------------------------------------- Pre-dispatch configuration validation
     # (T1-26). A job whose configuration cannot possibly produce a successful run — missing provider API key
@@ -1638,7 +1641,7 @@ def _preflight_or_block(job: dict, job_id: str, job_name: str, cfg: dict) -> Opt
     _pf_reason = None
     try:
         if _cron_preflight_enabled(cfg):
-            _pf_reason = _preflight_job_config(job, cfg)
+            _pf_reason = _preflight_job_config(job, cfg, live_adapters)
             if not _pf_reason and job.get("preflight_alerted"):
                 # Config healthy again: clear alert-once marker so a future break re-alerts.
                 with contextlib.suppress(Exception):
@@ -2270,7 +2273,9 @@ class _CronAgentSetup:
     fallback_notice: Optional[str] = None
 
 
-def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _CronAgentSetup:
+def _resolve_cron_agent_setup(
+    job: dict, job_id: str, job_name: str, jc, live_adapters=None,
+) -> _CronAgentSetup:
     """Resolve model/runtime/reasoning/pool for the run, in the original gate order: exfil guard ->
     preflight (may block) -> runtime (+ fallback chain) -> credential pool -> MCP."""
     _cfg = jc.cfg
@@ -2288,7 +2293,7 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
     # that would ship a stored credential off-host; hand-written jobs bypass create-time checks.
     _guard_job_credential_exfil(job)
 
-    setup.blocked = _preflight_or_block(job, job_id, job_name, _cfg)
+    setup.blocked = _preflight_or_block(job, job_id, job_name, _cfg, live_adapters)
     if setup.blocked is not None:
         return setup
 
@@ -2376,11 +2381,14 @@ class _FireAudit:
 def run_job(
     job: dict, *, defer_agent_teardown: Optional[list] = None, extra_prompt: Optional[str] = None,
     cancel_event: Optional[_CancelEventLike] = None, execution_id: Optional[str] = None,
+    live_adapters=None,
 ) -> tuple[bool, str, str, Optional[str]]:
     """Execute a single cron job. Returns (success, full_output_doc, final_response, error).
     ``defer_agent_teardown``: if a list, the live agent is appended instead of torn down; the caller
     MUST call ``_teardown_cron_agent(agent)`` AFTER delivery (a torn-down async client can't
-    deliver). ``extra_prompt``: per-fire context, never persisted.
+    deliver). ``extra_prompt``: per-fire context, never persisted. ``live_adapters``: the gateway
+    owner's live delivery transports (``gateway.session_cron.execute``; script-only fires pass the
+    ticker's), so preflight accepts a platform they can deliver to.
 
     ``defer_agent_teardown``: when a caller passes a list, ``run_job`` skips the agent's async-resource
     teardown (``agent.close()`` + ``cleanup_stale_async_clients()``) in its ``finally`` block and instead
@@ -2430,7 +2438,7 @@ def run_job(
         jc = _load_cron_job_config(job, job_id, job_name)
         _cfg = jc.cfg
         model = jc.model
-        setup = _resolve_cron_agent_setup(job, job_id, job_name, jc)
+        setup = _resolve_cron_agent_setup(job, job_id, job_name, jc, live_adapters)
         if setup.blocked is not None:
             return setup.blocked
         model = setup.model
@@ -3161,7 +3169,8 @@ def _run_one_job_body(
         _run_kwargs = {
             "defer_agent_teardown": _deferred_agents,
             "extra_prompt": extra_prompt,
-            "execution_id": execution_id}
+            "execution_id": execution_id,
+            "live_adapters": adapters}
         if fence.cancel_event is not None:
             _run_kwargs["cancel_event"] = fence.cancel_event
         outcome = _run_job_unless_cancelled(

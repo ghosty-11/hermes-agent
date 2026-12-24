@@ -67,7 +67,7 @@ async def test_cron_cancel_between_claim_and_execution_registration_stops_the_jo
     monkeypatch.setattr(run, '_profile_runtime_scope', lambda home: nullcontext())
     seen = {}
 
-    def run_job(job, *, extra_prompt, execution_id, cancel_event):
+    def run_job(job, *, extra_prompt, execution_id, cancel_event, live_adapters):
         seen['cancelled_at_start'] = cancel_event.is_set()
         return (False, '', '', 'cancelled')
     monkeypatch.setattr(scheduler, 'run_job', run_job)
@@ -105,15 +105,19 @@ async def test_owner_execution_binds_the_scheduler_cron_identity_inside_run_job(
     execution = create_execution('job', source='builtin', scheduled_instant='2026-10-08T09:00:00')
     record = mark_execution_running(execution['id'])
     db = storage_handle(tmp_path)
+    from gateway.config import Platform
     seed_session(db, 's', 'cron')
-    authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id='p', instance_id='test',
+    discord = object()
+    runner = SimpleNamespace(_draining=False, adapters={Platform.DISCORD: discord})
+    authority = SessionAuthority(runner, profile_id='p', instance_id='test',
                                  epoch=db.runtime.begin_epoch(instance_id='test'), persistence=storage_handle(tmp_path))
     authority.sessions['s'] = LiveSession(SimpleNamespace(platform=None, user_id='cron-owner'), 'route')
     monkeypatch.setattr(run, '_profile_runtime_scope', lambda home: nullcontext())
     seen = {}
 
-    def run_job(job, *, extra_prompt, execution_id, cancel_event):
+    def run_job(job, *, extra_prompt, execution_id, cancel_event, live_adapters):
         seen['execution_id'] = execution_id
+        seen['live_adapters'] = live_adapters
         seen['identity'] = current_cron_execution()
         return (True, 'doc', 'answer', None)
     monkeypatch.setattr(scheduler, 'run_job', run_job)
@@ -127,6 +131,7 @@ async def test_owner_execution_binds_the_scheduler_cron_identity_inside_run_job(
         assert await session_cron.execute(authority, SessionRef('p', 's'), row, policy) == 'answer'
     ident = seen['identity']
     assert seen['execution_id'] == execution['id'] != row['admission_id']
+    assert seen['live_adapters'] == {Platform.DISCORD: discord}  # owner's live transports reach preflight
     assert ident is not None and (ident.job_id, ident.job_name, ident.execution_id) == ('job', 'Job', execution['id'])
     assert (ident.source, ident.scheduled_instant, ident.started_at) == (
         'builtin', record['scheduled_instant'], record['started_at'])

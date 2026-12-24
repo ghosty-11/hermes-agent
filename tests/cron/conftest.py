@@ -84,12 +84,17 @@ def _reset_session_context_vars():
     _reset_all()
 
 
-def owner_execution_runner():
+def owner_execution_runner(*, live_adapters=None):
     """The production owner execution seam as a ``run_canonical_job`` replacement.
 
     This is not admission/RPC coverage: the real scheduler runs under the exact owner-store
     identity and profile scope. A plain function so a subprocess tick can install it too.
+    ``live_adapters``: the gateway's connected transports the owner delivers through.
     """
+    runner = None
+    if live_adapters is not None:
+        runner = SimpleNamespace(adapters=live_adapters, _primary_profile_name="default",
+                                 _served_profile_for_home=lambda home: "default")
     from gateway.session_contract import SessionRef
     from gateway.session_cron import current_execution, execute
     from persistence_assembly import open_persistence, profile_scope
@@ -107,6 +112,7 @@ def owner_execution_runner():
         authority = SimpleNamespace(
             persistence=store, sessions={ref.session_id: SimpleNamespace(
                 source=SimpleNamespace(user_id="cron-owner"))}, pending_results={})
+        authority.runner = runner
         request_id = execution_id or identity
         row = {"admission_id": identity, "request_id": request_id,
                "principal_id": "cron-owner", "owner_epoch": 1, "generation": 1, "payload": {"text": extra_prompt or ""}}

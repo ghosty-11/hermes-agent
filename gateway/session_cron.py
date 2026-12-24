@@ -285,6 +285,24 @@ def scheduler_execution_id(job_id, request_id):
     return request_id.removeprefix(cron_request_id(job_id, ''))
 
 
+def _live_delivery_adapters(authority):
+    """The owner's live transports, for the run's delivery preflight: a platform this profile holds
+    no credentials for is deliverable when the gateway that will send holds a connected adapter
+    (``cron.scheduler_preflight._live_delivery_platform``). Same map cron_fire hands the scheduler,
+    for the firing profile's home. None for an authority without a runner."""
+    runner = getattr(authority, "runner", None)
+    if runner is None:
+        return None
+    from gateway.cron_fire import _delivery_adapters
+    from hermes_constants import get_routing_process_hermes_home, hermes_home_key
+    home = authority_persistence(authority).scope.profile_dir
+    profile = None
+    if hermes_home_key(home) != hermes_home_key(get_routing_process_hermes_home()):
+        profile = getattr(runner, "_served_profile_for_home", None)
+        profile = profile(home) if profile is not None else None
+    return _delivery_adapters(runner, profile)
+
+
 def _run_identified(run_job, job, execution_id, **kwargs):
     """``run_job`` inside this fire's cron identity (``ctx.current_cron_execution()``).
 
@@ -367,8 +385,9 @@ async def execute(authority, ref, row, policy):
             # The forwarded ``cron.cancel`` carries no reason, so the operator's marker is read here
             # first: a stopped agent run reports "cancelled on request", not a lost fire claim.
             stop = _CombinedCancelEvent(CancelRequest(execution_id), cancel)
-            result = await asyncio.to_thread(_run_identified, run_job, job, execution_id,
-                                             extra_prompt=data['extra_prompt'], cancel_event=stop)
+            result = await asyncio.to_thread(
+                _run_identified, run_job, job, execution_id, extra_prompt=data['extra_prompt'],
+                cancel_event=stop, live_adapters=_live_delivery_adapters(authority))
         # run_job stamps run-side verdicts on ITS job copy (quota hold, unreachable model); the
         # firing scheduler's bookkeeping reads them off its own dict, so they ride the result.
         flags = {key: job[key] for key in RUN_JOB_FLAGS if key in job}
