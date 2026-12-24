@@ -104,5 +104,3 @@ class TestContextScopeSurvivesMissingDir:
         assert resolved != launch_dir
         assert any("does not exist" in r.getMessage() for r in caplog.records)
 
-
-

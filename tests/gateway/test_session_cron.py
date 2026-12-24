@@ -138,6 +138,29 @@ async def test_owner_execution_binds_the_scheduler_cron_identity_inside_run_job(
     assert current_cron_execution() is None
 
 
+def test_unresolved_secondary_profile_never_inherits_primary_delivery_adapters(tmp_path, monkeypatch):
+    """An unresolved secondary profile must not pass profile=None to _delivery_adapters,
+    which would silently inherit the primary gateway's adapter map."""
+    from gateway import session_cron
+    from gateway.config import Platform
+
+    primary_home = tmp_path / "primary"
+    secondary_home = tmp_path / "profiles" / "unknown-seat"
+    primary_home.mkdir()
+    secondary_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(primary_home))
+
+    runner = SimpleNamespace(
+        adapters={Platform.DISCORD: object()},
+        _served_profile_for_home=lambda _home: None,
+    )
+    authority = SimpleNamespace(
+        runner=runner,
+        persistence=SimpleNamespace(scope=SimpleNamespace(profile_dir=secondary_home)),
+    )
+    assert session_cron._live_delivery_adapters(authority) is None
+
+
 def test_draining_owner_still_answers_status_and_cancel_of_admitted_cron_work(tmp_path, monkeypatch):
     """A stop/restart sets ``_draining`` while it waits for in-flight cron work. The in-gateway
     firer polls ``status`` until the run settles: refusing it made the firer raise

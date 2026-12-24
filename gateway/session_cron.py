@@ -298,8 +298,10 @@ def _live_delivery_adapters(authority):
     home = authority_persistence(authority).scope.profile_dir
     profile = None
     if hermes_home_key(home) != hermes_home_key(get_routing_process_hermes_home()):
-        profile = getattr(runner, "_served_profile_for_home", None)
-        profile = profile(home) if profile is not None else None
+        lookup = getattr(runner, "_served_profile_for_home", None)
+        profile = lookup(home) if lookup is not None else None
+        if not profile:
+            return None
     return _delivery_adapters(runner, profile)
 
 
