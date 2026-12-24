@@ -609,9 +609,16 @@ class StreamingWaitMonitor:
         still be unwinding SSL BIOs (FD-recycle corruption); the OpenAI primary
         is replaced lazily."""
         _est_ctx = _cch().estimate_request_context_tokens(self.api_kwargs)
+        # Read BEFORE the cancel/abort: the attempt's own delta counter, so the one record left
+        # on the wedged-worker path says whether anything was arriving when the stream went quiet.
+        diag = getattr(getattr(self, "clients", None), "diag", None)
+        deltas = int(diag.get("deltas") or 0) if isinstance(diag, dict) else 0
+        progress = (f"the stream went quiet after {deltas} chunk{'s' if deltas != 1 else ''}"
+                    if deltas else "no chunks received")
         logger.warning(
-            "Stream stale for %.0fs (threshold %.0fs) — no chunks received. model=%s context=~%s tokens. Killing connection.",
-            elapsed, self._stream_stale_timeout, self.api_kwargs.get("model", "unknown"), f"{_est_ctx:,}",
+            "Stream stale for %.0fs (threshold %.0fs) — %s. model=%s context=~%s tokens. Killing connection.",
+            elapsed, self._stream_stale_timeout, progress,
+            self.api_kwargs.get("model", "unknown"), f"{_est_ctx:,}",
         )
         self.agent._buffer_diagnostic_status(
             f"⚠️ No response from provider for {int(elapsed)}s (model: {self.api_kwargs.get('model', 'unknown')}, "

@@ -2779,12 +2779,18 @@ class _StreamingCall(StreamingWaitMonitor):
         diag = self.clients.diag = self.agent._stream_diag_init()
         return diag
 
-    def _count_chunk(self, diag, chunk) -> None:
-        """Stamp liveness for a real chunk; diagnostics are best-effort."""
+    def _count_chunk(self, diag, chunk, content: bool = True) -> None:
+        """Stamp liveness for a real chunk; diagnostics are best-effort.
+
+        ``content`` marks a chunk that carried model output (a delta), as opposed to a wire
+        structural event such as a block start: that count is the progress the stale-kill line
+        reports."""
         self.last_chunk_time["t"] = time.time()
         self.agent._touch_activity("receiving stream response")
         with contextlib.suppress(Exception):
             diag["chunks"] = int(diag.get("chunks", 0)) + 1
+            if content:
+                diag["deltas"] = int(diag.get("deltas", 0)) + 1
             if diag.get("first_chunk_at") is None:
                 diag["first_chunk_at"] = self.last_chunk_time["t"]
                 api_timing_mark(self.agent, "first_chunk")
@@ -3371,10 +3377,10 @@ class _StreamingCall(StreamingWaitMonitor):
         try:
             for event in stream:
                 saw_stream_event = True
-                self._count_chunk(_diag, event)
+                event_type = getattr(event, "type", None)
+                self._count_chunk(_diag, event, content=event_type == "content_block_delta")
                 if self.agent._interrupt_requested:
                     break
-                event_type = getattr(event, "type", None)
                 if event_type == "message_stop":
                     saw_message_stop = True
                 elif event_type == "message_delta":

@@ -135,6 +135,56 @@ def test_worker_that_unwinds_after_a_kill_still_retries(monkeypatch, caplog):
 
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+@pytest.mark.parametrize(
+    ("delivers_deltas", "progress"),
+    [(True, "stream went quiet after 2 chunks"), (False, "no chunks received")],
+    ids=["mid-stream", "first-token"],
+)
+def test_stale_kill_log_line_reports_measured_progress(monkeypatch, caplog, delivers_deltas, progress):
+    """A stale kill is either "nothing ever arrived" or "the stream went quiet part-way through".
+    The kill line is the only record on the wedged-worker path (no retry follows an abandoned
+    attempt), so it must say which, read from the attempt's own chunk counter."""
+    monkeypatch.setenv("HERMES_STREAM_STALE_TIMEOUT", "0.3")
+    monkeypatch.setenv("HERMES_STREAM_STALE_GIVEUP", "5")
+    monkeypatch.setenv("HERMES_STREAM_RETRIES", "1")
+    agent = _anthropic_agent()
+    unblock = threading.Event()
+    agent._abort_request_anthropic_client = lambda client, reason=None: unblock.set()
+    opened = []
+
+    def _events():
+        opened.append(1)
+        if len(opened) > 1:
+            yield SimpleNamespace(type="message_stop")
+            return
+        yield SimpleNamespace(type="content_block_start", index=0,
+                              content_block=SimpleNamespace(type="text", text=""))
+        if delivers_deltas:
+            yield SimpleNamespace(type="content_block_delta", index=0,
+                                  delta=SimpleNamespace(type="text_delta", text="part"))
+            yield SimpleNamespace(type="content_block_delta", index=0,
+                                  delta=SimpleNamespace(type="text_delta", text="ial"))
+        unblock.wait(timeout=10.0)
+        raise httpx.RemoteProtocolError("peer closed connection without sending complete message body")
+        yield  # pragma: no cover - generator marker
+
+    agent._anthropic_client.messages.stream.side_effect = _stream_of(_events)
+    with caplog.at_level("WARNING"):
+        caller, _outcome = _call_in_thread(agent)
+        caller.join(timeout=15.0)
+    unblock.set()
+
+    assert not caller.is_alive(), "the call never ended"
+    assert len(opened) == 2, f"one kill, one retry: saw {len(opened)} attempts"
+    kill_lines = [r.getMessage() for r in caplog.records if "Stream stale for" in r.getMessage()]
+    assert len(kill_lines) == 1, kill_lines
+    line = kill_lines[0]
+    assert progress in line, line
+    # The static wording is kept only when it is true.
+    assert ("no chunks received" in line) == (not delivers_deltas), line
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
 def test_abandon_after_invisible_deltas_retries_instead_of_an_empty_stub(monkeypatch):
     """Whitespace-only text reached no consumer before the worker wedged: nothing was
     delivered, so the abandon must surface as a retryable error, not an empty partial stub."""
