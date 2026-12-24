@@ -14,7 +14,7 @@ timestamp or session UUID into any ``static`` block must fail immediately.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, UTC
 import hashlib
 import json
 from pathlib import Path
@@ -145,7 +145,7 @@ def render_classified_request_blocks(
         assert cls in VALID_BLOCK_CLASSES, f"Invalid block class {cls!r} on {name!r}"
         encoded = text.encode("utf-8")
         # Length-framed rolling SHA-256 prevents boundary-shift collisions.
-        rolling.update(f"{idx}:{name}:{len(encoded)}:".encode("utf-8"))
+        rolling.update(f"{idx}:{name}:{len(encoded)}:".encode())
         rolling.update(encoded)
         rolling.update(b"\x00")
         classified.append(
@@ -324,7 +324,7 @@ def test_same_day_clock_ticks_60s_3600s_and_distinct_sessions_keep_prefix_identi
     hermetic_env, monkeypatch
 ):
     """Across +0s, +60s, +3600s on the same day and distinct session IDs, every prefix block matches."""
-    t0 = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
+    t0 = datetime(2026, 12, 21, 10, 0, 0, tzinfo=UTC)
     schedule = [
         (t0, "sess-alpha-0001", "Check status turn 1", "recall-alpha"),
         (t0 + timedelta(seconds=60), "sess-beta-0002", "Check status turn 2", "recall-beta"),
@@ -362,7 +362,7 @@ def test_midnight_rollover_and_pass_session_id_preserve_frozen_prefix_to_first_b
 ):
     """Across midnight rollover and pass_session_id=True, blocks 0..4 stay byte-identical and
     timestamp_and_trailer (index 5) is the exact first dynamic divergence point."""
-    before_midnight = datetime(2026, 12, 21, 23, 59, 30, tzinfo=timezone.utc)
+    before_midnight = datetime(2026, 12, 21, 23, 59, 30, tzinfo=UTC)
     after_midnight = before_midnight + timedelta(seconds=60)  # 2026-12-22T00:00:30Z
 
     renders: list[list[ClassifiedBlock]] = []
@@ -398,7 +398,7 @@ def test_continuing_session_across_midnight_reuses_persisted_system_prompt_verba
 ):
     """Within an ongoing session, _restore_or_build_system_prompt keeps the full system prompt
     byte-identical across +60s, +3600s, and midnight rollover."""
-    t_start = datetime(2026, 12, 21, 23, 30, 0, tzinfo=timezone.utc)
+    t_start = datetime(2026, 12, 21, 23, 30, 0, tzinfo=UTC)
     sid = "20261221_233000_continuing"
     db = hermetic_env["db"]
 
@@ -430,7 +430,7 @@ def test_continuing_session_across_midnight_reuses_persisted_system_prompt_verba
 def test_request_archetypes_share_static_prefix_and_cache_breakpoint(hermetic_env, monkeypatch):
     """Router, subagent (with per-task system_message), and backlog drain items share the
     exact static prefix (tools + system_stable) and place cache_control[0] on system_stable."""
-    t0 = datetime(2026, 12, 21, 14, 0, 0, tzinfo=timezone.utc)
+    t0 = datetime(2026, 12, 21, 14, 0, 0, tzinfo=UTC)
     db = hermetic_env["db"]
 
     monkeypatch.setattr(hermes_time, "now", lambda: t0)
@@ -492,7 +492,7 @@ def test_request_archetypes_share_static_prefix_and_cache_breakpoint(hermetic_en
 def test_proven_red_live_timestamp_in_static_prefix_fails_immediately(hermetic_env, monkeypatch):
     """Negative test (proven RED): injecting a live wall-clock timestamp into system_stable
     or tool schemas causes verify_frozen_prefix_stability to fail immediately."""
-    t0 = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
+    t0 = datetime(2026, 12, 21, 10, 0, 0, tzinfo=UTC)
     t1 = t0 + timedelta(seconds=60)
     db = hermetic_env["db"]
 
@@ -521,7 +521,7 @@ def test_proven_red_live_timestamp_in_static_prefix_fails_immediately(hermetic_e
 def test_proven_red_session_uuid_in_static_prefix_fails_immediately(hermetic_env, monkeypatch):
     """Negative test (proven RED): injecting a session UUID into system_stable or tools
     at the exact same clock instant causes verify_frozen_prefix_stability to fail immediately."""
-    t0 = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
+    t0 = datetime(2026, 12, 21, 10, 0, 0, tzinfo=UTC)
     monkeypatch.setattr(hermes_time, "now", lambda: t0)
     db = hermetic_env["db"]
 
