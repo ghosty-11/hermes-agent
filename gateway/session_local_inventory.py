@@ -100,6 +100,13 @@ def _cli_startup_notices(enabled):
     return notices
 
 
+def _unplaced_toolsets(enabled, config, resolver):
+    """``enabled`` names the profile's registry, MCP servers, plugin toolsets and platform bundles cannot
+    place, through one resolver (its plugin lookups are cached per call)."""
+    known = resolver(config)
+    return [name for name in enabled if not known(name)]
+
+
 def _unknown_toolsets(enabled, config):
     """Main's "Unknown toolsets" startup warning (``HermesCLI._init_toolsets``), judged where the plugins
     load: the session's toolset names the profile's registry, MCP servers, plugin toolsets and platform
@@ -108,8 +115,21 @@ def _unknown_toolsets(enabled, config):
         return []
     with contextlib.suppress(Exception):
         from hermes_cli.toolset_validation import saved_toolset_resolver
-        known = saved_toolset_resolver(config)
-        return [name for name in enabled if not known(name)]
+        unknown = _unplaced_toolsets(enabled, config, saved_toolset_resolver)
+        if not unknown:
+            return []
+        # A plugin installed since the last launch is absent from the persisted plugin set the
+        # non-blocking probes answer from while a background discovery is in flight (#91757): wait
+        # for that discovery and judge only the names it left unplaced. A plugin that raises during
+        # import must not masquerade as a config error, so keep the first verdict and log it apart.
+        try:
+            from hermes_cli.plugins import discover_plugins
+
+            discover_plugins()
+            unknown = _unplaced_toolsets(unknown, config, saved_toolset_resolver)
+        except Exception:
+            logger.warning("plugin discovery failed while re-validating toolsets", exc_info=True)
+        return unknown
     return []
 
 
