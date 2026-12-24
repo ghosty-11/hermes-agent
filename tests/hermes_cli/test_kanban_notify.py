@@ -1178,3 +1178,48 @@ def test_gc_purges_blocked_task_that_never_done(kanban_home):
         assert kbn.list_notify_subs(conn, tid) == []
     finally:
         conn.close()
+
+
+def test_unseen_events_for_kinds_without_heartbeat_matches_non_heartbeat_index(kanban_home):
+    """The notifier claims with ``kinds=TERMINAL_KINDS`` (never ``heartbeat``) on every tick, so
+    that query must be served by ``idx_events_non_heartbeat``: without the literal predicate SQLite
+    uses ``idx_events_task`` and sorts, or scans the table after ``ANALYZE``."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_notify as kbn
+
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="index probe", assignee="worker1")
+        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="c-index")
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "heartbeat")
+            kb._append_event(conn, tid, "completed")
+            kb._append_event(conn, tid, "heartbeat")
+        conn.execute("ANALYZE")
+
+        def _kinds(kinds):
+            return lambda: [ev.kind for ev in kbn.unseen_events_for_sub(
+                conn, task_id=tid, platform="telegram", chat_id="c-index", kinds=kinds)[1]]
+
+        for kinds, expected in (
+            (("completed", "blocked"), ["completed"]),
+            (("heartbeat",), ["heartbeat", "heartbeat"]),
+            (None, ["heartbeat", "completed", "heartbeat"]),
+            ((), ["heartbeat", "completed", "heartbeat"]),
+        ):
+            selects = []
+            conn.set_trace_callback(lambda sql: selects.append(sql))
+            try:
+                assert _kinds(kinds)() == expected, kinds
+            finally:
+                conn.set_trace_callback(None)
+            select = next(sql for sql in selects if sql.lstrip().startswith("SELECT * FROM task_events"))
+            plan = " ".join(str(row[-1]) for row in conn.execute("EXPLAIN QUERY PLAN " + select))
+            if kinds and "heartbeat" not in kinds:
+                assert "idx_events_non_heartbeat" in plan, plan
+                assert "TEMP B-TREE" not in plan, plan
+            else:
+                assert "idx_events_non_heartbeat" not in plan, plan
+    finally:
+        conn.close()

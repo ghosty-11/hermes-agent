@@ -357,9 +357,16 @@ def unseen_events_for_sub(
     if cursor is None:
         return 0, []
     kind_list = list(kinds) if kinds else None
+    # A kind filter that already excludes heartbeat implies ``kind != 'heartbeat'``; stated
+    # literally, SQLite serves the read from the partial index ``idx_events_non_heartbeat`` instead
+    # of sorting ``idx_events_task`` (or scanning the table once a plan has statistics).
+    kind_clause = ""
+    if kind_list:
+        kind_clause = "AND kind != 'heartbeat' " if "heartbeat" not in kind_list else ""
+        kind_clause += "AND kind IN (" + ",".join("?" * len(kind_list)) + ") "
     q = (
         "SELECT * FROM task_events WHERE task_id = ? AND id > ? "
-        + ("AND kind IN (" + ",".join("?" * len(kind_list)) + ") " if kind_list else "")
+        + kind_clause
         + "ORDER BY id ASC"
     )
     params: list[Any] = [task_id, cursor]
