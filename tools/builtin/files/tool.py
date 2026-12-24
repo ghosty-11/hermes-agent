@@ -9,6 +9,7 @@ staleness state).
 import base64
 import binascii
 import errno
+import hashlib
 import json
 import logging
 import os
@@ -21,7 +22,14 @@ from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Optional
 
 from agent.file_safety import get_nt_namespace_error, get_read_block_error, is_blocked_device_path
-from tools.results import GUARDRAIL_REFUSAL_KEY
+from tools.results import (
+    GUARDRAIL_REFUSAL_KEY,
+    _ARCHIVE_PATH_RE,
+    _persist_hosted,
+    _resolve_storage_dir,
+    _write_to_sandbox,
+    _write_to_spillover,
+)
 from tools.user_device.routes import current_machine_shell
 from tools.builtin.files.v4a import PATCH_SHAPE_ERROR, PatchShape, patch_shape
 from tools.builtin.files.binary import has_binary_extension, is_sqlite_database
@@ -35,6 +43,7 @@ from tools.builtin.files import state as file_state
 from hermes_platform.host import facts
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
 from terminal_backends.backends import task_env_type
+from terminal_backends.hosted_scope import hosted_scope
 from terminal_backends.workspace_paths import (
     _expand_tilde, _hosted_tilde, _path_resolution_warning, _resolve_base_dir, _resolve_entry_for_task,
     _resolve_path_for_task)
@@ -43,87 +52,605 @@ from tools.builtin.files.guards import (
     _check_cross_profile_path, _check_protected_instruction_write, _check_sensitive_path,
     _is_internal_file_tool_content, _stale_overwrite_blocker, _stale_write_refusal)
 from tools.builtin.files.tracking import (
-    _bump_consecutive, _cap_read_tracker_data,
-    _check_not_found_cache, _dedup_lookup,
-    _file_metadata, _file_version, _invalidate_dedup_for_path, _on_host,
-    _mark_verification_stale, _note_read_coverage, _note_read_served, _patch_failure_lock,
-    _patch_failure_tracker, _read_tracker, _read_tracker_lock, _record_not_found,
-    _record_patch_failure, _reset_patch_failures, _task_data, is_programmatic_read)
+    _READ_BINGE_WARN_BYTES, _bump_consecutive, _cap_read_tracker_data,
+    _check_not_found_cache, _covering_range_for_line, _dedup_lookup,
+    _file_metadata, _file_version, _find_gen_coverage, _invalidate_dedup_for_path,
+    _mark_verification_stale, _note_gen_coverage, _note_read_coverage, _note_read_served,
+    _on_host, _patch_failure_lock, _patch_failure_tracker, _read_tracker,
+    _read_tracker_lock, _record_not_found, _record_patch_failure, _reset_patch_failures,
+    _task_data, is_programmatic_read)
 
 logger = logging.getLogger(__name__)
 
 
 _EXPECTED_WRITE_ERRNOS = {errno.EACCES, errno.EPERM, errno.EROFS}
 
-# Read-size guard. Model-agnostic, so characters proxy tokens: 100K chars is
-# ~25-35K tokens across typical tokenisers. Configurable: file_read_max_chars.
-_DEFAULT_MAX_READ_CHARS = 100_000
+# Read-size guard: hard ceiling on serialized UTF-8 JSON wire bytes returned by
+# read_file (~16 KiB ≈ 4-5K tokens). Configurable via file_read_max_chars.
+_DEFAULT_MAX_READ_WIRE_BYTES = 16_384
+_DEFAULT_MAX_READ_CHARS = _DEFAULT_MAX_READ_WIRE_BYTES
+_READ_OFFLOAD_PREVIEW_BYTES = 2_048
+_READ_OFFLOAD_PREVIEW_CHARS = _READ_OFFLOAD_PREVIEW_BYTES
+_READ_OFFLOAD_HEAD_BYTES = 1_400
+_READ_OFFLOAD_HEAD_CHARS = _READ_OFFLOAD_HEAD_BYTES
+_READ_OFFLOAD_TAIL_BYTES = 648
+_READ_OFFLOAD_TAIL_CHARS = _READ_OFFLOAD_TAIL_BYTES
 _ARCHIVE_GUTTER_CHARS = 16  # '<n>|' line-number gutter plus newline, generously
+
+
+def _json_wire_bytes(payload: dict[str, Any]) -> int:
+    """UTF-8 byte count of *payload* serialized as the JSON tool result wire string."""
+    return len(json.dumps(payload, ensure_ascii=False).encode("utf-8", errors="replace"))
+
+
+def _json_str_inner_bytes(text: str) -> int:
+    """UTF-8 byte count of *text*'s JSON-escaped body (excluding outer quotes)."""
+    return len(json.dumps(text, ensure_ascii=False).encode("utf-8", errors="replace")) - 2
+
+
+def _utf8_json_prefix(text: str, max_json_bytes: int) -> str:
+    """Longest prefix of *text* whose JSON-escaped UTF-8 bytes are ``<= max_json_bytes``."""
+    if max_json_bytes <= 0 or not text:
+        return ""
+    if _json_str_inner_bytes(text) <= max_json_bytes:
+        return text
+    lo, hi = 0, min(len(text), max_json_bytes)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _json_str_inner_bytes(text[:mid]) <= max_json_bytes:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo]
+
+
+def _utf8_json_suffix(text: str, max_json_bytes: int) -> str:
+    """Longest suffix of *text* whose JSON-escaped UTF-8 bytes are ``<= max_json_bytes``."""
+    if max_json_bytes <= 0 or not text:
+        return ""
+    if _json_str_inner_bytes(text) <= max_json_bytes:
+        return text
+    n = len(text)
+    lo, hi = 0, min(n, max_json_bytes)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _json_str_inner_bytes(text[n - mid:]) <= max_json_bytes:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[n - lo:] if lo > 0 else ""
+
+
 def _get_max_read_chars() -> int:
-    """Return ``file_read_max_chars`` from config.yaml (default on missing/invalid). No module
-    cache: ``load_config_readonly`` is already mtime+path cached, and a process-lifetime slot
-    would pin the launch profile's value under the multiplexed gateway."""
+    """Return ``file_read_max_chars`` from config.yaml (UTF-8 JSON wire-byte cap; default on
+    missing/invalid). No module cache: ``load_config_readonly`` is already mtime+path cached, and
+    a process-lifetime slot would pin the launch profile's value under the multiplexed gateway."""
     try:
         from hermes_cli.config import load_config_readonly
         val = load_config_readonly().get("file_read_max_chars")
     except Exception:
         val = None
     valid = isinstance(val, (int, float)) and val > 0
-    return int(val) if valid else _DEFAULT_MAX_READ_CHARS
+    return int(val) if valid else _DEFAULT_MAX_READ_WIRE_BYTES
 
 
 def _truncate_to_char_budget(content: str, max_chars: int) -> tuple[str, int, bool]:
-    """Trim line-numbered ``read_file`` content to the last COMPLETE line within *max_chars*.
+    """Trim line-numbered ``read_file`` content to the last COMPLETE line within *max_chars*
+    JSON-escaped UTF-8 bytes.
 
-    Returns ``(kept_text, lines_kept, truncated)`` so the caller can offer a
-    ``next_offset`` instead of rejecting the read. If not even the first line
-    fits it is clamped mid-line so the read is never empty and the cursor advances.
-
-    Ported in spirit from nearai/ironclaw#5029 (dual line/byte cap on ``read_file``). Where hermes
-    previously hard-rejected an oversized read (forcing the model to guess a smaller ``limit`` and burn a
-    round-trip returning nothing), this trims the content to the last *complete line* that fits within
-    ``max_chars`` and reports how many lines were kept so the caller can offer a ``next_offset``
-    continuation.
+    Returns ``(kept_text, lines_kept, first_line_clamped_or_truncated)``; if not even line 0
+    fits, clamps line 0 on a valid UTF-8 / JSON-escape boundary so the cursor still advances.
     """
-    if len(content) <= max_chars:
+    if _json_str_inner_bytes(content) <= max_chars:
         return content, (content.count("\n") + 1 if content else 0), False
 
     lines = content.split("\n")
     kept: list[str] = []
     running = 0
     for line in lines:
-        addition = len(line) + (1 if kept else 0)  # +1 for the rejoining "\n"
+        addition = _json_str_inner_bytes(line) + (2 if kept else 0)  # +2 for JSON "\\n"
         if running + addition > max_chars:
             break
         kept.append(line)
         running += addition
     if not kept:
-        kept.append(lines[0][:max_chars])
+        clamped = _utf8_json_prefix(lines[0], max_chars)
+        if not clamped and lines[0] and max_chars > 0:
+            clamped = lines[0][:1]
+        kept.append(clamped)
     return "\n".join(kept), len(kept), True
 
 
-def _apply_char_budget(result_dict: dict, content: str, offset: int, total_lines, max_chars: int) -> str:
-    """Trim *content* to the char budget, annotate *result_dict* with the
-    continuation hint, and return the trimmed text."""
-    trimmed, lines_kept, _ = _truncate_to_char_budget(content, max_chars)
-    next_offset = offset + lines_kept
-    result_dict["content"] = trimmed
+def _apply_wire_byte_budget(
+    result_dict: dict,
+    content: str,
+    offset: int,
+    total_lines,
+    max_wire_bytes: int,
+) -> str:
+    """Trim *content* to complete lines so ``_json_wire_bytes(result_dict) <= max_wire_bytes``."""
+    mid_line_note = (
+        " Note: the first line alone exceeded the budget and was "
+        "clamped mid-line; its remainder is not retrievable via offset.")
+
+    def _hint_for(lines_kept: int, clamped: bool = False) -> str:
+        nxt = offset + lines_kept
+        base = (
+            f"Output truncated at the {max_wire_bytes:,}-byte read budget after "
+            f"{lines_kept} line(s) (showing lines {offset}-{nxt - 1} of "
+            f"{total_lines}). Use offset={nxt} to continue.")
+        return base + mid_line_note if clamped else base
+
+    probe = {
+        **result_dict,
+        "content": "",
+        "truncated": True,
+        "truncated_by": "bytes",
+        "next_offset": offset + 9999,
+        "hint": _hint_for(9999, clamped=False),
+    }
+    probe.pop("truncated_lines", None)
+    env_bytes = _json_wire_bytes(probe)
+    # When max_wire_bytes can hold the JSON envelope, budget content strictly inside the
+    # remaining wire bytes; for tiny unit-test caps (< envelope size, e.g. 60), budget content directly.
+    enforce_total = max_wire_bytes > env_bytes + 32
+    content_budget = (max_wire_bytes - env_bytes) if enforce_total else max(1, max_wire_bytes)
+
+    lines = content.split("\n") if content else [""]
+    first_line_json_bytes = _json_str_inner_bytes(lines[0])
+    if first_line_json_bytes <= content_budget:
+        trimmed, lines_kept, _ = _truncate_to_char_budget(content, content_budget)
+        result_dict.pop("truncated_lines", None)
+        result_dict["content"] = trimmed
+        result_dict["truncated"] = True
+        result_dict["truncated_by"] = "bytes"
+        result_dict["next_offset"] = offset + lines_kept
+        result_dict["hint"] = _hint_for(lines_kept, clamped=False)
+        while enforce_total and lines_kept > 1 and _json_wire_bytes(result_dict) > max_wire_bytes:
+            kept_lines = result_dict["content"].split("\n")[:-1]
+            lines_kept = len(kept_lines)
+            result_dict["content"] = "\n".join(kept_lines)
+            result_dict["next_offset"] = offset + lines_kept
+            result_dict["hint"] = _hint_for(lines_kept, clamped=False)
+        return result_dict["content"]
+
+    probe_clamped = {
+        **result_dict,
+        "content": "",
+        "truncated": True,
+        "truncated_by": "bytes",
+        "truncated_lines": True,
+        "next_offset": offset + 1,
+        "hint": _hint_for(1, clamped=True),
+    }
+    env_clamped = _json_wire_bytes(probe_clamped)
+    clamp_budget = (max_wire_bytes - env_clamped) if max_wire_bytes > env_clamped else max(1, max_wire_bytes)
+    clamped_line = _utf8_json_prefix(lines[0], clamp_budget)
+    if not clamped_line and lines[0] and max_wire_bytes <= env_clamped:
+        clamped_line = lines[0][:1]
+    result_dict["content"] = clamped_line
     result_dict["truncated"] = True
     result_dict["truncated_by"] = "bytes"
-    result_dict["hint"] = (
-        f"Output truncated at the {max_chars:,}-char read budget after "
-        f"{lines_kept} line(s) (showing lines {offset}-{next_offset - 1} of "
-        f"{total_lines}).")
-    if not isinstance(total_lines, int) or next_offset <= total_lines:
-        result_dict["next_offset"] = next_offset
-        result_dict["hint"] += f" Use offset={next_offset} to continue."
-    # A newline exactly at the boundary means the first line fit in full.
-    if len(content) > max_chars and content.find("\n", 0, max_chars + 1) == -1:
-        result_dict["truncated_lines"] = True
-        result_dict["hint"] += (
-            " Note: the first line alone exceeded the budget and was "
-            "clamped mid-line; its remainder is not retrievable via offset.")
-    return trimmed
+    result_dict["truncated_lines"] = True
+    # Clamping the LAST line leaves nothing to page to: no cursor, no continuation hint.
+    result_dict["next_offset"] = offset + 1
+    result_dict["hint"] = _hint_for(1, clamped=True)
+    if isinstance(total_lines, int) and offset + 1 > total_lines:
+        result_dict.pop("next_offset")
+        result_dict["hint"] = (
+            f"Output truncated at the {max_wire_bytes:,}-byte read budget after 1 line(s) "
+            f"(showing line {offset} of {total_lines})." + mid_line_note)
+    return clamped_line
+
+
+_apply_char_budget = _apply_wire_byte_budget
+
+
+def _build_read_offload_preview(
+    content: str,
+    max_preview_bytes: int | None = None,
+    offload_path: str | None = None,
+    *,
+    max_preview_chars: int | None = None,
+) -> tuple[str, int, bool]:
+    """Build a head + marker + tail preview snapped to complete lines within *max_preview_bytes*
+    JSON-escaped UTF-8 bytes.
+
+    Targets ~1,400 contiguous head UTF-8 bytes + omission marker + ~648 tail UTF-8 bytes, scaled
+    down so the full preview (marker included) never exceeds the byte budget.
+    Returns ``(preview, head_lines_kept, first_line_clamped)``.
+    """
+    budget = (
+        max_preview_bytes
+        if max_preview_bytes is not None
+        else (max_preview_chars if max_preview_chars is not None else _READ_OFFLOAD_PREVIEW_BYTES)
+    )
+    if not content or budget <= 0:
+        return "", 0, False
+    total_content_bytes = len(content.encode("utf-8", errors="replace"))
+    if _json_str_inner_bytes(content) <= budget:
+        return content, content.count("\n") + 1, False
+
+    lines = content.split("\n")
+
+    def _marker(omitted_lines: int, omitted_bytes: int, include_path: bool = True) -> str:
+        span = f"{omitted_lines:,} lines / {omitted_bytes:,} bytes" if omitted_lines > 0 else f"{omitted_bytes:,} bytes"
+        if include_path and offload_path:
+            return f"\n... [omitted {span}; full content at {offload_path}] ...\n"
+        return f"\n... [omitted {span}] ...\n"
+
+    marker_probe = _marker(len(lines), total_content_bytes, include_path=True)
+    include_path = _json_str_inner_bytes(marker_probe) < budget - 64
+    if not include_path:
+        marker_probe = _marker(len(lines), total_content_bytes, include_path=False)
+    marker_probe_bytes = _json_str_inner_bytes(marker_probe)
+    if marker_probe_bytes >= budget:
+        clamped_head = _utf8_json_prefix(lines[0], budget)
+        return clamped_head, 1, clamped_head != lines[0]
+
+    avail = max(0, budget - marker_probe_bytes)
+    ratio = _READ_OFFLOAD_HEAD_BYTES / (_READ_OFFLOAD_HEAD_BYTES + _READ_OFFLOAD_TAIL_BYTES)
+    head_budget = min(_READ_OFFLOAD_HEAD_BYTES, int(avail * ratio))
+    tail_budget = min(_READ_OFFLOAD_TAIL_BYTES, avail - head_budget)
+
+    head_lines: list[str] = []
+    head_running = 0
+    for line in lines:
+        addition = _json_str_inner_bytes(line) + (2 if head_lines else 0)
+        if head_running + addition > head_budget:
+            break
+        head_lines.append(line)
+        head_running += addition
+    first_line_clamped = False
+    if not head_lines:
+        clamp_len = max(1, head_budget) if head_budget > 0 else max(1, avail)
+        clamped_head = _utf8_json_prefix(lines[0], clamp_len)
+        head_lines.append(clamped_head)
+        first_line_clamped = clamped_head != lines[0]
+    head_lines_kept = len(head_lines)
+
+    tail_lines: list[str] = []
+    tail_running = 0
+    remaining = lines[head_lines_kept:]
+    for line in reversed(remaining):
+        addition = _json_str_inner_bytes(line) + (2 if tail_lines else 0)
+        if tail_running + addition > tail_budget:
+            break
+        tail_lines.append(line)
+        tail_running += addition
+    tail_lines.reverse()
+    if not tail_lines and remaining and tail_budget > 0:
+        clamped_tail = _utf8_json_suffix(remaining[-1], tail_budget)
+        if clamped_tail:
+            tail_lines.append(clamped_tail)
+
+    head_text = "\n".join(head_lines)
+    tail_text = "\n".join(tail_lines)
+    omitted_lines = max(0, len(lines) - len(head_lines) - len(tail_lines))
+    omitted_bytes = max(
+        0,
+        total_content_bytes - len(head_text.encode("utf-8", errors="replace")) - len(tail_text.encode("utf-8", errors="replace")),
+    )
+    marker = _marker(omitted_lines, omitted_bytes, include_path=include_path)
+    preview = f"{head_text}{marker}{tail_text}" if tail_text else f"{head_text}{marker.rstrip()}"
+    if _json_str_inner_bytes(preview) > budget:
+        marker = _marker(omitted_lines, omitted_bytes, include_path=False)
+        preview = f"{head_text}{marker}{tail_text}" if tail_text else f"{head_text}{marker.rstrip()}"
+    if _json_str_inner_bytes(preview) > budget:
+        preview = _utf8_json_prefix(preview, budget)
+    return preview, head_lines_kept, first_line_clamped
+
+
+def _compute_suggested_limit(content: str, max_wire_bytes: int) -> int:
+    """Dynamic continuation ``limit`` targeting ~80% of *max_wire_bytes* per page."""
+    if not content:
+        return DEFAULT_READ_LIMIT
+    num_lines = max(1, content.count("\n") + 1)
+    avg_line_utf8_bytes = max(1, _json_str_inner_bytes(content) // num_lines)
+    return max(80, min(DEFAULT_READ_LIMIT, int((max_wire_bytes * 0.80) / avg_line_utf8_bytes)))
+
+
+def _read_offload_hint(
+    offload_path: str,
+    next_offset: int,
+    *,
+    offset: int = 1,
+    suggested_limit: int = 120,
+) -> str:
+    head_end = max(offset, next_offset - 1)
+    return (
+        f"Preview only (full redacted content at {offload_path}; "
+        f"showing head lines {offset}-{head_end} + tail sample). "
+        f"Use search_files to jump to symbols, or call "
+        f"read_file(path={offload_path!r}, offset={next_offset}, limit={suggested_limit}) to continue."
+    )
+
+
+def _apply_read_offload(
+    result_dict: dict,
+    content: str,
+    offset: int,
+    total_lines,
+    offload_path: str,
+    *,
+    max_preview_bytes: int | None = None,
+    max_preview_chars: int | None = None,
+    max_wire_bytes: int | None = None,
+) -> tuple[str, int]:
+    """Replace *content* with a compact preview + path offload and post-clamp to *max_wire_bytes*."""
+    budget = (
+        max_preview_bytes
+        if max_preview_bytes is not None
+        else (max_preview_chars if max_preview_chars is not None else _READ_OFFLOAD_PREVIEW_BYTES)
+    )
+    wire_cap = max_wire_bytes if max_wire_bytes is not None else _get_max_read_chars()
+    suggested_limit = _compute_suggested_limit(content, wire_cap)
+
+    def _populate(preview_budget: int, *, compact_hint: bool = False) -> tuple[str, int]:
+        preview_str, head_kept_raw, first_line_clamped = _build_read_offload_preview(
+            content,
+            max_preview_bytes=preview_budget,
+            offload_path=None if compact_hint else offload_path,
+        )
+        kept_lines = max(1, head_kept_raw)
+        nxt = offset + kept_lines
+        result_dict["content"] = preview_str
+        result_dict["truncated"] = True
+        result_dict["truncated_by"] = "offload"
+        result_dict["offload_path"] = offload_path
+        result_dict["next_offset"] = nxt
+        if compact_hint:
+            result_dict["hint"] = (
+                f"Preview only (see offload_path; head lines {offset}-{nxt - 1}). "
+                f"Use search_files or read_file(offset={nxt}, limit={suggested_limit})."
+            )
+        else:
+            result_dict["hint"] = _read_offload_hint(
+                offload_path, nxt, offset=offset, suggested_limit=suggested_limit)
+        if first_line_clamped:
+            result_dict["truncated_lines"] = True
+            if not compact_hint:
+                result_dict["hint"] += (
+                    " Note: the first line alone exceeded the preview budget and was clamped mid-line.")
+        else:
+            result_dict.pop("truncated_lines", None)
+        return preview_str, kept_lines
+
+    preview, kept = _populate(budget, compact_hint=False)
+    current_wire = _json_wire_bytes(result_dict)
+    if current_wire > wire_cap:
+        shrunk_budget = budget - (current_wire - wire_cap + 64)
+        if shrunk_budget >= 96:
+            preview, kept = _populate(shrunk_budget, compact_hint=False)
+            current_wire = _json_wire_bytes(result_dict)
+        if current_wire > wire_cap:
+            preview, kept = _populate(budget, compact_hint=True)
+            current_wire = _json_wire_bytes(result_dict)
+            if current_wire > wire_cap:
+                env_wire = _json_wire_bytes({**result_dict, "content": ""})
+                final_budget = max(16, wire_cap - env_wire - 16)
+                preview, kept = _populate(final_budget, compact_hint=True)
+                if _json_wire_bytes(result_dict) > wire_cap:
+                    env_wire = _json_wire_bytes({**result_dict, "content": ""})
+                    result_dict["content"] = _utf8_json_prefix(
+                        result_dict["content"], max(0, wire_cap - env_wire))
+                    preview = result_dict["content"]
+    return preview, kept
+
+
+def _spill_redacted_read_text(
+    resolved_str: str,
+    file_size,
+    plain_text: str,
+    *,
+    file_ops=None,
+) -> str | None:
+    """Write redacted extracted text once without ever spilling non-host/hosted data to host disk."""
+    digest = hashlib.sha256(f"{resolved_str}:{file_size}".encode("utf-8", errors="replace")).hexdigest()[:16]
+    filename = f"read_extract_{digest}.txt"
+    if file_ops is None or _file_ops_uses_host_paths(file_ops):
+        if hosted_scope() is not None:
+            return None
+        return _write_to_spillover(plain_text, filename)
+    env = getattr(file_ops, "env", None)
+    if env is None:
+        return None
+    if (hosted_path := _persist_hosted(plain_text, filename.removesuffix(".txt"), env)) is not None:
+        return hosted_path or None
+    remote_path = f"{_resolve_storage_dir(env)}/{filename}"
+    try:
+        return remote_path if _write_to_sandbox(plain_text, remote_path, env) else None
+    except Exception:
+        logger.debug("Non-host read offload write failed for %s", remote_path, exc_info=True)
+        return None
+
+
+def _is_narrowed_offload_read(
+    task_data: dict,
+    resolved_str: str,
+    offset: int,
+    limit: int,
+    version_before,
+) -> bool:
+    """True when *(resolved_str, offset)* was previously offloaded at *version_before* and
+    the caller explicitly narrowed *limit* below ``head_lines_kept``."""
+    if version_before is None:
+        return False
+    with _read_tracker_lock:
+        anchor = (task_data.get("offload_anchors") or {}).get((resolved_str, offset))
+    return bool(anchor is not None and anchor[0] == version_before and limit < anchor[2])
+
+
+def _check_read_dedup_precheck(
+    task_data: dict,
+    path: str,
+    resolved_str: str,
+    offset: int,
+    limit: int,
+    version_before,
+) -> str | None:
+    """Return a dedup stub or guardrail BLOCK if this read repeats an offloaded or served range.
+
+    An identical repeat of a whole page is answered earlier, by ``_read_page``."""
+    if is_background_review() or is_programmatic_read():
+        return None
+    narrowed_offload = False
+    if version_before is not None:
+        with _read_tracker_lock:
+            anchor = (task_data.get("offload_anchors") or {}).get((resolved_str, offset))
+            known_total = (task_data.get("gen_total_lines") or {}).get(resolved_str)
+        if anchor is not None and anchor[0] == version_before:
+            _, anchor_next_offset, anchor_head_kept = anchor
+            if limit >= anchor_head_kept:
+                return _dedup_stub_or_block(
+                    task_data, (resolved_str, "offload", offset), path,
+                    covered=(offset, anchor_next_offset - 1), total_lines=known_total)
+            narrowed_offload = True
+    if not narrowed_offload:
+        cov_hit = _find_gen_coverage(
+            task_data, resolved_str, version_before, offset, offset + limit - 1)
+        if cov_hit is not None:
+            cov_range, cov_total = cov_hit
+            return _dedup_stub_or_block(
+                task_data, (resolved_str, "range", cov_range[0], cov_range[1]), path,
+                covered=cov_range, total_lines=cov_total)
+    return None
+
+
+def _apply_read_size_policy(
+    result_dict: dict,
+    content: str,
+    offset: int,
+    limit: int,
+    total_lines,
+    resolved_str: str,
+    offload_target: str,
+    *,
+    max_wire_bytes: int | None = None,
+) -> tuple[str, int | None]:
+    """Enforce UTF-8 JSON wire-byte ceiling via line-snapped truncation or preview offload.
+
+    Returns ``(displayed_content, offload_head_lines_kept)``.
+    """
+    wire_cap = max_wire_bytes if max_wire_bytes is not None else _get_max_read_chars()
+    result_dict["content"] = content
+    if result_dict.get("truncated_by") in ("bytes", "offload"):
+        result_dict.pop("truncated_by", None)
+        result_dict.pop("truncated_lines", None)
+    if not is_programmatic_read() and _json_wire_bytes(result_dict) > wire_cap:
+        if _ARCHIVE_PATH_RE.search(resolved_str) or wire_cap <= _READ_OFFLOAD_PREVIEW_BYTES:
+            return _apply_wire_byte_budget(
+                result_dict, content or "", offset, total_lines, wire_cap), None
+        preview, head_kept = _apply_read_offload(
+            result_dict, content or "", offset, total_lines, offload_target,
+            max_wire_bytes=wire_cap)
+        return preview, head_kept
+    if result_dict.get("truncated") and not result_dict.get("truncated_by"):
+        result_dict.setdefault("next_offset", offset + limit)
+        result_dict.setdefault("offload_path", offload_target)
+    return content, None
+
+
+def _check_post_read_gen_coverage(
+    task_data: dict,
+    path: str,
+    resolved_str: str,
+    offset: int,
+    limit: int,
+    version_before,
+    total_lines,
+) -> str | None:
+    """Catch EOF-clamped repeat reads once ``total_lines`` is known."""
+    if (is_background_review() or is_programmatic_read()
+            or version_before is None or not isinstance(total_lines, int) or total_lines <= 0):
+        return None
+    if _is_narrowed_offload_read(task_data, resolved_str, offset, limit, version_before):
+        return None
+    cov_hit = _find_gen_coverage(
+        task_data, resolved_str, version_before, offset, offset + limit - 1,
+        total_lines=total_lines)
+    if cov_hit is None:
+        return None
+    cov_range, cov_total = cov_hit
+    return _dedup_stub_or_block(
+        task_data, (resolved_str, "range", cov_range[0], cov_range[1]), path,
+        covered=cov_range, total_lines=cov_total)
+
+
+def _consecutive_read_warning(count: int) -> str:
+    return (
+        f"You have read this exact file region {count} times consecutively. "
+        "Use the content returned by this read. "
+        "If you are stuck in a loop, stop reading and proceed with writing or responding.")
+
+
+def _binge_read_warning(cum_bytes: int) -> str:
+    return (
+        f"You have read {cum_bytes:,} inline wire bytes from this file in the current "
+        "context window. Prefer search_files to jump to specific symbols or "
+        "execute_code to process large slices instead of paging through the whole file.")
+
+
+def _peek_read_warning_state(
+    task_data: dict,
+    path: str,
+    resolved_str: str,
+    offset: int,
+    limit: int,
+    version_before,
+    uses_host: bool,
+    content: str | None,
+) -> tuple[int, int]:
+    """Predict ``(next_consecutive_count, prior_cumulative_wire_bytes)`` before mutating trackers.
+
+    The loop key hashes the served text, like ``_note_read_served``: a region whose content
+    changed between reads is not a repeat."""
+    if is_programmatic_read():
+        return 1, 0
+    key = ("read", path, offset, limit, hash(content))
+    with _read_tracker_lock:
+        est_count = (task_data["consecutive"] + 1) if task_data.get("last_key") == key else 1
+        prev_cum = 0
+        if uses_host and version_before is not None:
+            entry = (task_data.get("gen_coverage") or {}).get(resolved_str)
+            if entry is not None and entry[0] == version_before:
+                prev_cum = int(entry[2])
+    return est_count, prev_cum
+
+
+def _apply_read_warnings(
+    result_dict: dict,
+    path: str,
+    count: int,
+    cum_chars: int,
+    *,
+    max_wire_bytes: int | None = None,
+) -> str:
+    """Return guardrail BLOCK on 4th consecutive read, else attach loop/binge warnings."""
+    if count >= 4:
+        return tool_error(
+            f"BLOCKED: You have read this exact file region {count} times in a row. "
+            "No content is returned for this repeated request. "
+            "STOP re-reading and proceed with your task.",
+            path=path,
+            already_read=count,
+            **{GUARDRAIL_REFUSAL_KEY: True})
+    prev_warning = result_dict.get("_warning")
+    if count >= 3:
+        result_dict["_warning"] = _consecutive_read_warning(count)
+    elif cum_chars > _READ_BINGE_WARN_BYTES and not is_programmatic_read():
+        result_dict["_warning"] = _binge_read_warning(cum_chars)
+    else:
+        result_dict.pop("_warning", None)
+    # Never mutate committed content after FileLedger/gen_coverage have recorded the read;
+    # if an advisory _warning pushes the wire payload past max_wire_bytes, omit _warning.
+    if (max_wire_bytes is not None and not is_programmatic_read()
+            and _json_wire_bytes(result_dict) > max_wire_bytes):
+        if prev_warning is not None and result_dict.get("_warning") != prev_warning:
+            result_dict["_warning"] = prev_warning
+        if _json_wire_bytes(result_dict) > max_wire_bytes:
+            result_dict.pop("_warning", None)
+    return json.dumps(result_dict, ensure_ascii=False)
 
 
 # Above this size, a wide read (limit > 200) gets a hint toward targeted reads.
@@ -525,6 +1052,13 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
                 "to inspect or convert the file.")
         return None
 
+    # Redact full extracted text BEFORE sizing/offloading so spillover files never persist secrets.
+    unredacted_full = extracted_text
+    extracted_text = redact_sensitive_text(
+        unredacted_full, file_read=True,
+        secret_file=_is_secret_file_arg(str(_resolved)))
+    redacted = extracted_text != unredacted_full
+
     lines = extracted_text.splitlines()
     total_lines = len(lines)
     offset = tail_start(total_lines, tail, offset)
@@ -542,27 +1076,31 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
     if wrapped:  # the archive file itself is byte-exact; only this view splits its long lines
         result_dict["long_lines_wrapped_at"] = wrap_width
     if result_dict["truncated"]:
+        result_dict["next_offset"] = end_line + 1
         result_dict["hint"] = (
             f"Use offset={end_line + 1} to continue reading "
             f"(showing {offset}-{min(end_line, total_lines)} of {total_lines} lines)")
-    max_chars = _get_max_read_chars()
-    if len(result_dict["content"]) > max_chars and not is_programmatic_read():
-        _apply_char_budget(result_dict, result_dict["content"], offset, total_lines, max_chars)
-    if result_dict["content"]:
-        rendered = result_dict["content"]
-        result_dict["content"] = redact_sensitive_text(
-            rendered, file_read=True,
-            secret_file=_is_secret_file_arg(str(_resolved)))
-        redacted = result_dict["content"] != rendered
-    else:
-        redacted = False
+    resolved_str = str(_resolved)
+    max_wire_bytes = _get_max_read_chars()
+    if not is_programmatic_read() and _json_wire_bytes(result_dict) > max_wire_bytes:
+        raw_doc_content = result_dict["content"] or ""
+        if _ARCHIVE_PATH_RE.search(resolved_str) or max_wire_bytes <= _READ_OFFLOAD_PREVIEW_BYTES:
+            _apply_wire_byte_budget(result_dict, raw_doc_content, offset, total_lines, max_wire_bytes)
+        else:
+            spill_path = _spill_redacted_read_text(
+                resolved_str, binary.file_size, extracted_text, file_ops=file_ops)
+            if spill_path is None:
+                _apply_wire_byte_budget(result_dict, raw_doc_content, offset, total_lines, max_wire_bytes)
+            else:
+                _apply_read_offload(
+                    result_dict, raw_doc_content, offset, total_lines, spill_path,
+                    max_wire_bytes=max_wire_bytes)
     result_dict.update(cell_read_fields(result_dict["content"], is_programmatic_read(),
-                                       offset=offset, limit=limit, total_lines=total_lines))
+                                        offset=offset, limit=limit, total_lines=total_lines))
     if (offset == 1 and not result_dict["truncated"] and not redacted
             and not truncated_lines and not result_dict.get("truncated_lines")):
         # SQLite gets UNKNOWN: hashing opens and closes a descriptor, which drops this
         # process's own locks on a database it has open (#162877).
-        resolved_str = str(_resolved)
         _invalidate_dedup_for_path(resolved_str, task_id)
         # A sandbox path names no file of this host, so it gets UNKNOWN too, like the plain read.
         if is_sqlite_database(resolved_str) or not _file_ops_uses_host_paths(file_ops):
@@ -574,15 +1112,39 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
     return json.dumps(result_dict, ensure_ascii=False)
 
 
-def _dedup_stub_or_block(task_data: dict, dedup_key: tuple, path: str) -> str:
-    """Return the "unchanged" stub for a repeated identical read, escalating to a
-    hard BLOCK after 2 stubs so weak tool-followers don't loop forever."""
+def _dedup_stub_or_block(
+    task_data: dict,
+    dedup_key: tuple,
+    path: str,
+    *,
+    covered: tuple[int, int] | None = None,
+    total_lines: int | None = None,
+) -> str:
+    """Return the "unchanged" stub for a repeated/covered read, escalating to a
+    hard BLOCK on the 2nd repeat so weak tool-followers don't loop forever."""
     with _read_tracker_lock:
         hits = task_data["dedup_hits"].get(dedup_key, 0) + 1
         task_data["dedup_hits"][dedup_key] = hits
         _cap_read_tracker_data(task_data)
 
+    partial_next = (
+        covered[1] + 1
+        if (covered is not None and isinstance(total_lines, int) and covered[1] < total_lines)
+        else None
+    )
     if hits >= 2:
+        if partial_next is not None and covered is not None:
+            return tool_error(
+                f"BLOCKED: You have called read_file on lines {covered[0]}-{covered[1]} "
+                f"(already covered by an earlier read of lines {covered[0]}-{covered[1]} of "
+                f"{total_lines}) {hits + 1} times and the file has NOT changed. STOP "
+                f"re-reading those lines — continue with offset={partial_next} to read "
+                "the rest, or use the content you already have.",
+                path=path,
+                already_read=hits + 1,
+                next_offset=partial_next,
+                covered_lines=[covered[0], covered[1]],
+                **{GUARDRAIL_REFUSAL_KEY: True})
         return tool_error(
             f"BLOCKED: You have called read_file on this "
             f"exact region {hits + 1} times and the file "
@@ -598,26 +1160,39 @@ def _dedup_stub_or_block(task_data: dict, dedup_key: tuple, path: str) -> str:
             # escalates to `repeated_exact_failure_steer` over calls that never failed.
             **{GUARDRAIL_REFUSAL_KEY: True})
 
-    return json.dumps({
+    payload: dict[str, Any] = {
         "status": "unchanged",
         "message": _READ_DEDUP_STATUS_MESSAGE,
         "path": path,
         "dedup": True,
         "content_returned": False,
-    }, ensure_ascii=False)
+    }
+    if partial_next is not None and covered is not None:
+        payload["covered_lines"] = [covered[0], covered[1]]
+        payload["next_offset"] = partial_next
+        payload["message"] = (
+            f"Lines {covered[0]}-{covered[1]} of {total_lines} are already in "
+            f"this conversation and unchanged. Use offset={partial_next} to "
+            "continue reading, or rely on the content you already have."
+        )
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def _record_successful_read(task_data: dict, task_id: str, path: str, resolved_str: str,
                             offset: int, limit: int, dedup_key: tuple, *, partial: bool,
                             redacted: bool = False, end_line: int | None = None,
                             total_lines=None, version_before=None, snapshot=None,
-                            uses_host: bool = True, content: str | None = None) -> int:
-    """Bookkeeping after a real (non-stub) read; returns the consecutive-read count."""
+                            uses_host: bool = True, content: str | None = None,
+                            inline_chars: int = 0,
+                            skip_gen_coverage: bool = False,
+                            offload_anchor: tuple[int, int] | None = None) -> tuple[int, int]:
+    """Bookkeeping after a real (non-stub) read; returns ``(consecutive_count, cumulative_inline_wire_bytes)``."""
     ledger = file_state.get_ledger()
     snap = (snapshot or _file_version(resolved_str)) if (uses_host and version_before is not None) else None
     stable = snap is not None and snap[:-1] == version_before == _file_metadata(resolved_str)
     ledger_version = file_state.version_from_snapshot(snap) if snap is not None else file_state.UNKNOWN
     complete = False
+    cum_chars = 0
     with _read_tracker_lock:
         count, dedup = _note_read_served(task_data, dedup_key, path, offset, limit, content)
         task_data["read_history"].add((path, offset, limit))
@@ -632,6 +1207,21 @@ def _record_successful_read(task_data: dict, task_id: str, path: str, resolved_s
                 complete = complete and not redacted
         elif not uses_host:
             complete = not partial and not redacted
+        if (not is_programmatic_read() and not is_background_review()
+                and uses_host and version_before is not None and stable and count < 4):
+            if not skip_gen_coverage and end_line is not None and end_line >= offset:
+                cum_chars = _note_gen_coverage(
+                    task_data, resolved_str, version_before, offset, end_line,
+                    inline_chars, total_lines=total_lines if isinstance(total_lines, int) else None)
+            elif offload_anchor is not None:
+                entry = (task_data.get("gen_coverage") or {}).get(resolved_str)
+                if entry is not None and entry[0] == version_before:
+                    cum_chars = int(entry[2])
+                if isinstance(total_lines, int) and total_lines >= 0:
+                    task_data.setdefault("gen_total_lines", {})[resolved_str] = total_lines
+            if offload_anchor is not None:
+                task_data.setdefault("offload_anchors", {})[(resolved_str, offset)] = (
+                    version_before, offload_anchor[0], offload_anchor[1])
         if not stable or count >= 4:
             task_data["dedup"].pop(dedup_key, None)
             task_data["dedup_generation_reads"].discard(dedup_key)
@@ -646,7 +1236,7 @@ def _record_successful_read(task_data: dict, task_id: str, path: str, resolved_s
             mark_background_review_skill_read(Path(resolved_str))
         except Exception:
             logger.debug("background-review read-mark failed", exc_info=True)
-    return count
+    return count, cum_chars
 
 
 def _read_device_base(path: str, task_id: str) -> tuple[Path | PurePosixPath | None, bool]:
@@ -759,10 +1349,25 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         if cached_not_found is not None:
             return cached_not_found
         file_ops = _get_file_ops(task_id)
+        # ``_read_page`` resolves a tail and answers an identical repeat of a served page on an
+        # unchanged file with a stub; a review fork shares its parent's task_id and needs a real
+        # read (#95976). Offload-anchor and generation-coverage repeats are still a stub.
+        uses_host = _file_ops_uses_host_paths(file_ops)
         offset, result, version_before, task_data, dedup_key = _read_page(
             file_ops, resolved_str, path, task_id, offset, limit, tail)
+        # Coverage is keyed on the metadata sampled before the read; a file that changed since
+        # then may hold lines the recorded ranges never served, so only a stable read may dedup.
+        stable_read = (uses_host and version_before is not None
+                       and _file_metadata(resolved_str) == version_before)
+        dedup_response = (_check_read_dedup_precheck(
+            task_data, path, resolved_str, offset, limit, version_before) if stable_read else None)
+        if dedup_response is not None:
+            return dedup_response
         if result is None:
-            return _dedup_stub_or_block(task_data, dedup_key, path)
+            # Identical repeat: name the range the model already holds, like every other stub.
+            cov_info = _covering_range_for_line(task_data, resolved_str, version_before, offset)
+            covered, known_total = cov_info if cov_info is not None else (None, None)
+            return _dedup_stub_or_block(task_data, dedup_key, path, covered=covered, total_lines=known_total)
         result_dict = result.to_dict()
 
         # Failed reads cannot establish whole-file knowledge.
@@ -774,16 +1379,14 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         if _err or result_dict.get("is_binary"):
             return json.dumps(result_dict, ensure_ascii=False)
 
-        # Char budget on the FORMATTED content (what enters context), BEFORE
-        # redaction (skip the regex pass on huge content); truncate gracefully
-        # with a next_offset instead of rejecting.
-        file_size = result_dict.get("file_size", 0)
-        max_chars = _get_max_read_chars()
-        # A cell's read is consumed by code (only what it prints enters context): no char budget.
-        if len(result.content or "") > max_chars and not is_programmatic_read():
-            result.content = _apply_char_budget(
-                result_dict, result.content or "", offset,
-                result_dict.get("total_lines", "unknown"), max_chars)
+        total_lines = result_dict.get("total_lines")
+        post_dedup = (_check_post_read_gen_coverage(
+            task_data, path, resolved_str, offset, limit, version_before, total_lines)
+            if stable_read else None)
+        if post_dedup is not None:
+            return post_dedup
+
+        # Redact BEFORE the size/offload check so previews never expose secrets.
         redacted = False
         if result.content:
             unredacted = result.content
@@ -794,8 +1397,15 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         result_dict.update(cell_read_fields(result.content, is_programmatic_read(),
                                            offset=offset, limit=limit, total_lines=result.total_lines))
 
-        if result.content:
-            conflicts = count_conflict_blocks(result.content)
+        raw_content = result.content or ""
+        file_size = result_dict.get("file_size", 0)
+        offload_target = resolved_str if (uses_host and hosted_scope() is None) else path
+        max_wire_bytes = _get_max_read_chars()
+
+        # Attach metadata (_hint / _warning) BEFORE final wire-byte enforcement so
+        # serialized JSON never exceeds max_wire_bytes.
+        if raw_content:
+            conflicts = count_conflict_blocks(raw_content)
             if conflicts:
                 result_dict["conflict_blocks"] = conflicts
                 result_dict["_hint"] = (
@@ -803,41 +1413,86 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
                     "range. Resolve them (keep one side or combine, delete the markers) before editing around them.")
 
         if (file_size and file_size > _LARGE_FILE_HINT_BYTES
-                and limit > 200 and result_dict.get("truncated")):
+                and limit > 200 and (result_dict.get("truncated") or _json_wire_bytes(result_dict) > max_wire_bytes)):
             result_dict.setdefault("_hint", (
                 f"This file is large ({file_size:,} bytes). "
                 "Consider reading only the section you need with offset and limit "
                 "to keep context usage efficient."))
 
-        total_lines = result_dict.get("total_lines")
-        if result_dict.get("truncated_by") == "bytes":
+        result.content, head_lines_kept = _apply_read_size_policy(
+            result_dict, raw_content, offset, limit,
+            result_dict.get("total_lines", "unknown"), resolved_str, offload_target,
+            max_wire_bytes=max_wire_bytes)
+        result_dict.update(cell_read_fields(result.content, is_programmatic_read(),
+                                            offset=offset, limit=limit, total_lines=result.total_lines))
+
+        # The consecutive count depends on the served text, so predict it once the page is final.
+        est_count, prev_cum_bytes = _peek_read_warning_state(
+            task_data, path, resolved_str, offset, limit, version_before, uses_host, result.content)
+        if est_count == 3:
+            result_dict["_warning"] = _consecutive_read_warning(3)
+            if _json_wire_bytes(result_dict) > max_wire_bytes:
+                # Keep the loop warning: give it room instead of letting the final cap drop it.
+                result.content, head_lines_kept = _apply_read_size_policy(
+                    result_dict, raw_content, offset, limit,
+                    result_dict.get("total_lines", "unknown"), resolved_str, offload_target,
+                    max_wire_bytes=max_wire_bytes)
+                result_dict.update(cell_read_fields(
+                    result.content, is_programmatic_read(),
+                    offset=offset, limit=limit, total_lines=result.total_lines))
+
+        est_wire = _json_wire_bytes(result_dict)
+        if (not is_programmatic_read() and not is_background_review()
+                and uses_host and version_before is not None
+                and "_warning" not in result_dict
+                and prev_cum_bytes + est_wire > _READ_BINGE_WARN_BYTES):
+            result_dict["_warning"] = _binge_read_warning(prev_cum_bytes + est_wire)
+            if _json_wire_bytes(result_dict) > max_wire_bytes:
+                if result_dict.get("truncated_by") == "offload":
+                    result.content, head_lines_kept = _apply_read_size_policy(
+                        result_dict, raw_content, offset, limit,
+                        result_dict.get("total_lines", "unknown"), resolved_str, offload_target,
+                        max_wire_bytes=max_wire_bytes)
+                    est_wire = _json_wire_bytes(result_dict)
+                    if prev_cum_bytes + est_wire <= _READ_BINGE_WARN_BYTES:
+                        result_dict.pop("_warning", None)
+                    else:
+                        result_dict["_warning"] = _binge_read_warning(prev_cum_bytes + est_wire)
+                        if _json_wire_bytes(result_dict) > max_wire_bytes:
+                            result_dict.pop("_warning", None)
+                else:
+                    # Non-offloaded inline page already fits <= max_wire_bytes: defer advisory
+                    # binge _warning to the next read instead of silently offloading valid lines.
+                    result_dict.pop("_warning", None)
+
+        if result_dict.get("truncated_by") in ("bytes", "offload"):
             end_line = result_dict["next_offset"] - 1 if "next_offset" in result_dict else total_lines
         else:
             end_line = offset + limit - 1
             if isinstance(total_lines, int) and total_lines > 0:
                 end_line = min(end_line, total_lines)
-        count = _record_successful_read(task_data, task_id, path, resolved_str, offset, limit,
-                                        dedup_key, partial=(offset > 1) or bool(result_dict.get("truncated")),
-                                        redacted=redacted or bool(result_dict.get("truncated_lines")),
-                                        end_line=end_line, total_lines=total_lines,
-                                        version_before=version_before,
-                                        snapshot=getattr(result, "_snapshot", None),
-                                        uses_host=_file_ops_uses_host_paths(file_ops),
-                                        content=result.content)
-        if count >= 4:
-            return tool_error(
-                f"BLOCKED: You have read this exact file region {count} times in a row. "
-                "No content is returned for this repeated request. "
-                "STOP re-reading and proceed with your task.",
-                path=path,
-                already_read=count,
-                **{GUARDRAIL_REFUSAL_KEY: True})
-        if count >= 3:
-            result_dict["_warning"] = (
-                f"You have read this exact file region {count} times consecutively. "
-                "Use the content returned by this read. "
-                "If you are stuck in a loop, stop reading and proceed with writing or responding.")
-        return json.dumps(result_dict, ensure_ascii=False)
+        mid_line_clamped = bool(result_dict.get("truncated_lines"))
+        offload_anchor = (
+            (int(result_dict["next_offset"]), head_lines_kept)
+            if (result_dict.get("truncated_by") == "offload" and "next_offset" in result_dict
+                and head_lines_kept is not None)
+            else None
+        )
+        inline_wire_bytes = _json_wire_bytes(result_dict)
+        count, cum_chars = _record_successful_read(
+            task_data, task_id, path, resolved_str, offset, limit,
+            dedup_key, partial=(offset > 1) or bool(result_dict.get("truncated")),
+            redacted=redacted or mid_line_clamped,
+            end_line=end_line, total_lines=total_lines,
+            version_before=version_before,
+            snapshot=getattr(result, "_snapshot", None),
+            uses_host=uses_host,
+            inline_chars=inline_wire_bytes,
+            content=result.content,
+            skip_gen_coverage=mid_line_clamped,
+            offload_anchor=offload_anchor)
+        return _apply_read_warnings(
+            result_dict, path, count, cum_chars, max_wire_bytes=max_wire_bytes)
     except Exception as e:
         return tool_error(str(e))
 
@@ -1383,13 +2038,13 @@ READ_FILE_SCHEMA = {
     # Firecrawl key is set, and the response-time NEEDS-OCR warning
     # (read_extract.py) names the missing pages when it is not, so the
     # schema has nothing to pre-teach.
-    "description": "Read a text file with line numbers and pagination, or list a directory. Use this instead of cat/head/tail/ls in terminal. Output format: 'LINE_NUM|CONTENT'. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Documents auto-extract to readable text: .ipynb, Office (.docx/.xlsx/.pptx and legacy .doc/.ppt/.xls), PDF (text layer), OpenDocument, RTF, EPUB, SQLite (.db/.sqlite: schema, row counts, first rows). Cannot read images/binary — use vision_analyze for images.",
+    "description": "Read a text file with line numbers and pagination, or list a directory. Use this instead of cat/head/tail/ls in terminal. Output format: 'LINE_NUM|CONTENT'. Reads exceeding 16 KiB of UTF-8 JSON wire bytes return a compact preview with offload_path and next_offset; continue with offset or narrow with search_files. Documents auto-extract to readable text: .ipynb, Office (.docx/.xlsx/.pptx and legacy .doc/.ppt/.xls), PDF (text layer), OpenDocument, RTF, EPUB, SQLite (.db/.sqlite: schema, row counts, first rows). Cannot read images/binary — use vision_analyze for images.",
     "parameters": {
         "type": "object",
         "properties": {
             "path": {"type": "string", "description": "File to read, or a directory to list with each entry's type and size (absolute, relative, or ~/path)"},
             "offset": {"type": "integer", "description": "Line number to start reading from (1-indexed); negative reads the last N lines", "default": 1},
-            "limit": {"type": "integer", "description": "Maximum number of lines to read. Reads are additionally capped at a ~100K-character budget with a next_offset continuation.", "default": DEFAULT_READ_LIMIT, "maximum": 2000}
+            "limit": {"type": "integer", "description": "Maximum number of lines to read. Reads are additionally capped at a 16 KiB UTF-8 JSON wire-byte budget with preview-plus-path offload and a next_offset continuation.", "default": DEFAULT_READ_LIMIT, "maximum": 2000}
         },
         "required": ["path"]
     }
@@ -1602,7 +2257,7 @@ def _handle_search_files(args, **kw):
         order=args.get("order", "discovery"), task_id=tid)
 
 
-registry.register(name="read_file", toolset="file", schema=READ_FILE_SCHEMA, handler=_handle_read_file, check_fn=_check_file_reqs, emoji="📖", max_result_size_chars=100_000)
+registry.register(name="read_file", toolset="file", schema=READ_FILE_SCHEMA, handler=_handle_read_file, check_fn=_check_file_reqs, emoji="📖", max_result_size_chars=16_384)
 registry.register(name="write_file", toolset="file", schema=WRITE_FILE_SCHEMA, handler=_handle_write_file, check_fn=_check_file_reqs, emoji="✍️", max_result_size_chars=100_000,
                   compat_args=("cross_profile",), self_checked_args=("path", "content"))
 def _patch_schema_overrides():

@@ -70,7 +70,11 @@ def test_cell_can_follow_line_pages_without_skipping_or_looping(monkeypatch, tmp
     _bind_local(monkeypatch, tmp_path)
     path = tmp_path / "array.json"
     path.write_text(json.dumps(list(range(7)), indent=2), encoding="utf-8")
-    assert "next_offset" not in _j(read_file_tool(str(path), limit=3))
+    # A model-facing page keeps the gutter and no cell cursor text; the fork's wire cap adds a
+    # structured continuation (next_offset / offload_path) beside the human-readable hint.
+    first = _j(read_file_tool(str(path), limit=3))
+    assert first["content"] == "1|[\n2|  0,\n3|  1," and "text" not in first
+    assert first["next_offset"] == 4 and first["offload_path"] == str(path)
     chunks = []
     pos = 1
     with file_tools_read_tracking.programmatic_file_read():

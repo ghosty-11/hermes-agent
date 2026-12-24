@@ -1,11 +1,11 @@
 {
-  "description": "Read a text file with line numbers and pagination, or list a directory. Use this instead of cat/head/tail/ls in terminal. Output format: 'LINE_NUM|CONTENT'. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Documents auto-extract to readable text: .ipynb, Office (.docx/.xlsx/.pptx and legacy .doc/.ppt/.xls), PDF (text layer), OpenDocument, RTF, EPUB, SQLite (.db/.sqlite: schema, row counts, first rows). Cannot read images/binary — use vision_analyze for images.",
+  "description": "Read a text file with line numbers and pagination, or list a directory. Use this instead of cat/head/tail/ls in terminal. Output format: 'LINE_NUM|CONTENT'. Reads exceeding 16 KiB of UTF-8 JSON wire bytes return a compact preview with offload_path and next_offset; continue with offset or narrow with search_files. Documents auto-extract to readable text: .ipynb, Office (.docx/.xlsx/.pptx and legacy .doc/.ppt/.xls), PDF (text layer), OpenDocument, RTF, EPUB, SQLite (.db/.sqlite: schema, row counts, first rows). Cannot read images/binary — use vision_analyze for images.",
   "name": "read_file",
   "parameters": {
     "properties": {
       "limit": {
-        "default": 2000,
-        "description": "Maximum number of lines to read. Reads are additionally capped at a ~100K-character budget with a next_offset continuation.",
+        "default": 600,
+        "description": "Maximum number of lines to read. Reads are additionally capped at a 16 KiB UTF-8 JSON wire-byte budget with preview-plus-path offload and a next_offset continuation.",
         "maximum": 2000,
         "type": "integer"
       },

@@ -331,11 +331,17 @@ def test_paged_read_baseline_survives_compaction_and_partial_read_does_not_refre
     target.write_text("".join(lines), encoding="utf-8")
 
     # Incomplete paging (only first page) cannot overwrite.
-    assert not _j(read_file_tool(str(target), offset=1, limit=2000, task_id="tp")).get("error")
+    assert not _j(read_file_tool(str(target), offset=1, limit=200, task_id="tp")).get("error")
     assert _j(write_file_tool(str(target), "nope\n", task_id="tp")).get("error")
 
-    # Reading the remaining page completes the baseline, surviving reset_file_dedup (compaction).
-    assert not _j(read_file_tool(str(target), offset=2001, limit=2000, task_id="tp")).get("error")
+    # Reading the remaining pages completes the baseline, surviving reset_file_dedup (compaction).
+    next_off = 201
+    while next_off <= len(lines):
+        page = _j(read_file_tool(str(target), offset=next_off, limit=200, task_id="tp"))
+        assert not page.get("error"), page
+        if not page.get("truncated"):
+            break
+        next_off = page["next_offset"]
     file_tools_read_tracking.reset_file_dedup("tp")
     assert not _j(write_file_tool(str(target), "replaced\n", task_id="tp")).get("error")
     assert target.read_text() == "replaced\n"
